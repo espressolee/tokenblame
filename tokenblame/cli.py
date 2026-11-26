@@ -10,9 +10,9 @@ import shutil
 import subprocess
 import sys
 from urllib.parse import quote
-from zoneinfo import ZoneInfo
 
 from tokenblame.harvesters import harvest_all
+from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
     build_observatory_ir,
     load_git_worklog,
@@ -27,6 +27,7 @@ from tokenblame.provenance import (
 )
 from tokenblame.redact import build_shareable_ir
 from tokenblame.render import render_observatory_html
+from tokenblame.schema import resolve_local_tz
 from tokenblame.store import query_summary_from_store, write_observatory_store
 
 DEFAULT_GWL_CURRENT = Path.home() / "Library" / "Application Support" / "git-worklog" / "site" / "current"
@@ -34,7 +35,6 @@ DEFAULT_WL_ROOT = Path.home() / "projects" / "warmlogic-experience"
 DEFAULT_WB_ROOT = Path.home() / "projects" / "research-workbench"
 DEFAULT_ORCA_DIR = Path.home() / "Library" / "Application Support" / "Orca"
 DEFAULT_OUT_DIR = resolve_default_observatory_dir()
-SEOUL_TZ = ZoneInfo("Asia/Seoul")
 
 
 def build_command(
@@ -125,7 +125,7 @@ def summary_command(
 ) -> dict:
     cutoff_day = None
     if days is not None and days > 0:
-        cutoff = dt.datetime.now(SEOUL_TZ).date() - dt.timedelta(days=days - 1)
+        cutoff = dt.datetime.now(resolve_local_tz()).date() - dt.timedelta(days=days - 1)
         cutoff_day = cutoff.isoformat()
 
     sqlite_payload = query_summary_from_store(
@@ -405,7 +405,7 @@ def precheck_burn_command(
             return 2
     alerted_set = set(alerted_keys)
 
-    cutoff_day = (dt.datetime.now(SEOUL_TZ).date() - dt.timedelta(days=max(1, days) - 1)).isoformat()
+    cutoff_day = (dt.datetime.now(resolve_local_tz()).date() - dt.timedelta(days=max(1, days) - 1)).isoformat()
     new_sessions: list[dict] = []
     new_keys: list[str] = []
     new_cost = 0.0
@@ -514,6 +514,7 @@ def record_hook_command(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tokenblame")
+    parser.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
     sub = parser.add_subparsers(dest="cmd", required=False)
 
     b = sub.add_parser("build", help="Harvest tokens, join 3 layers, and render observatory.html")
@@ -524,6 +525,7 @@ def main(argv=None) -> int:
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     b.add_argument("--shareable", action="store_true", help="Also emit deep-redacted shareable-observatory.html & shareable-ir.json")
     b.add_argument("--scan-root", type=Path, action="append", dest="scan_roots", default=None, help="Additional parent directory to scan for Git repos")
+    b.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     s = sub.add_parser("summary", help="Print compact JSON or Markdown summary from tokenblame.sqlite / observatory-ir.json")
     s.add_argument("--days", type=int, default=None)
@@ -533,6 +535,7 @@ def main(argv=None) -> int:
     s.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
     s.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
     s.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    s.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     o = sub.add_parser("open", help="Open observatory.html in Orca embedded browser or system browser")
     o.add_argument("--refresh", action="store_true")
@@ -541,6 +544,7 @@ def main(argv=None) -> int:
     o.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
     o.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
     o.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    o.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     p = sub.add_parser("precheck-burn", help="Deterministic fail-closed precheck for high-burn alerts (0=alert,1=ok,2=error)")
     p.add_argument("--days", type=int, default=2)
@@ -551,6 +555,7 @@ def main(argv=None) -> int:
     p.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
     p.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    p.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     ab = sub.add_parser("ack-burn-alert", help="Commit pending_burn_alert.json candidate keys after confirmed delivery")
     ab.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
@@ -560,7 +565,30 @@ def main(argv=None) -> int:
     rh.add_argument("--spool-file", type=Path, default=DEFAULT_OUT_DIR / "commit_provenance.jsonl")
     rh.add_argument("--emit-empty-json", action="store_true")
 
+    ini = sub.add_parser("init", help="Safely install (or --uninstall) 1:1 commit provenance hooks for detected agents")
+    ini.add_argument("--claude", action="store_true", help="Target Claude Code (~/.claude/settings.json)")
+    ini.add_argument("--gemini", action="store_true", help="Target Gemini CLI (~/.gemini/settings.json)")
+    ini.add_argument("--uninstall", action="store_true", help="Remove TokenBlame hooks while preserving user hooks")
+    ini.add_argument("--dry-run", action="store_true", help="Preview hook changes without writing files")
+    ini.add_argument("--home-dir", type=Path, default=None, help="Override home directory (for testing)")
+    ini.add_argument("--json", action="store_true", dest="as_json")
+
+    doc = sub.add_parser("doctor", help="Inspect runtime prerequisites, agent transcript roots, hooks, and SQLite store")
+    doc.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    doc.add_argument("--home-dir", type=Path, default=None, help="Override home directory (for testing)")
+    doc.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
+    doc.add_argument("--json", action="store_true", dest="as_json")
+
     args = parser.parse_args(argv)
+    tz_override = getattr(args, "tz", None)
+    if tz_override:
+        try:
+            resolve_local_tz(tz_override)
+        except Exception as exc:
+            print(f"invalid --tz value {tz_override!r}: {exc}", file=sys.stderr)
+            return 2
+        os.environ["TOKENBLAME_TZ"] = tz_override
+
     if args.cmd is None:
         build_command()
         summary_command(DEFAULT_OUT_DIR, DEFAULT_GWL_CURRENT, DEFAULT_WL_ROOT, days=30)
@@ -592,6 +620,40 @@ def main(argv=None) -> int:
         return ack_burn_alert_command(args.out_dir)
     if args.cmd == "record-hook":
         return record_hook_command(args.provider, args.spool_file, args.emit_empty_json)
+    if args.cmd == "init":
+        selected: list[str] = []
+        if args.claude:
+            selected.append("claude")
+        if args.gemini:
+            selected.append("gemini_cli")
+        res = init_hooks(
+            home_dir=args.home_dir,
+            providers=tuple(selected) if selected else ("auto",),
+            uninstall=args.uninstall,
+            dry_run=args.dry_run,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            if not res["results"]:
+                print("No supported agent config directories (~/.claude or ~/.gemini) detected.")
+            for item in res["results"]:
+                bak = f" (backup: {item['backup_path']})" if item.get("backup_path") else ""
+                print(f"[{item['provider']}] {item['status']}: {item['settings_path']}{bak}")
+        return 0 if all(r.get("status") != "error" for r in res["results"]) else 2
+    if args.cmd == "doctor":
+        rep = run_doctor(home_dir=args.home_dir, out_dir=args.out_dir, tz_name=tz_override)
+        if args.as_json:
+            print(json.dumps(rep, indent=2))
+        else:
+            print(f"# TokenBlame Doctor ({rep['status']})")
+            print(f"- Python: {rep['python_version']} | git: {'ok' if rep['git_available'] else 'MISSING'} | TZ: {rep['timezone']}")
+            detected = ", ".join(k for k, v in rep["agents_detected"].items() if v) or "none"
+            print(f"- Agent log roots detected: {detected}")
+            hooks_s = ", ".join(f"{k}={v}" for k, v in rep["hooks_status"].items())
+            print(f"- 1:1 Provenance hooks: {hooks_s}")
+            print(f"- Store: {rep['out_dir']} (sqlite={'yes' if rep['sqlite_store_exists'] else 'no'}, spool_records={rep['provenance_spool_records']})")
+        return 0 if rep["status"] == "OK" else 1
     return 2
 
 

@@ -15,10 +15,9 @@ from zoneinfo import ZoneInfo
 
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
-from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets
+from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
 from tokenblame.survival import REVERT_SUBJ_RE, measure_30d_line_survival, scan_repo_reverts
 
-SEOUL_TZ = ZoneInfo("Asia/Seoul")
 SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 
 
@@ -32,7 +31,7 @@ def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
         d = dt.datetime.fromisoformat(s)
         if d.tzinfo is None:
             d = d.replace(tzinfo=dt.timezone.utc)
-        return (d.astimezone(SEOUL_TZ).strftime("%Y-%m-%d"), d.timestamp())
+        return (d.astimezone(resolve_local_tz()).strftime("%Y-%m-%d"), d.timestamp())
     except Exception:
         return ("unknown", 0.0)
 
@@ -293,8 +292,9 @@ def _fetch_repo_commits_cached(
                 oid, at_str, subj = parts
                 try:
                     ep_sec = float(at_str)
-                    day = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(SEOUL_TZ).strftime("%Y-%m-%d")
-                    iso_ts = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(SEOUL_TZ).isoformat()
+                    local_tz = resolve_local_tz()
+                    day = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d")
+                    iso_ts = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(local_tz).isoformat()
                 except Exception:
                     continue
                 commits.append({

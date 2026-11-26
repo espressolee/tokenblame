@@ -1,7 +1,7 @@
-# TokenBlame (`v2.0`)
+# TokenBlame (`v2.1`)
 
 **Don't just count AI coding tokens — blame them.**  
-*Zero-config, 100% offline multi-agent token ledger with 1:1 Git commit provenance, 30-day `git blame` patch survival rates, and root-cause burn forensics.*
+*Zero-config, 100% offline multi-agent token ledger with 1:1 Git commit provenance, Squash-Merge-resilient 30-day `git blame` patch survival rates, and root-cause burn forensics.*
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
 
@@ -49,6 +49,17 @@ tokenblame open --shareable
 # Sub-10ms filtered queries powered by indexed observatory.sqlite:
 tokenblame summary --days 7
 tokenblame summary --days 30 --lane my-repo --json
+
+# Check environment, detected agent logs, timezone, and hook status:
+tokenblame doctor
+
+# One-click 1:1 provenance hook setup (with automatic backup & --uninstall):
+tokenblame init
+tokenblame init --dry-run
+tokenblame init --uninstall
+
+# Override local OS timezone when needed:
+tokenblame summary --days 7 --tz America/New_York
 ```
 
 By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `~/dev`, `~/src`, `~/work`, `~/repos`, and `~/GitHub` (plus repeatable `--scan-root /custom/dir`) and writes all local artifacts with `0600` permissions to:

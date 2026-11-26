@@ -12,7 +12,7 @@ from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
-from tokenblame.schema import SessionRecord, TokenBuckets
+from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
@@ -179,7 +179,7 @@ def extract_commit_oids_from_text(text: str) -> list[str]:
 
 
 def _to_seoul_time(ts_val: Any) -> tuple[str, str, float]:
-    """Convert ISO string or epoch s/ms to (YYYY-MM-DD in Asia/Seoul, ISO string, UTC epoch)."""
+    """Convert ISO string or epoch s/ms to (YYYY-MM-DD in local tz, ISO string, UTC epoch)."""
     if ts_val is None or ts_val == "":
         return ("unknown", "", 0.0)
     try:
@@ -195,7 +195,7 @@ def _to_seoul_time(ts_val: Any) -> tuple[str, str, float]:
                 d = d.replace(tzinfo=dt.timezone.utc)
         else:
             return ("unknown", "", 0.0)
-        local = d.astimezone(SEOUL_TZ)
+        local = d.astimezone(resolve_local_tz())
         return (local.strftime("%Y-%m-%d"), local.isoformat(), d.timestamp())
     except Exception:
         return ("unknown", str(ts_val), 0.0)

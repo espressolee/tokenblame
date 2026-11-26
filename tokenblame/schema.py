@@ -2,10 +2,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import datetime as dt
+import os
 import re
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 SCHEMA_VERSION = "gwl-token-ledger/2.0"
+
+
+def resolve_local_tz(tz_name: str | None = None) -> dt.tzinfo:
+    """Resolve effective timezone: explicit arg > TOKENBLAME_TZ env > OS local tz > UTC."""
+    chosen = (tz_name or os.environ.get("TOKENBLAME_TZ") or "").strip()
+    if chosen:
+        return ZoneInfo(chosen)
+    local_tz = dt.datetime.now().astimezone().tzinfo
+    return local_tz if local_tz is not None else dt.timezone.utc
 
 # Exact verified 2026 API List-Price per 1M tokens in USD:
 # (uncached_input, cache_write, cache_read, generated_output, pricing_source)
@@ -150,7 +162,7 @@ class SessionRecord:
     model: str
     status: str             # MEASURED | UNEXPOSED_LOCALLY
     bucket_fidelity: str    # 4_bucket | total_only | unexposed
-    day: str                # YYYY-MM-DD (Asia/Seoul)
+    day: str                # YYYY-MM-DD (local timezone)
     timestamp: str          # ISO-8601
     epoch_sec: float = 0.0
     speed_tier: str = "standard"

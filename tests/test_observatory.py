@@ -1052,6 +1052,79 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertEqual(res["per_oid"][deleted_ancestor_oid]["surviving"], 0)
             self.assertNotIn(deleted_ancestor_oid, res["squash_fallback_oids"])
 
+    def test_init_hooks_install_idempotent_backup_and_uninstall_preserves_user_hooks(self):
+        from tokenblame.cli import main as tb_main
+        from tokenblame.hooks import init_hooks, run_doctor
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / ".claude").mkdir()
+            (home / ".gemini").mkdir()
+            claude_settings = home / ".claude" / "settings.json"
+            existing = {
+                "theme": "dark",
+                "hooks": {
+                    "PostToolUse": [
+                        {"matcher": "Edit", "hooks": [{"type": "command", "command": "echo user-hook"}]}
+                    ]
+                },
+            }
+            claude_settings.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+
+            # Dry run makes no writes
+            dry = init_hooks(home_dir=home, dry_run=True)
+            self.assertEqual(set(dry["providers_targeted"]), {"claude", "gemini_cli"})
+            self.assertFalse((home / ".claude" / "settings.json.tokenblame.bak").exists())
+
+            # Install creates backup, preserves existing user hook, and is idempotent
+            inst1 = init_hooks(home_dir=home)
+            statuses1 = {r["provider"]: r["status"] for r in inst1["results"]}
+            self.assertEqual(statuses1, {"claude": "installed", "gemini_cli": "installed"})
+            self.assertTrue((home / ".claude" / "settings.json.tokenblame.bak").is_file())
+            after = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(after["theme"], "dark")
+            self.assertEqual(len(after["hooks"]["PostToolUse"]), 2)
+
+            inst2 = init_hooks(home_dir=home)
+            statuses2 = {r["provider"]: r["status"] for r in inst2["results"]}
+            self.assertEqual(statuses2, {"claude": "already_installed", "gemini_cli": "already_installed"})
+
+            # Doctor sees both hooks installed and honors --tz override
+            doc = run_doctor(home_dir=home, out_dir=home / "obs", tz_name="UTC")
+            self.assertEqual(doc["timezone"], "UTC")
+            self.assertEqual(doc["hooks_status"]["claude"], "installed")
+            self.assertEqual(doc["hooks_status"]["gemini_cli"], "installed")
+
+            # Uninstall via CLI removes only tokenblame hooks and preserves user hook
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = tb_main(["init", "--uninstall", "--home-dir", str(home), "--json"])
+            self.assertEqual(rc, 0)
+            after_un = json.loads(claude_settings.read_text(encoding="utf-8"))
+            self.assertEqual(after_un["hooks"]["PostToolUse"], existing["hooks"]["PostToolUse"])
+
+    def test_timezone_override_changes_day_bucket_and_rejects_invalid_tz(self):
+        import os
+        from tokenblame.cli import main as tb_main
+        from tokenblame.harvesters import _to_seoul_time
+
+        old_tz = os.environ.get("TOKENBLAME_TZ")
+        try:
+            os.environ["TOKENBLAME_TZ"] = "UTC"
+            day_utc, _, _ = _to_seoul_time("2026-11-26T20:00:00Z")
+            os.environ["TOKENBLAME_TZ"] = "Asia/Seoul"
+            day_kst, _, _ = _to_seoul_time("2026-11-26T20:00:00Z")
+            self.assertEqual(day_utc, "2026-11-26")
+            self.assertEqual(day_kst, "2026-11-27")
+        finally:
+            if old_tz is None:
+                os.environ.pop("TOKENBLAME_TZ", None)
+            else:
+                os.environ["TOKENBLAME_TZ"] = old_tz
+
+        rc_bad = tb_main(["doctor", "--tz", "Not/A_Real_Zone"])
+        self.assertEqual(rc_bad, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
