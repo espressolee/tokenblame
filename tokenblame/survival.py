@@ -1,7 +1,7 @@
 """Post-commit revert detection and cached 30-day line-level survival analysis."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 import os
 from pathlib import Path
 import re
@@ -16,6 +16,72 @@ _SKIP_SURVIVAL_EXTS = frozenset({
     ".lock", ".json", ".jsonl", ".html", ".md", ".svg", ".png",
     ".jpg", ".jpeg", ".gif", ".pdf", ".sqlite", ".db", ".csv", ".txt", ".map",
 })
+
+
+def _normalize_code_line(raw: str) -> str:
+    return " ".join(raw.strip().split())
+
+
+def _is_substantive_line(norm: str) -> bool:
+    return len(norm) >= 10 and any(ch.isalnum() for ch in norm)
+
+
+def _is_commit_ancestor(repo_root: str, oid: str) -> bool:
+    """Return True if `oid` is an ancestor of HEAD (not rewritten by squash/rebase)."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                repo_root,
+                "merge-base",
+                "--is-ancestor",
+                oid,
+                "HEAD",
+            ],
+            capture_output=True,
+            timeout=2,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return True
+
+
+def _extract_commit_added_lines(repo_root: str, oid: str, rel_p: str) -> list[str]:
+    """Extract normalized added lines from `oid` for `rel_p` (used for squash-merge fallback)."""
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                repo_root,
+                "show",
+                "--format=",
+                "--unified=0",
+                oid,
+                "--",
+                rel_p,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+    except Exception:
+        return []
+
+    added: list[str] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("+++ "):
+            continue
+        if line.startswith("+"):
+            added.append(_normalize_code_line(line[1:]))
+    return added
 
 
 def scan_repo_reverts(
@@ -196,6 +262,8 @@ def measure_30d_line_survival(
     selected = eligible_files[:max_files]
 
     per_oid: dict[str, dict[str, int]] = defaultdict(lambda: {"added": 0, "surviving": 0})
+    ancestor_cache: dict[str, bool] = {}
+    squash_fallback_oids: set[str] = set()
     for _, _, rel_p, exists_now in selected:
         oid_map = file_oid_added[rel_p]
         for oid, add_cnt in oid_map.items():
@@ -228,13 +296,48 @@ def measure_30d_line_survival(
             continue
 
         file_surviving: dict[str, int] = defaultdict(int)
+        unmatched_head_lines: Counter[str] = Counter()
+        cur_blame_oid = ""
+        cur_matched_exact = False
         for bline in bp.stdout.splitlines():
             if len(bline) >= 44 and bline[40] == " ":
                 m = BLAME_HDR_RE.match(bline)
                 if m:
-                    b_oid = m.group(1)
-                    if b_oid in oid_set and b_oid in oid_map:
-                        file_surviving[b_oid] += 1
+                    cur_blame_oid = m.group(1)
+                    if cur_blame_oid in oid_set and cur_blame_oid in oid_map:
+                        file_surviving[cur_blame_oid] += 1
+                        cur_matched_exact = True
+                    else:
+                        cur_matched_exact = False
+            elif bline.startswith("\t"):
+                if not cur_matched_exact:
+                    unmatched_head_lines[_normalize_code_line(bline[1:])] += 1
+
+        # Pass 2 (v2.1): Squash-Merge / Rebase line-fingerprint fallback for non-ancestor OIDs
+        if unmatched_head_lines:
+            for oid, add_cnt in oid_map.items():
+                if file_surviving.get(oid, 0) > 0:
+                    continue
+                if oid not in ancestor_cache:
+                    ancestor_cache[oid] = _is_commit_ancestor(repo_root, oid)
+                if ancestor_cache[oid]:
+                    continue
+                added_lines = _extract_commit_added_lines(repo_root, oid, rel_p)
+                if not added_lines:
+                    continue
+                substantive = [l for l in added_lines if _is_substantive_line(l)]
+                if substantive:
+                    subst_hits = sum((Counter(substantive) & unmatched_head_lines).values())
+                    if subst_hits == 0:
+                        continue
+                matched = 0
+                for norm in added_lines:
+                    if unmatched_head_lines[norm] > 0:
+                        unmatched_head_lines[norm] -= 1
+                        matched += 1
+                if matched > 0:
+                    file_surviving[oid] += min(matched, add_cnt)
+                    squash_fallback_oids.add(oid)
 
         for oid, s_cnt in file_surviving.items():
             per_oid[oid]["surviving"] += min(s_cnt, oid_map[oid])
@@ -245,4 +348,5 @@ def measure_30d_line_survival(
         "added_lines": tot_added,
         "surviving_lines": tot_surv,
         "per_oid": dict(per_oid),
+        "squash_fallback_oids": sorted(squash_fallback_oids),
     }

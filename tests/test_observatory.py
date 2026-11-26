@@ -978,6 +978,80 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertNotIn(canary, s_json)
             self.assertNotIn(canary, s_html)
 
+    def test_squash_merge_line_survival_fallback_and_deleted_ancestor_guard(self):
+        import subprocess
+        from tokenblame.survival import measure_30d_line_survival
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "squash-repo"
+            repo.mkdir()
+            def git(*args: str) -> str:
+                p = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                )
+                return p.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Dev")
+            git("config", "user.email", "dev@example.com")
+            (repo / "service.py").write_text("def base_fn():\n    return 1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "init")
+
+            # Feature branch commit that will be squash-merged into main
+            git("checkout", "-b", "feat/ai-feature")
+            (repo / "service.py").write_text(
+                "def base_fn():\n"
+                "    return 1\n\n"
+                "def ai_pricing_engine(units, rate):\n"
+                "    if units < 0:\n"
+                "        raise ValueError('negative units')\n"
+                "    subtotal = units * rate\n"
+                "    return subtotal\n",
+                encoding="utf-8",
+            )
+            git("add", ".")
+            git("commit", "-m", "feat: add ai_pricing_engine")
+            feat_oid = git("rev-parse", "HEAD")
+
+            # Squash merge into main (rewrites commit OID!)
+            git("checkout", "main")
+            git("merge", "--squash", "feat/ai-feature")
+            git("commit", "-m", "feat: add ai_pricing_engine (#42)")
+
+            # Also create an ancestor commit whose lines are later completely overwritten
+            (repo / "service.py").write_text(
+                (repo / "service.py").read_text(encoding="utf-8")
+                + "\ndef ephemeral_helper():\n    return 'temporary_only'\n",
+                encoding="utf-8",
+            )
+            git("add", ".")
+            git("commit", "-m", "feat: temporary helper")
+            deleted_ancestor_oid = git("rev-parse", "HEAD")
+
+            # Overwrite ephemeral_helper completely on main
+            (repo / "service.py").write_text(
+                "def base_fn():\n"
+                "    return 1\n\n"
+                "def ai_pricing_engine(units, rate):\n"
+                "    if units < 0:\n"
+                "        raise ValueError('negative units')\n"
+                "    subtotal = units * rate\n"
+                "    return subtotal\n",
+                encoding="utf-8",
+            )
+            git("add", ".")
+            git("commit", "-m", "refactor: remove ephemeral_helper")
+
+            res = measure_30d_line_survival(str(repo), [feat_oid, deleted_ancestor_oid])
+            self.assertEqual(res["per_oid"][feat_oid]["added"], 6)
+            self.assertEqual(res["per_oid"][feat_oid]["surviving"], 6)
+            self.assertIn(feat_oid, res["squash_fallback_oids"])
+            # Ancestor whose lines were deleted must stay 0 (no false fallback)
+            self.assertEqual(res["per_oid"][deleted_ancestor_oid]["surviving"], 0)
+            self.assertNotIn(deleted_ancestor_oid, res["squash_fallback_oids"])
+
 
 if __name__ == "__main__":
     unittest.main()
