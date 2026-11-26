@@ -1,0 +1,667 @@
+"""Offline, CSP-sealed HTML renderer for TokenBlame · 3-Layer AI Engineering Observatory v1.1."""
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import html
+from typing import Any
+
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+SCALE = ["#182335", "#123d52", "#126578", "#18a09e", "#75e0c2"]
+
+INTERACTION_SCRIPT = r'''(() => {
+  "use strict";
+  const query = document.getElementById("obs-search");
+  const clearDayBtn = document.getElementById("obs-clear-day");
+  const resetBtn = document.getElementById("obs-reset");
+  const summaryEl = document.getElementById("obs-summary");
+  const dayGroups = Array.from(document.querySelectorAll(".day-group"));
+  const heatCells = Array.from(document.querySelectorAll("button.heat-cell"));
+  const grainBtns = Array.from(document.querySelectorAll(".grain-btn"));
+  const provBtns = Array.from(document.querySelectorAll(".prov-btn"));
+  const kindBtns = Array.from(document.querySelectorAll(".kind-btn"));
+  const modelRows = Array.from(document.querySelectorAll("#model-tbody tr"));
+
+  const SCALE = ["#182335", "#123d52", "#126578", "#18a09e", "#75e0c2"];
+  let selectedDay = "";
+  let activeProvider = "all";
+  let activeKind = "all";
+  let activeGrain = "generated_output";
+
+  function fmtNum(n) {
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+    return String(Math.round(n));
+  }
+
+  function updateHeatmap() {
+    let maxVal = 0;
+    for (const c of heatCells) {
+      const v = Number(c.dataset[activeGrain] || "0");
+      if (v > maxVal) maxVal = v;
+    }
+    for (const c of heatCells) {
+      const v = Number(c.dataset[activeGrain] || "0");
+      let idx = 0;
+      if (v > 0 && maxVal > 0) {
+        const ratio = v / maxVal;
+        if (ratio <= 0.15) idx = 1;
+        else if (ratio <= 0.35) idx = 2;
+        else if (ratio <= 0.65) idx = 3;
+        else idx = 4;
+      }
+      c.style.background = SCALE[idx];
+      const lbl = activeGrain === "cost" ? `$${v.toFixed(2)}` : fmtNum(v);
+      c.title = `${c.dataset.day}: ${lbl} (${activeGrain})`;
+      c.classList.toggle("selected", Boolean(selectedDay) && c.dataset.day === selectedDay);
+    }
+    for (const b of grainBtns) {
+      b.setAttribute("aria-pressed", String(b.dataset.grain === activeGrain));
+    }
+  }
+
+  function applyFilters() {
+    const needle = (query.value || "").trim().toLowerCase();
+    const filteringActive = Boolean(needle || selectedDay || activeProvider !== "all" || activeKind !== "all");
+    let visibleDays = 0;
+    let visibleItems = 0;
+
+    for (const row of modelRows) {
+      const pMatch = activeProvider === "all" || row.dataset.provider === activeProvider;
+      row.hidden = !pMatch;
+    }
+
+    for (const dg of dayGroups) {
+      const dayOk = !selectedDay || dg.dataset.day === selectedDay;
+      let dayHasVisible = false;
+      for (const item of dg.querySelectorAll(".obs-item")) {
+        const pOk = activeProvider === "all" || !item.dataset.provider || item.dataset.provider === activeProvider;
+        const kOk = activeKind === "all" || item.dataset.kind === activeKind;
+        const tOk = !needle || item.textContent.toLowerCase().includes(needle);
+        const show = dayOk && pOk && kOk && tOk;
+        item.hidden = !show;
+        if (show) {
+          visibleItems += 1;
+          dayHasVisible = true;
+        }
+      }
+      for (const sub of dg.querySelectorAll(".sub-group")) {
+        const anySubVisible = Array.from(sub.querySelectorAll(".obs-item")).some((el) => !el.hidden);
+        sub.hidden = !anySubVisible;
+      }
+      dg.hidden = !dayHasVisible;
+      if (dayHasVisible) {
+        visibleDays += 1;
+        if (filteringActive) dg.open = true;
+      }
+    }
+
+    clearDayBtn.hidden = !selectedDay;
+    const dayTxt = selectedDay ? ` on ${selectedDay}` : "";
+    summaryEl.textContent = `Showing ${visibleItems} items across ${visibleDays} active days${dayTxt} (provider=${activeProvider}, type=${activeKind})`;
+    updateHeatmap();
+  }
+
+  for (const b of grainBtns) {
+    b.addEventListener("click", () => {
+      activeGrain = b.dataset.grain;
+      updateHeatmap();
+    });
+  }
+
+  for (const b of provBtns) {
+    b.addEventListener("click", () => {
+      activeProvider = b.dataset.provider;
+      for (const pb of provBtns) pb.setAttribute("aria-pressed", String(pb === b));
+      applyFilters();
+    });
+  }
+
+  for (const b of kindBtns) {
+    b.addEventListener("click", () => {
+      activeKind = b.dataset.kind;
+      for (const kb of kindBtns) kb.setAttribute("aria-pressed", String(kb === b));
+      applyFilters();
+    });
+  }
+
+  for (const cell of heatCells) {
+    cell.addEventListener("click", () => {
+      selectedDay = selectedDay === cell.dataset.day ? "" : cell.dataset.day;
+      applyFilters();
+    });
+  }
+
+  query.addEventListener("input", applyFilters);
+  clearDayBtn.addEventListener("click", () => {
+    selectedDay = "";
+    applyFilters();
+  });
+  resetBtn.addEventListener("click", () => {
+    query.value = "";
+    selectedDay = "";
+    activeProvider = "all";
+    activeKind = "all";
+    for (const pb of provBtns) pb.setAttribute("aria-pressed", String(pb.dataset.provider === "all"));
+    for (const kb of kindBtns) kb.setAttribute("aria-pressed", String(kb.dataset.kind === "all"));
+    for (const dg of dayGroups) dg.open = dg.dataset.defaultOpen === "1";
+    applyFilters();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "/" && document.activeElement !== query) {
+      e.preventDefault();
+      query.focus();
+    } else if (e.key === "Escape") {
+      selectedDay = "";
+      query.value = "";
+      applyFilters();
+    }
+  });
+
+  applyFilters();
+})();'''
+
+
+def _esc(v: Any) -> str:
+    return html.escape(str(v), quote=True)
+
+
+def _fmt_tok(n: int) -> str:
+    if n >= 1_000_000_000:
+        return f"{n / 1_000_000_000:.2f}B"
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _script_sha256_b64() -> str:
+    return base64.b64encode(
+        hashlib.sha256(INTERACTION_SCRIPT.encode("utf-8")).digest()
+    ).decode("ascii")
+
+
+def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
+    if not heatmap_days:
+        return "", 1
+    by_day = {d["day"]: d for d in heatmap_days}
+    first = dt.date.fromisoformat(heatmap_days[0]["day"])
+    last = dt.date.fromisoformat(heatmap_days[-1]["day"])
+    origin = first - dt.timedelta(days=first.weekday())
+    weeks = ((last - origin).days // 7) + 1
+
+    parts = [
+        '<span class="weekday" style="grid-row:2">M</span>',
+        '<span class="weekday" style="grid-row:4">W</span>',
+        '<span class="weekday" style="grid-row:6">F</span>',
+    ]
+    prior_month = None
+    cur = first
+    while cur <= last:
+        ds = cur.isoformat()
+        col = ((cur - origin).days // 7) + 2
+        row = cur.weekday() + 2
+        mkey = (cur.year, cur.month)
+        if mkey != prior_month:
+            parts.append(
+                f'<span class="month" style="grid-column:{col};grid-row:1">'
+                f'{MONTHS[cur.month - 1]}</span>'
+            )
+            prior_month = mkey
+        d = by_day.get(ds, {})
+        parts.append(
+            f'<button type="button" class="heat-cell" '
+            f'style="grid-column:{col};grid-row:{row};background:{SCALE[0]}" '
+            f'data-day="{ds}" '
+            f'data-generated_output="{int(d.get("generated_output", 0))}" '
+            f'data-fresh_input="{int(d.get("fresh_input", 0))}" '
+            f'data-commits="{int(d.get("commits", 0))}" '
+            f'data-cost="{float(d.get("cost_usd", 0.0)):.2f}" '
+            f'title="{ds}"></button>'
+        )
+        cur += dt.timedelta(days=1)
+
+    return "".join(parts), weeks
+
+
+def _pricing_badge(src: str) -> str:
+    cls_map = {
+        "official_snapshot": ("ok", "official"),
+        "official_fast_mode": ("warn", "fast 2x"),
+        "verified_sol_alias": ("commit", "sol-alias"),
+        "sol_tier_alias": ("commit", "sol-tier"),
+        "astra_tier_alias": ("commit", "astra-tier"),
+        "tier_alias": ("commit", "tier-alias"),
+        "unpriced": ("warn", "unpriced"),
+    }
+    cls, lbl = cls_map.get(src, ("", src))
+    return f'<span class="badge {cls}">{_esc(lbl)}</span>'
+
+
+def _attr_badge(attr: str) -> str:
+    cls_map = {
+        "VERIFIED_OUTCOME": "ok",
+        "REPO_EXPLORATION": "commit",
+        "NON_GIT_WORKSPACE": "",
+        "HIGH_BURN_NO_COMMIT": "warn",
+    }
+    return f'<span class="badge {cls_map.get(attr, "")}">{_esc(attr)}</span>'
+
+
+def _causality_badge(tier: str) -> str:
+    if not tier or tier == "NONE":
+        return ""
+    cls_map = {
+        "EXACT_HOOK_OID": ("ok", "1:1 HOOK"),
+        "GIT_SHA_META": ("commit", "SHA_META"),
+        "TIME_WINDOW_HEURISTIC": ("", "WINDOW_HEURISTIC"),
+        "EPISODE_DAY_MATCH": ("", "DAY_EPISODE"),
+    }
+    cls, lbl = cls_map.get(tier, ("", tier))
+    return f'<span class="badge {cls}">{_esc(lbl)}</span>'
+
+
+def _durability_badge(dur: str) -> str:
+    if dur == "REVERTED":
+        return '<span class="badge warn">REVERTED</span>'
+    if dur == "PARTIAL_REVERT":
+        return '<span class="badge warn">PARTIAL_REVERT</span>'
+    return ""
+
+
+def _forensics_line(fx: Any) -> str:
+    if not isinstance(fx, dict):
+        return ""
+    parts: list[str] = []
+    spikes = fx.get("top_spikes") or []
+    if spikes:
+        sp = spikes[0]
+        tools_s = f" [{', '.join(_esc(t) for t in (sp.get('tools') or [])[:3])}]" if sp.get("tools") else ""
+        parts.append(
+            f"Peak #{int(sp.get('turn') or 0)}: Out {_fmt_tok(int(sp.get('out') or 0))} / Fresh {_fmt_tok(int(sp.get('fresh_in') or 0))}{tools_s}"
+        )
+    tc = fx.get("tool_counts") or {}
+    if tc:
+        top_t = " · ".join(f"{_esc(k)}×{int(v)}" for k, v in list(tc.items())[:4])
+        parts.append(f"Tools: {top_t}")
+    if not parts:
+        return ""
+    return f'<div class="fx-line">{" | ".join(parts)}</div>'
+
+
+def render_observatory_html(ir: dict[str, Any]) -> str:
+    """Render standalone offline Observatory HTML with strict CSP hash."""
+    script_b64 = _script_sha256_b64()
+    csp = (
+        "default-src 'none'; style-src 'unsafe-inline'; "
+        f"script-src 'sha256-{script_b64}'; connect-src 'none'; "
+        "img-src 'none'; media-src 'none'; font-src 'none'; "
+        "object-src 'none'; frame-src 'none'; worker-src 'none'; "
+        "base-uri 'none'; form-action 'none'"
+    )
+
+    totals = ir["totals"]
+    mb = totals["measured_buckets"]
+    fresh_in = mb["fresh_input"]
+    cached_rd = mb["cached_read"]
+    gen_out = mb["generated_output"]
+    reas_out = mb["reasoning_output"]
+    cache_hit_pct = (
+        round(100.0 * cached_rd / (cached_rd + fresh_in), 1)
+        if (cached_rd + fresh_in) > 0
+        else 0.0
+    )
+    purged_files = int((ir.get("harvest_stats") or {}).get("retained_purged_files", 0))
+
+    # 4-Category Attribution Cards
+    ab = totals.get("attribution_breakdown") or {}
+    attr_cards_meta = [
+        ("VERIFIED_OUTCOME", "Artifact-Linked", "ok", "Linked to commits or same-day episodes/handoffs (link != causal proof)"),
+        ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
+        ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit (triage queue, not waste label)"),
+        ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Coursework, home, or non-repo dirs"),
+    ]
+    attr_cards_html = []
+    for key, title, cls, desc in attr_cards_meta:
+        row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": 0.0}
+        attr_cards_html.append(
+            f'<div class="attr-card {cls}">'
+            f'<div class="attr-top"><strong>{_esc(title)}</strong><span>{row["output_share_pct"]}% out</span></div>'
+            f'<div class="attr-val">{_fmt_tok(row["generated_output"])} out · ${row["api_equiv_cost_usd"]:,.2f}</div>'
+            f'<div class="attr-sub">{row["sessions"]:,} sessions · {_esc(desc)}</div>'
+            '</div>'
+        )
+
+    # Model rows HTML
+    model_rows_html = []
+    for r in ir["models"]:
+        cost_str = f"${r['api_equiv_cost_usd']:,.2f}" if r["api_equiv_cost_usd"] is not None else "Unpriced"
+        share_w = max(2, min(100, r["output_share_pct"]))
+        fast_tag = ' <span class="badge warn">fast</span>' if r.get("speed_tier") == "fast" else ""
+        model_rows_html.append(
+            f'<tr data-provider="{_esc(r["provider"])}">'
+            f'<td><code>{_esc(r["model"])}</code>{fast_tag}</td>'
+            f'<td><span class="badge prov-{_esc(r["provider"])}">{_esc(r["provider"])}</span></td>'
+            f'<td>{_pricing_badge(r.get("pricing_source", "unpriced"))}</td>'
+            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n)</span></td>'
+            f'<td class="num">{_fmt_tok(r["fresh_input"])}</td>'
+            f'<td class="num muted">{_fmt_tok(r["cached_read"])}</td>'
+            f'<td class="num"><strong>{_fmt_tok(r["generated_output"])}</strong></td>'
+            f'<td><div class="bar-wrap"><div class="bar-fill" style="width:{share_w}%"></div><span>{r["output_share_pct"]}%</span></div></td>'
+            f'<td class="num">{_esc(cost_str)}</td>'
+            '</tr>'
+        )
+
+    heat_html, week_count = _heatmap_markup(ir["heatmap"])
+
+    # True High-Burn No-Commit Radar
+    burn_cards = []
+    for b in ir["futile_burn"][:10]:
+        bk = b["buckets"]
+        cost_s = f"${b['api_equiv_cost_usd']:.2f}" if b.get("api_equiv_cost_usd") is not None else "unpriced"
+        fx = b.get("forensics") or {}
+        lw_html = f' <span class="badge warn">{_esc(fx["loop_warning"])}</span>' if fx.get("loop_warning") else ""
+        burn_cards.append(
+            '<div class="mini-card">'
+            f'<div class="mini-top"><code>{_esc(b["model"])}</code><span><span class="badge warn">HIGH_BURN</span>{lw_html}</span></div>'
+            f'<div class="mini-meta">{_esc(b["day"])} · {_esc(b.get("repo_name") or b.get("lane") or "Repo")} · {_esc(b["provider"])}</div>'
+            f'<div class="mini-stats">Out: <b>{_fmt_tok(bk["generated_output"])}</b> · Fresh: {_fmt_tok(bk["fresh_input"])} · Est: {_esc(cost_s)}</div>'
+            f'{_forensics_line(fx)}'
+            '</div>'
+        )
+
+    # Burden episodes HTML
+    burden_cards = []
+    for ep in ir["burden_episodes"][:10]:
+        oc = ep["oracle"]
+        oc_scope = ep.get("oracle_scope") or oc
+        oc_lbl = "cross-session review" if oc_scope == "cross_session_review" else oc
+        oc_cls = "ok" if oc in ("test", "merge") else ("commit" if oc_scope == "cross_session_review" else "warn")
+        burden_cards.append(
+            '<div class="mini-card">'
+            f'<div class="mini-top"><code>{_esc(ep["episode_id"][:42])}</code><span class="badge {oc_cls}">oracle:{_esc(oc_lbl)}</span></div>'
+            f'<div class="mini-meta">{_esc(ep["day"])} · {_esc(ep["line"])} · {_esc(ep["model"])}</div>'
+            f'<div class="mini-stats">Re-explain: <b>{int(ep["d3_reexplain"])}</b> · Corrections: <b>{int(ep["d3_corrections"])}</b> · Blocked: {ep["d3_blocked_hours"]}h</div>'
+            '</div>'
+        )
+
+    # Hierarchical Day Accordions Feed (recent 14 days open by default, zero truncation)
+    feed_html = []
+    for idx, fd in enumerate(ir["feed"]):
+        open_attr = " open" if idx < 14 else ""
+        def_open = "1" if idx < 14 else "0"
+        sections = []
+
+        if fd["episode_list"]:
+            ep_items = []
+            for ep in fd["episode_list"]:
+                oc = ep["oracle"]
+                oc_scope = ep.get("oracle_scope") or oc
+                oc_lbl = "cross-session review" if oc_scope == "cross_session_review" else oc
+                oc_cls = "ok" if oc in ("test", "merge", "done") else ("commit" if oc_scope == "cross_session_review" else "warn")
+                kind_lbl = "HANDOFF" if ep.get("kind") == "handoff" else "EPISODE"
+                ep_items.append(
+                    f'<article class="obs-item ep-item" data-kind="episode" data-provider="">'
+                    f'<span class="badge {oc_cls}">{kind_lbl} · {_esc(oc_lbl)}</span>'
+                    f'<code class="item-id">{_esc(ep["episode_id"])}</code>'
+                    f'<span class="muted">{_esc(ep["line"])} · {_esc(ep["model"])}</span>'
+                    f'<div class="item-body">{_esc(ep["task"])}</div>'
+                    '</article>'
+                )
+            sections.append(
+                f'<div class="sub-group"><div class="sub-title">Episodes &amp; Handoffs ({len(ep_items)})</div>{"".join(ep_items)}</div>'
+            )
+
+        if fd["session_list"]:
+            sess_items = []
+            for s in fd["session_list"]:
+                bk = s["buckets"]
+                cost_s = f"${s['api_equiv_cost_usd']:.2f}" if s.get("api_equiv_cost_usd") is not None else "unpriced"
+                loc = s.get("repo_name") or s.get("lane") or "Unmapped"
+                sid_short = str(s.get("session_id") or "")[:8]
+                ep_cnt = len(s.get("linked_episodes") or [])
+                ep_hint = f" · {ep_cnt} eps" if ep_cnt else ""
+                fx = s.get("forensics") or {}
+                lw_badge = f'<span class="badge warn">{_esc(fx["loop_warning"])}</span>' if fx.get("loop_warning") else ""
+                show_fx = bool(fx.get("loop_warning")) or s.get("attribution") == "HIGH_BURN_NO_COMMIT" or bk["generated_output"] >= 15_000
+                fx_markup = _forensics_line(fx) if show_fx else ""
+                sess_items.append(
+                    f'<article class="obs-item sess-item" data-kind="session" data-provider="{_esc(s["provider"])}">'
+                    f'<span class="badge prov-{_esc(s["provider"])}">{_esc(s["provider"])}</span>'
+                    f'<code>{_esc(s["model"])}</code>'
+                    f'<span class="muted">#{_esc(sid_short)}</span>'
+                    f'{_attr_badge(s["attribution"])}'
+                    f'{_causality_badge(s.get("causality_tier", "NONE"))}'
+                    f'{_durability_badge(s.get("outcome_durability", "N/A"))}'
+                    f'{lw_badge}'
+                    f'<span class="muted">{_esc(loc)} · {s["request_count"]} reqs · {len(s.get("linked_oids", []))} commits{ep_hint}</span>'
+                    f'<div class="item-stats">Out <b>{_fmt_tok(bk["generated_output"])}</b> (reason {_fmt_tok(bk["reasoning_output"])}) · Fresh {_fmt_tok(bk["fresh_input"])} · CacheRead {_fmt_tok(bk["cached_read"])} · {_esc(cost_s)}</div>'
+                    f'{fx_markup}'
+                    '</article>'
+                )
+            sections.append(
+                f'<div class="sub-group"><div class="sub-title">Agent Sessions ({len(sess_items)})</div>{"".join(sess_items)}</div>'
+            )
+
+        if fd["commit_list"]:
+            commit_items = []
+            for c in fd["commit_list"]:
+                lanes = ", ".join(c["lanes"])
+                rev_badge = '<span class="badge warn">REVERTED</span>' if c.get("reverted_by") else ""
+                commit_items.append(
+                    f'<article class="obs-item commit-item" data-kind="commit" data-provider="">'
+                    f'<span class="badge commit">COMMIT</span>'
+                    f'{rev_badge}'
+                    f'<code class="oid">{_esc(c["short_oid"])}</code>'
+                    f'<span class="muted">{_esc(lanes)} · {_esc(", ".join(c["repos"]))}</span>'
+                    f'<div class="item-subj">{_esc(c["subject"])}</div>'
+                    '</article>'
+                )
+            sections.append(
+                f'<div class="sub-group"><div class="sub-title">Commits ({len(commit_items)})</div>{"".join(commit_items)}</div>'
+            )
+
+        if not sections:
+            continue
+
+        feed_html.append(
+            f'<details class="day-group" data-day="{_esc(fd["day"])}" data-default-open="{def_open}"{open_attr}>'
+            f'<summary class="day-head">'
+            f'<h3>{_esc(fd["day"])}</h3>'
+            f'<div class="day-pills">'
+            f'<span>{fd["commits"]} commits</span>'
+            f'<span>{fd["episodes"]} outcomes</span>'
+            f'<span>{len(fd["session_list"])} sessions</span>'
+            f'<span>Out <b>{_fmt_tok(fd["generated_output"])}</b></span>'
+            f'<span>Fresh {_fmt_tok(fd["fresh_input"])}</span>'
+            f'<span>Est ${fd["cost_usd"]:,.2f}</span>'
+            f'</div></summary>'
+            f'<div class="day-items">{"".join(sections)}</div>'
+            '</details>'
+        )
+
+    dur = totals.get("durability") or {}
+    commit_surv = dur.get("commit_survival_pct", 100.0)
+    line_surv = dur.get("line_survival_30d_pct")
+    line_surv_txt = f"{line_surv}% 30d line survival" if line_surv is not None else "HEAD revert check"
+    eyebrow_txt = (
+        "TokenBlame · 3-Layer AI Engineering Observatory · Shareable Redacted Edition · Zero Private Paths"
+        if ir.get("shareable_redacted")
+        else "TokenBlame · 3-Layer AI Engineering Observatory · Offline · 4-Bucket & 4-Tier Attributed"
+    )
+
+    return f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{csp}">
+<title>TokenBlame v2.0 — AI Token &amp; Patch Survival Observatory</title>
+<style>
+:root{{color-scheme:dark;--bg:#070b13;--panel:rgba(16,24,39,.88);--line:#24344d;--muted:#8fa3bf;--text:#eef4ff;--accent:#75e0c2;--accent2:#77a7ff;--warn:#ffb86c;--ok:#50fa7b}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:radial-gradient(circle at 10% -5%,#152b4a,transparent 36rem),radial-gradient(circle at 90% 5%,#123836,transparent 30rem),var(--bg);color:var(--text);font:14px/1.55 ui-sans-serif,system-ui,-apple-system,sans-serif}}
+[hidden]{{display:none!important}}
+.w{{width:min(1260px,100%);margin:auto;padding:34px 22px 80px}}
+.hero,.panel{{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:22px;margin-bottom:20px}}
+.eyebrow{{color:var(--accent);font:700 11px ui-monospace,monospace;letter-spacing:.12em;text-transform:uppercase}}
+h1{{margin:8px 0 6px;font-size:clamp(26px,4vw,40px);letter-spacing:-.03em}}
+h2{{margin:0 0 12px;font-size:17px}}
+.sub{{color:var(--muted);font-size:13px}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px;margin-top:18px}}
+.kpi{{background:rgba(7,11,19,.55);border:1px solid rgba(119,167,255,.22);border-radius:12px;padding:14px}}
+.kpi strong{{display:block;font-size:22px;font-variant-numeric:tabular-nums}}
+.kpi span{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
+.kpi small{{display:block;color:var(--accent);font-size:11px;margin-top:4px}}
+.attr-strip{{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:14px}}
+.attr-card{{padding:11px 13px;border-radius:11px;border:1px solid var(--line);background:rgba(8,14,24,.65)}}
+.attr-card.ok{{border-color:rgba(80,250,123,.3)}}
+.attr-card.commit{{border-color:rgba(119,167,255,.3)}}
+.attr-card.warn{{border-color:rgba(255,184,108,.3)}}
+.attr-top{{display:flex;justify-content:space-between;font-size:12px}}
+.attr-val{{font-size:15px;font-weight:700;margin-top:3px;font-variant-numeric:tabular-nums}}
+.attr-sub{{font-size:11px;color:var(--muted);margin-top:2px}}
+.notice{{margin-top:14px;padding:10px 14px;border-radius:10px;background:rgba(255,184,108,.08);border:1px solid rgba(255,184,108,.3);color:#ffd69a;font-size:12px}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th,td{{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}}
+th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
+.num{{text-align:right;font-variant-numeric:tabular-nums}}
+.muted{{color:var(--muted)}}
+.badge{{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}}
+.badge.ok{{color:var(--ok);border-color:rgba(80,250,123,.35);background:rgba(80,250,123,.1)}}
+.badge.warn{{color:var(--warn);border-color:rgba(255,184,108,.35);background:rgba(255,184,108,.1)}}
+.badge.commit{{color:var(--accent2);border-color:rgba(119,167,255,.35)}}
+.badge.prov-claude{{color:#d4b3ff;border-color:rgba(212,179,255,.35)}}
+.badge.prov-codex{{color:#75e0c2;border-color:rgba(117,224,194,.35)}}
+.badge.prov-gemini_cli{{color:#77a7ff;border-color:rgba(119,167,255,.35)}}
+.badge.prov-antigravity{{color:#ffd166;border-color:rgba(255,209,102,.35)}}
+.bar-wrap{{display:flex;align-items:center;gap:8px;min-width:110px}}
+.bar-fill{{height:7px;border-radius:4px;background:linear-gradient(90deg,var(--accent2),var(--accent))}}
+.panel-head{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}}
+.btn-group{{display:flex;flex-wrap:wrap;gap:6px}}
+button{{cursor:pointer;border:1px solid var(--line);background:#0d1524;color:var(--text);padding:6px 11px;border-radius:9px;font-size:12px}}
+button[aria-pressed="true"]{{border-color:var(--accent);background:rgba(117,224,194,.14);color:#cafff0}}
+.heat-scroll{{overflow-x:auto;padding:4px 0 8px}}
+.heat{{display:grid;grid-template-columns:28px repeat(var(--weeks),12px);grid-template-rows:16px repeat(7,12px);gap:3px;width:max-content}}
+.month,.weekday{{color:var(--muted);font-size:9px;line-height:12px}}
+.weekday{{grid-column:1;text-align:right;padding-right:4px}}
+.heat-cell{{width:12px;height:12px;padding:0;border:0;border-radius:3px}}
+.heat-cell.selected{{outline:2px solid #ffd166;outline-offset:1px}}
+.grid-2{{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}}
+.mini-card{{padding:10px 12px;border-radius:10px;border:1px solid #1e2c42;background:rgba(8,13,22,.6);margin-bottom:8px}}
+.mini-top{{display:flex;justify-content:space-between;align-items:center;gap:8px}}
+.mini-meta{{color:var(--muted);font-size:11px;margin-top:3px}}
+.mini-stats{{font-size:12px;margin-top:4px}}
+.controls{{position:sticky;top:10px;z-index:10;background:rgba(12,18,30,.95)}}
+.toolbar{{display:flex;flex-wrap:wrap;gap:10px;align-items:center}}
+input[type="search"]{{flex:1;min-width:220px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:#080e19;color:var(--text)}}
+.day-group{{margin-bottom:14px;border:1px solid #1b283c;border-radius:12px;overflow:hidden;background:rgba(11,17,29,.6);content-visibility:auto;contain-intrinsic-size:0 56px}}
+summary.day-head{{list-style:none;cursor:pointer;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;padding:10px 14px;background:#101a2c;border-left:3px solid var(--accent)}}
+summary.day-head::-webkit-details-marker{{display:none}}
+.day-head h3{{margin:0;font-size:15px}}
+.day-pills{{display:flex;flex-wrap:wrap;gap:10px;font-size:12px;color:var(--muted)}}
+.sub-group{{border-top:1px solid #182336}}
+.sub-title{{padding:6px 14px;font:700 11px ui-monospace,monospace;text-transform:uppercase;letter-spacing:.08em;color:var(--accent2);background:rgba(16,26,44,.45)}}
+.obs-item{{padding:9px 14px;border-top:1px solid #152033;display:flex;flex-wrap:wrap;align-items:center;gap:8px}}
+.item-subj,.item-body,.item-stats{{flex-basis:100%;font-size:13px;color:#dbe7fa}}
+.item-stats{{font-size:12px;color:var(--muted)}}
+.fx-line{{flex-basis:100%;font:11px/1.45 ui-monospace,monospace;color:#b8cbe6;margin-top:3px}}
+.oid{{color:var(--accent2)}}
+.footer{{color:var(--muted);font:11px ui-monospace,monospace;text-align:center;margin-top:32px}}
+</style>
+</head>
+<body>
+<main class="w">
+  <header class="hero">
+    <div class="eyebrow">{_esc(eyebrow_txt)}</div>
+    <h1>TokenBlame &mdash; AI Token &amp; Patch Survival Observatory</h1>
+    <div class="sub">Generated {_esc(ir["generated_at"])} · Schema {_esc(ir["schema"])} · {ir.get("discovered_repos_count", 0)} Git Repos + Multi-Agent Archive + Outcome Ledger</div>
+    <div class="kpis">
+      <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
+      <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
+      <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
+      <div class="kpi"><strong>${totals["api_equiv_cost_usd"]:,.2f}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
+      <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
+      <div class="kpi"><strong>{totals["commits"]:,} / {totals["episodes"]} / {totals.get("handoffs", 0)}</strong><span>Commits / Episodes / Handoffs</span><small>{totals["measured_4bucket_sessions"]:,} model-day rows · {purged_files} purged archived</small></div>
+    </div>
+    <div class="attr-strip">{"".join(attr_cards_html)}</div>
+    <div class="notice">
+      <strong>Integrity &amp; Epistemic Separation:</strong>
+      Linkage Strength Tiers: <b>{(totals.get("causality_breakdown") or {}).get("EXACT_HOOK_OID", 0)}</b> 1:1 Hook · <b>{(totals.get("causality_breakdown") or {}).get("GIT_SHA_META", 0)}</b> SHA Meta · <b>{(totals.get("causality_breakdown") or {}).get("TIME_WINDOW_HEURISTIC", 0)}</b> Time Heuristic · <b>{(totals.get("causality_breakdown") or {}).get("EPISODE_DAY_MATCH", 0)}</b> Day Episode.
+      Pricing coverage: <b>{(totals.get("pricing_coverage") or {}).get("official_sessions", 0):,}</b> official · <b>{(totals.get("pricing_coverage") or {}).get("alias_or_fast_sessions", 0):,}</b> alias/fast · <b>{(totals.get("pricing_coverage") or {}).get("unpriced_sessions", 0):,}</b> unpriced ({(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).
+      Legacy Antigravity IDE ({totals["unexposed_sessions"]} convs, {totals["unexposed_turns"]:,} turns) stays isolated from measured sums — separated <code>ESTIMATED_TRANSCRIPT</code> side ledger: <b>{_fmt_tok((totals.get("estimated_transcript") or {}).get("est_input_tokens", 0))}</b> est-in / <b>{_fmt_tok((totals.get("estimated_transcript") or {}).get("est_output_tokens", 0))}</b> est-out ({(totals.get("estimated_transcript") or {}).get("attributed_repo_sessions", 0)} repo-attributed).
+      Codex SQLite-only threads ({totals["codex_sqlite_only_threads"]:,}) remain frozen separate from exact 4-bucket totals.
+    </div>
+  </header>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Model Breakdown (4-Bucket Normalized)</h2>
+      <div class="btn-group">
+        <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
+        <button type="button" class="prov-btn" data-provider="claude" aria-pressed="false">Claude</button>
+        <button type="button" class="prov-btn" data-provider="codex" aria-pressed="false">Codex</button>
+        <button type="button" class="prov-btn" data-provider="gemini_cli" aria-pressed="false">Gemini CLI</button>
+        <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num">Sessions (V/E/H/N)</th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
+        </thead>
+        <tbody id="model-tbody">{"".join(model_rows_html)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Multi-Grain Activity Heatmap</h2>
+      <div class="btn-group">
+        <button type="button" class="grain-btn" data-grain="generated_output" aria-pressed="true">Generated Output</button>
+        <button type="button" class="grain-btn" data-grain="fresh_input" aria-pressed="false">Fresh Input</button>
+        <button type="button" class="grain-btn" data-grain="commits" aria-pressed="false">Commits</button>
+        <button type="button" class="grain-btn" data-grain="cost" aria-pressed="false">Est. Cost ($)</button>
+      </div>
+    </div>
+    <div class="heat-scroll"><div class="heat" style="--weeks:{week_count}">{heat_html}</div></div>
+  </section>
+
+  <section class="grid-2">
+    <div class="panel">
+      <h2>High-Burn No-Commit Radar (Git Repos Only)</h2>
+      {"".join(burn_cards) or '<p class="muted">No high-burn uncommitted repo sessions detected.</p>'}
+    </div>
+    <div class="panel">
+      <h2>D3 Burden &amp; Unverified Oracle Episodes</h2>
+      {"".join(burden_cards) or '<p class="muted">No high-burden episodes detected.</p>'}
+    </div>
+  </section>
+
+  <section class="panel controls">
+    <div class="toolbar">
+      <input id="obs-search" type="search" placeholder="Filter by model, commit subject, OID, repo, lane, or episode (/ to focus)">
+      <div class="btn-group">
+        <button type="button" class="kind-btn" data-kind="all" aria-pressed="true">All</button>
+        <button type="button" class="kind-btn" data-kind="episode" aria-pressed="false">Outcomes</button>
+        <button type="button" class="kind-btn" data-kind="session" aria-pressed="false">Sessions</button>
+        <button type="button" class="kind-btn" data-kind="commit" aria-pressed="false">Commits</button>
+      </div>
+      <button type="button" id="obs-clear-day" hidden>Clear Day</button>
+      <button type="button" id="obs-reset">Reset</button>
+    </div>
+    <div id="obs-summary" class="sub" style="margin-top:8px"></div>
+  </section>
+
+  <section id="feed">{"".join(feed_html)}</section>
+  <footer class="footer">tokenblame · Zero network egress · CSP script-src sha256-{script_b64}</footer>
+</main>
+<script>{INTERACTION_SCRIPT}</script>
+</body>
+</html>'''

@@ -1,0 +1,1086 @@
+"""3-Way Attribution Joiner: Full Local Git Repos + Token Archive + Outcome Ledger."""
+from __future__ import annotations
+
+from bisect import bisect_left, bisect_right
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from tokenblame.harvesters import IncrementalCache
+from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
+from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets
+from tokenblame.survival import REVERT_SUBJ_RE, measure_30d_line_survival, scan_repo_reverts
+
+SEOUL_TZ = ZoneInfo("Asia/Seoul")
+SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
+    if not ts:
+        return ("unknown", 0.0)
+    try:
+        s = ts.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        d = dt.datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return (d.astimezone(SEOUL_TZ).strftime("%Y-%m-%d"), d.timestamp())
+    except Exception:
+        return ("unknown", 0.0)
+
+
+def load_orca_context(orca_dir: Optional[Path]) -> dict[str, Any]:
+    """Read Orca worktree history and bot-work metadata (read-only)."""
+    ctx: dict[str, Any] = {"worktree_paths": [], "bot_work_count": 0, "task_ids": []}
+    if not orca_dir or not orca_dir.exists():
+        return ctx
+    wt_file = orca_dir / "orca-usage-worktree-history.json"
+    if wt_file.exists():
+        try:
+            d = json.loads(wt_file.read_text(encoding="utf-8"))
+            for item in d.get("worktrees", []):
+                if isinstance(item, list) and item and "::" in item[0]:
+                    _, wpath = item[0].split("::", 1)
+                    if wpath:
+                        ctx["worktree_paths"].append(wpath.rstrip("/"))
+        except Exception:
+            pass
+    bw_db = orca_dir / "bot-work.sqlite"
+    if bw_db.exists():
+        try:
+            conn = sqlite3.connect(f"file:{bw_db}?mode=ro", uri=True)
+            rows = conn.execute("SELECT task_id FROM bot_work").fetchall()
+            conn.close()
+            ctx["bot_work_count"] = len(rows)
+            ctx["task_ids"] = [r[0] for r in rows if r[0]]
+        except sqlite3.Error:
+            pass
+    return ctx
+
+
+def load_wb_handoffs(wb_root: Optional[Path]) -> list[dict[str, Any]]:
+    """Read research-workbench/board/handoff/*.jsonl read-only."""
+    if not wb_root:
+        return []
+    hdir = wb_root / "board" / "handoff"
+    if not hdir.exists():
+        return []
+    items: list[dict[str, Any]] = []
+    for p in sorted(hdir.glob("*.jsonl")):
+        line_name = p.stem
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                by_id: dict[str, dict[str, Any]] = {}
+                for raw in f:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    iid = ev.get("id") or ev.get("item")
+                    if not iid:
+                        continue
+                    rec = by_id.setdefault(iid, {
+                        "id": f"wb:{line_name}:{iid}",
+                        "line": line_name,
+                        "handoff_item": iid,
+                        "ts": ev.get("ts") or ev.get("created_at") or "",
+                        "title": ev.get("title") or "",
+                        "status": ev.get("status") or ev.get("event") or "open",
+                        "shas": set(),
+                    })
+                    if ev.get("ts"):
+                        rec["ts"] = ev["ts"]
+                    if ev.get("title") and not rec["title"]:
+                        rec["title"] = ev["title"]
+                    if ev.get("event") in ("done", "cancel", "blocked"):
+                        rec["status"] = ev["event"]
+                    rec["shas"].update(SHA_RE.findall(raw))
+                for rec in by_id.values():
+                    day, ep_sec = _to_seoul_day_epoch(rec["ts"])
+                    items.append({
+                        "episode_id": rec["id"],
+                        "day": day,
+                        "created_at": rec["ts"],
+                        "epoch_sec": ep_sec,
+                        "line": rec["line"],
+                        "handoff_item": rec["handoff_item"],
+                        "task": rec["title"][:220] or f"wb handoff {rec['handoff_item']}",
+                        "model": "wb-handoff",
+                        "oracle": rec["status"],
+                        "d3_burden": {},
+                        "d3_reexplain": 0.0,
+                        "d3_corrections": 0.0,
+                        "d3_blocked_hours": 0.0,
+                        "d3_manual_cmds": 0.0,
+                        "shas": sorted(rec["shas"]),
+                        "kind": "handoff",
+                    })
+        except OSError:
+            continue
+    return items
+
+
+def discover_local_git_repos(
+    gwl_repo_map: dict[str, tuple[str, str]],
+    scan_roots: Optional[list[Path]] = None,
+    extra_paths: Optional[list[str]] = None,
+) -> dict[str, tuple[str, str]]:
+    """Build {canonical_repo_root: (lane, repo_name)} across git-worklog + local workspaces."""
+    repos: dict[str, tuple[str, str]] = dict(gwl_repo_map)
+    home_str = str(Path.home())
+
+    if scan_roots is None:
+        scan_roots = [
+            Path.home() / dname
+            for dname in ("projects", "Resonance", "lanes", "code", "dev", "src", "work", "repos", "GitHub")
+        ]
+
+    candidates: list[tuple[Path, str]] = []
+    for root in scan_roots:
+        if not root.exists():
+            continue
+        default_lane = {
+            "projects": "Projects",
+            "Resonance": "Programme",
+            "lanes": "Lanes",
+        }.get(root.name, root.name)
+        if (root / ".git").exists():
+            candidates.append((root, default_lane))
+        try:
+            for child in root.iterdir():
+                if child.is_dir() and not child.name.startswith(".") and (child / ".git").exists():
+                    candidates.append((child, default_lane))
+        except OSError:
+            pass
+
+    for p_str in extra_paths or []:
+        p = Path(p_str)
+        if p.exists() and (p / ".git").exists() and str(p) != home_str:
+            candidates.append((p, "Orca"))
+
+    for cpath, default_lane in candidates:
+        c_str = str(cpath.resolve())
+        if c_str == home_str:
+            continue
+        git_entry = cpath / ".git"
+        if git_entry.is_file():
+            main_root = _resolve_main_from_git_file(git_entry)
+            if main_root:
+                c_str = main_root
+        if c_str not in repos:
+            repos[c_str] = (default_lane, Path(c_str).name)
+
+    return repos
+
+
+def resolve_cwd_to_repo(
+    cwd: Optional[str],
+    git_origin: Optional[str],
+    repo_map: dict[str, tuple[str, str]],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None)."""
+    home_str = str(Path.home())
+
+    # 1. Exact/prefix match (longest prefix wins for nested repos like Resonance vs WarmLogic-canonical)
+    if cwd:
+        norm = cwd.rstrip("/")
+        best_root = None
+        for rroot in repo_map:
+            if norm == rroot or norm.startswith(rroot + "/"):
+                if best_root is None or len(rroot) > len(best_root):
+                    best_root = rroot
+        if best_root:
+            lane, rname = repo_map[best_root]
+            return (best_root, lane, rname)
+
+        # 2. Linked worktree path pattern (even if deleted from disk!)
+        if "/.claude/worktrees/" in norm:
+            parent_repo = norm.split("/.claude/worktrees/", 1)[0]
+            if parent_repo in repo_map:
+                lane, rname = repo_map[parent_repo]
+                return (parent_repo, lane, rname)
+            return (parent_repo, "Projects", Path(parent_repo).name)
+
+        # 3. Orca workspace pattern: .../workspaces/<repo_slug>/...
+        parts = Path(norm).parts
+        if "workspaces" in parts:
+            idx = parts.index("workspaces")
+            if idx + 1 < len(parts):
+                wname = parts[idx + 1]
+                for rroot, (lane, rname) in repo_map.items():
+                    if rname.lower() == wname.lower() or rname.lower() in wname.lower():
+                        return (rroot, lane, rname)
+
+        # 4. Walk live filesystem parents to discover any .git directory or linked worktree file
+        p = Path(norm)
+        if p.exists() and norm != home_str:
+            for anc in (p, *p.parents):
+                anc_str = str(anc)
+                if anc_str == home_str or anc_str in ("/", "/Users"):
+                    break
+                git_entry = anc / ".git"
+                if git_entry.is_dir():
+                    lane, rname = repo_map.get(anc_str, ("Projects", anc.name))
+                    return (anc_str, lane, rname)
+                if git_entry.is_file():
+                    main_root = _resolve_main_from_git_file(git_entry)
+                    if main_root:
+                        lane, rname = repo_map.get(main_root, ("Projects", Path(main_root).name))
+                        return (main_root, lane, rname)
+
+    # 5. Origin URL fallback (if Codex stored git_origin_url)
+    if git_origin:
+        tail = git_origin.rstrip("/").split("/")[-1].removesuffix(".git")
+        for rroot, (lane, rname) in repo_map.items():
+            if rname.lower() == tail.lower():
+                return (rroot, lane, rname)
+
+    return (None, None, None)
+
+
+def _fetch_repo_commits_cached(
+    repo_root: str,
+    lane: str,
+    repo_name: str,
+    cache: Optional[IncrementalCache],
+    since: str = "2025-10-01",
+) -> list[dict[str, Any]]:
+    """Fetch non-merge commits from repo_root with HEAD-based cache."""
+    if not os.path.isdir(repo_root):
+        return []
+    head_oid = ""
+    try:
+        hp = subprocess.run(
+            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if hp.returncode == 0:
+            head_oid = hp.stdout.strip()
+    except Exception:
+        return []
+
+    if not head_oid:
+        return []
+
+    if cache is not None:
+        cached = cache.get_repo_commits(repo_root, head_oid)
+        if cached is not None:
+            return cached
+
+    commits: list[dict[str, Any]] = []
+    try:
+        proc = subprocess.run(
+            ["git", "-C", repo_root, "log", "--all", "--no-merges", f"--since={since}",
+             "--format=%H\x1f%at\x1f%s", "-n", "8000"],
+            capture_output=True, text=True, timeout=8, check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split("\x1f", 2)
+                if len(parts) != 3:
+                    continue
+                oid, at_str, subj = parts
+                try:
+                    ep_sec = float(at_str)
+                    day = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(SEOUL_TZ).strftime("%Y-%m-%d")
+                    iso_ts = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(SEOUL_TZ).isoformat()
+                except Exception:
+                    continue
+                commits.append({
+                    "oid": oid,
+                    "short_oid": oid[:8],
+                    "day": day,
+                    "epoch_sec": ep_sec,
+                    "clock_ts": iso_ts,
+                    "lanes": [lane],
+                    "repos": [repo_name],
+                    "repo_root": repo_root,
+                    "subject": subj or "(empty subject)",
+                })
+    except Exception:
+        pass
+
+    if cache is not None:
+        cache.put_repo_commits(repo_root, head_oid, commits)
+    return commits
+
+
+def load_git_worklog(gwl_run_dir: Optional[Path]) -> tuple[list[dict[str, Any]], dict[str, tuple[str, str]]]:
+    """Load baseline commits and repo_map from a git-worklog run directory."""
+    if not gwl_run_dir or not gwl_run_dir.exists():
+        return [], {}
+    ledger_file = gwl_run_dir / "shareable" / "ledger.json"
+    receipt_file = gwl_run_dir / "private" / "receipt.json"
+    if not ledger_file.exists():
+        return [], {}
+
+    ledger = json.loads(ledger_file.read_text(encoding="utf-8"))
+    sources_map: dict[str, tuple[str, str, str]] = {}
+    repo_map: dict[str, tuple[str, str]] = {}
+
+    if receipt_file.exists():
+        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+        for src in receipt.get("sources_locator", []):
+            p = src.get("path", "").rstrip("/")
+            lane = src.get("lane", "Unknown")
+            rname = Path(p).name if p else src.get("source_id", "unknown")
+            sources_map[src["source_id"]] = (lane, p, rname)
+            if p:
+                repo_map[p] = (lane, rname)
+
+    occurrences = ledger.get("occurrences", [])
+    commits: list[dict[str, Any]] = []
+    for c in ledger.get("logical_commits", []):
+        oid = c["full_oid"]
+        rnames, rroots = [], []
+        for idx in c.get("occurrence_idx", []):
+            if 0 <= idx < len(occurrences):
+                sid = occurrences[idx].get("source_id")
+                if sid in sources_map:
+                    _, rpath, rname = sources_map[sid]
+                    rnames.append(rname)
+                    if rpath:
+                        rroots.append(rpath)
+        day, ep_sec = _to_seoul_day_epoch(c.get("clock_ts", ""))
+        if day == "unknown":
+            day = c.get("bucket_day", "unknown")
+        commits.append({
+            "oid": oid,
+            "short_oid": oid[:8],
+            "day": day,
+            "epoch_sec": ep_sec,
+            "clock_ts": c.get("clock_ts", ""),
+            "lanes": c.get("lanes", []),
+            "repos": sorted(set(rnames)),
+            "repo_root": rroots[0] if rroots else None,
+            "subject": c.get("subject") or "(subject unavailable)",
+        })
+
+    return commits, repo_map
+
+
+def load_warmlogic_episodes(wl_root: Optional[Path]) -> list[dict[str, Any]]:
+    """Load CONFIG_A episodes from warmlogic-experience."""
+    if not wl_root:
+        return []
+    ep_dir = wl_root / "records" / "episodes"
+    if not ep_dir.exists():
+        return []
+    episodes: list[dict[str, Any]] = []
+    for p in sorted(ep_dir.glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        ledger = d.get("ledger") or {}
+        cost = ledger.get("cost") or {}
+        if not isinstance(cost, dict):
+            cost = {}
+        d3 = {k: v for k, v in cost.items() if k.startswith("d3_") and isinstance(v, (int, float))}
+        raw_text = json.dumps(d.get("outcome", "")) + " " + str(d.get("task", ""))
+        shas = sorted(set(SHA_RE.findall(raw_text)))
+        ts = d.get("created_at", "")
+        day, ep_sec = _to_seoul_day_epoch(ts)
+        oracle = ledger.get("oracle") or "none"
+        oracle_scope = oracle
+        if oracle == "outside_review":
+            low_txt = raw_text.lower()
+            if any(tok in low_txt for tok in ("codex", "claude", "hostile review", "re-review", "other_agent")):
+                oracle_scope = "cross_session_review"
+            else:
+                oracle_scope = "outside_review"
+        episodes.append({
+            "episode_id": d.get("episode_id", p.stem),
+            "day": day,
+            "created_at": ts,
+            "epoch_sec": ep_sec,
+            "line": d.get("line") or ledger.get("lane") or "unspecified",
+            "handoff_item": d.get("handoff_item"),
+            "task": str(d.get("task", ""))[:220],
+            "model": ledger.get("model") or "unspecified",
+            "oracle": oracle,
+            "oracle_scope": oracle_scope,
+            "d3_burden": d3,
+            "d3_reexplain": float(d3.get("d3_reexplain_requests", 0)),
+            "d3_corrections": float(d3.get("d3_owner_corrections_after_delivery", 0)),
+            "d3_blocked_hours": float(d3.get("d3_blocked_hours", 0)),
+            "d3_manual_cmds": float(d3.get("d3_manual_command_requests", 0)),
+            "shas": shas,
+            "kind": "episode",
+        })
+    return episodes
+
+
+def build_observatory_ir(
+    sessions: list[SessionRecord],
+    commits: list[dict[str, Any]],
+    episodes: list[dict[str, Any]],
+    repo_map: dict[str, tuple[str, str]],
+    harvest_stats: dict[str, Any],
+    cache_db: Optional[Path] = None,
+    orca_ctx: Optional[dict[str, Any]] = None,
+    handoffs: Optional[list[dict[str, Any]]] = None,
+    provenance_records: Optional[list[dict[str, Any]]] = None,
+    extra_scan_roots: Optional[list[Path]] = None,
+    discover_repos: bool = True,
+    compute_survival: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
+    # Merge Orca worktree paths + provenance repo paths into full repo_map if enabled
+    all_repos = dict(repo_map)
+    if discover_repos:
+        extra_paths = list((orca_ctx or {}).get("worktree_paths", []))
+        for pr in provenance_records or []:
+            if pr.get("repo_root"):
+                extra_paths.append(str(pr["repo_root"]))
+            if pr.get("worktree_path"):
+                extra_paths.append(str(pr["worktree_path"]))
+        default_roots = [
+            Path.home() / dname
+            for dname in ("projects", "Resonance", "lanes", "code", "dev", "src", "work", "repos", "GitHub")
+        ]
+        if extra_scan_roots:
+            default_roots.extend(extra_scan_roots)
+        all_repos = discover_local_git_repos(all_repos, scan_roots=default_roots, extra_paths=extra_paths)
+
+    # First resolve each session's cwd -> canonical_repo_root (memoized)
+    cwd_cache: dict[tuple[Optional[str], Optional[str]], tuple[Optional[str], Optional[str], Optional[str]]] = {}
+    for s in sessions:
+        key = (s.cwd, s.git_origin_url)
+        if key not in cwd_cache:
+            res = resolve_cwd_to_repo(s.cwd, s.git_origin_url, all_repos)
+            if res[0] and res[0] not in all_repos:
+                all_repos[res[0]] = (res[1] or "Projects", res[2] or Path(res[0]).name)
+            cwd_cache[key] = res
+        rroot, lane, rname = cwd_cache[key]
+        s.canonical_repo_root = rroot
+        s.lane = lane or s.lane or ("Non-Git" if rroot is None else "Projects")
+        s.repo_name = rname
+
+    # Collect commits from all discovered local Git repositories & merge with git-worklog commits
+    commits_by_oid: dict[str, dict[str, Any]] = {c["oid"]: dict(c) for c in commits}
+    if discover_repos and all_repos:
+        cache = IncrementalCache(cache_db) if cache_db else None
+        try:
+            for rroot, (lane, rname) in all_repos.items():
+                for rc in _fetch_repo_commits_cached(rroot, lane, rname, cache):
+                    oid = rc["oid"]
+                    if oid in commits_by_oid:
+                        # Enrich missing subject / repo_root on existing gwl commit
+                        ex = commits_by_oid[oid]
+                        if ex.get("subject") == "(subject unavailable)":
+                            ex["subject"] = rc["subject"]
+                        if not ex.get("repo_root"):
+                            ex["repo_root"] = rroot
+                        if rname not in ex["repos"]:
+                            ex["repos"].append(rname)
+                    else:
+                        commits_by_oid[oid] = rc
+        finally:
+            if cache:
+                cache.close()
+
+    all_commits = list(commits_by_oid.values())
+
+    # Index commits by OID prefix, repo-scoped prefix, rebase signature, and sorted epoch
+    commits_by_prefix: dict[str, str] = {}
+    commits_by_repo_prefix: dict[tuple[str, str], str] = {}
+    commits_by_rebase_sig: dict[tuple[str, int, str], list[str]] = {}
+    repo_epoch_index: dict[str, tuple[list[float], list[str]]] = {}
+    tmp_by_repo: dict[str, list[tuple[float, str]]] = {}
+
+    for c in all_commits:
+        oid = c["oid"]
+        rroot = c.get("repo_root")
+        ep_sec = float(c.get("epoch_sec") or 0.0)
+        for plen in (7, 8, 10):
+            pref = oid[:plen]
+            commits_by_prefix[pref] = oid
+            if rroot:
+                commits_by_repo_prefix[(rroot, pref)] = oid
+        if rroot and ep_sec > 0:
+            tmp_by_repo.setdefault(rroot, []).append((ep_sec, oid))
+            subj_sha = hashlib.sha256(str(c.get("subject") or "").encode("utf-8", errors="replace")).hexdigest()
+            commits_by_rebase_sig.setdefault((rroot, int(ep_sec), subj_sha), []).append(oid)
+
+    for rroot, pairs in tmp_by_repo.items():
+        pairs.sort(key=lambda x: x[0])
+        repo_epoch_index[rroot] = ([p[0] for p in pairs], [p[1] for p in pairs])
+
+    all_outcomes = list(episodes) + list(handoffs or [])
+    outcomes_by_line_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    outcomes_by_sha: dict[str, list[str]] = {}
+    for ep in all_outcomes:
+        outcomes_by_line_day.setdefault((ep["line"].lower(), ep["day"]), []).append(ep)
+        for sha in ep.get("shas", []):
+            full = commits_by_prefix.get(sha[:8]) or commits_by_prefix.get(sha[:7]) or sha
+            outcomes_by_sha.setdefault(full, []).append(ep["episode_id"])
+
+    # Pass 1: Resolve 1:1 Hook Provenance Spool & Verified Transcript OIDs (exclusive claims)
+    exclusively_claimed_oids: set[str] = set()
+    sessions_by_id: dict[str, list[SessionRecord]] = {}
+    sessions_by_repo: dict[str, list[SessionRecord]] = {}
+    for s in sessions:
+        s.provenance_oids = []
+        s.causality_tier = "NONE"
+        if s.session_id:
+            sessions_by_id.setdefault(s.session_id, []).append(s)
+        if s.canonical_repo_root:
+            sessions_by_repo.setdefault(s.canonical_repo_root, []).append(s)
+
+    for pr in provenance_records or []:
+        raw_oid = str(pr.get("commit_oid") or "")
+        pr_repo = str(pr.get("repo_root") or "").rstrip("/")
+        if not raw_oid:
+            continue
+        matched_oids: list[str] = []
+        if raw_oid in commits_by_oid:
+            matched_oids = [raw_oid]
+        elif pr_repo and pr.get("author_epoch") and pr.get("subject_sha256"):
+            sig = (pr_repo, int(pr["author_epoch"]), str(pr["subject_sha256"]))
+            matched_oids = list(commits_by_rebase_sig.get(sig, []))
+        if not matched_oids:
+            continue
+
+        sid = str(pr.get("session_id") or "")
+        pr_epoch = float(pr.get("epoch_sec") or 0.0)
+        targets = list(sessions_by_id.get(sid, [])) if sid else []
+        if not targets and pr_repo and pr_epoch > 0:
+            targets = [
+                cand for cand in sessions_by_repo.get(pr_repo, [])
+                if cand.epoch_sec > 0 and abs(cand.epoch_sec - pr_epoch) <= 900.0
+            ]
+        if not targets:
+            continue
+
+        for moid in matched_oids:
+            c_day = commits_by_oid[moid]["day"]
+            day_matches = [t for t in targets if t.day == c_day]
+            chosen = day_matches if day_matches else [min(targets, key=lambda t: abs((t.epoch_sec or 0.0) - pr_epoch))]
+            for t in chosen:
+                if moid not in t.provenance_oids:
+                    t.provenance_oids.append(moid)
+                if not t.canonical_repo_root and pr_repo:
+                    t.canonical_repo_root = pr_repo
+                    lane, rname = all_repos.get(pr_repo, ("Projects", Path(pr_repo).name))
+                    t.lane = lane
+                    t.repo_name = rname
+            exclusively_claimed_oids.add(moid)
+
+    verified_tx_oids: dict[int, list[str]] = {}
+    for s in sessions:
+        if not s.transcript_oids:
+            continue
+        matched_tx: list[str] = []
+        for cand in s.transcript_oids:
+            c7, c8, c10 = cand[:7], cand[:8], cand[:10]
+            full = None
+            if s.canonical_repo_root:
+                full = (
+                    commits_by_oid[cand]["oid"] if cand in commits_by_oid
+                    else commits_by_repo_prefix.get((s.canonical_repo_root, c10))
+                    or commits_by_repo_prefix.get((s.canonical_repo_root, c8))
+                    or commits_by_repo_prefix.get((s.canonical_repo_root, c7))
+                )
+            else:
+                full = (
+                    commits_by_oid[cand]["oid"] if cand in commits_by_oid
+                    else commits_by_prefix.get(c10)
+                    or commits_by_prefix.get(c8)
+                    or commits_by_prefix.get(c7)
+                )
+            if not full or full not in commits_by_oid:
+                continue
+            c_repo = commits_by_oid[full].get("repo_root")
+            if s.canonical_repo_root is None and c_repo:
+                s.canonical_repo_root = c_repo
+                lane, rname = all_repos.get(c_repo, ("Projects", Path(c_repo).name))
+                s.lane = lane
+                s.repo_name = rname
+            elif s.canonical_repo_root and c_repo and c_repo != s.canonical_repo_root:
+                continue
+            if full not in matched_tx:
+                matched_tx.append(full)
+            exclusively_claimed_oids.add(full)
+        if matched_tx:
+            verified_tx_oids[id(s)] = matched_tx
+
+    # Pass 2: 3-tier causality resolution, midnight-safe time-window join & 4-category classification
+    for s in sessions:
+        linked_oids: set[str] = set()
+        if s.provenance_oids:
+            linked_oids.update(s.provenance_oids)
+            s.causality_tier = "EXACT_HOOK_OID"
+
+        tx_list = verified_tx_oids.get(id(s), [])
+        if tx_list:
+            linked_oids.update(tx_list)
+            if s.causality_tier == "NONE":
+                s.causality_tier = "GIT_SHA_META"
+
+        if s.git_sha:
+            sha_full = None
+            if s.git_sha in commits_by_oid:
+                sha_full = s.git_sha
+            elif s.canonical_repo_root and (s.canonical_repo_root, s.git_sha[:8]) in commits_by_repo_prefix:
+                sha_full = commits_by_repo_prefix[(s.canonical_repo_root, s.git_sha[:8])]
+            elif s.git_sha[:8] in commits_by_prefix:
+                sha_full = commits_by_prefix[s.git_sha[:8]]
+            if sha_full:
+                linked_oids.add(sha_full)
+                if s.causality_tier == "NONE":
+                    s.causality_tier = "GIT_SHA_META"
+
+        if s.causality_tier == "NONE" and s.canonical_repo_root and s.canonical_repo_root in repo_epoch_index:
+            eps_list, oids_list = repo_epoch_index[s.canonical_repo_root]
+            if s.epoch_sec > 0:
+                # [-2 hours, +12 hours] midnight-safe attribution window, excluding exclusively claimed OIDs
+                lo = bisect_left(eps_list, s.epoch_sec - 7200.0)
+                hi = bisect_right(eps_list, s.epoch_sec + 43200.0)
+                added_heuristic = False
+                for idx in range(lo, min(hi, lo + 10)):
+                    cand_oid = oids_list[idx]
+                    if cand_oid in exclusively_claimed_oids:
+                        continue
+                    linked_oids.add(cand_oid)
+                    added_heuristic = True
+                if added_heuristic:
+                    s.causality_tier = "TIME_WINDOW_HEURISTIC"
+
+        linked_eps: set[str] = set()
+        for oid in linked_oids:
+            linked_eps.update(outcomes_by_sha.get(oid, []))
+
+        for key_name in filter(None, (s.lane, s.repo_name)):
+            for ep in outcomes_by_line_day.get((key_name.lower(), s.day), []):
+                linked_eps.add(ep["episode_id"])
+
+        s.linked_oids = sorted(linked_oids)
+        s.linked_episodes = sorted(linked_eps)
+        if s.causality_tier == "NONE" and linked_eps:
+            s.causality_tier = "EPISODE_DAY_MATCH"
+
+        if s.status == "UNEXPOSED_LOCALLY":
+            s.attribution = "UNEXPOSED"
+            continue
+
+        if s.bucket_fidelity == "total_only":
+            s.attribution = "VERIFIED_OUTCOME" if (linked_oids or linked_eps) else "REPO_EXPLORATION"
+            continue
+
+        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
+        if linked_oids or linked_eps:
+            s.attribution = "VERIFIED_OUTCOME"
+        elif s.canonical_repo_root is None:
+            s.attribution = "NON_GIT_WORKSPACE"
+        elif s.model != "codex-auto-review" and (s.buckets.generated_output >= 25_000 or scost >= 5.0):
+            s.attribution = "HIGH_BURN_NO_COMMIT"
+        else:
+            s.attribution = "REPO_EXPLORATION"
+
+    # Pass 2.5: Post-Commit Revert & 30d Line-Level Survival Analysis (cached by HEAD OID)
+    eff_survival = discover_repos if compute_survival is None else compute_survival
+    global_reverts: dict[str, str] = {}
+    for c in all_commits:
+        if c.get("reverted_by"):
+            global_reverts[c["oid"]] = str(c["reverted_by"])
+
+    # Fast in-memory subject revert fallback (`Revert "<subject>"`)
+    subj_to_oids: dict[tuple[Optional[str], str], list[tuple[float, str]]] = {}
+    for c in all_commits:
+        subj = str(c.get("subject") or "").strip()
+        if subj:
+            subj_to_oids.setdefault((c.get("repo_root"), subj), []).append((float(c.get("epoch_sec") or 0.0), c["oid"]))
+    for lst in subj_to_oids.values():
+        lst.sort(key=lambda x: x[0])
+    for c in all_commits:
+        m_rev = REVERT_SUBJ_RE.match(str(c.get("subject") or "").strip())
+        if m_rev:
+            orig = m_rev.group(1).strip()
+            rev_ep = float(c.get("epoch_sec") or 0.0)
+            cands = [
+                oid for ep, oid in subj_to_oids.get((c.get("repo_root"), orig), [])
+                if oid != c["oid"] and (rev_ep == 0.0 or (rev_ep - 30 * 86400.0) <= ep <= rev_ep)
+            ]
+            if cands and cands[-1] not in global_reverts:
+                global_reverts[cands[-1]] = c["oid"]
+
+    ai_oids_all: set[str] = set()
+    ai_oids_by_repo: dict[str, list[str]] = {}
+    max_commit_ep = max((float(c.get("epoch_sec") or 0.0) for c in all_commits), default=0.0)
+    cutoff_30d_ep = max_commit_ep - (30.0 * 86400.0) if max_commit_ep > 0 else 0.0
+
+    for s in sessions:
+        if s.status == "MEASURED":
+            for oid in s.linked_oids:
+                ai_oids_all.add(oid)
+                c_obj = commits_by_oid.get(oid)
+                if c_obj and c_obj.get("repo_root") and float(c_obj.get("epoch_sec") or 0.0) >= cutoff_30d_ep:
+                    r_list = ai_oids_by_repo.setdefault(c_obj["repo_root"], [])
+                    if oid not in r_list:
+                        r_list.append(oid)
+
+    sampled_30d_added = 0
+    sampled_30d_surviving = 0
+
+    if eff_survival and all_repos:
+        commits_grouped_by_repo: dict[str, list[dict[str, Any]]] = {}
+        for c in all_commits:
+            if c.get("repo_root"):
+                commits_grouped_by_repo.setdefault(c["repo_root"], []).append(c)
+        scache = IncrementalCache(cache_db) if cache_db else None
+        try:
+            # Inspect active repos with AI commits first, capped so cold builds stay fast
+            active_roots = sorted(
+                commits_grouped_by_repo.keys(),
+                key=lambda r: len(ai_oids_by_repo.get(r, [])),
+                reverse=True,
+            )[:30]
+            for rroot in active_roots:
+                if not os.path.isdir(rroot):
+                    continue
+                head_oid = ""
+                try:
+                    hp = subprocess.run(
+                        ["git", "--no-optional-locks", "-C", rroot, "rev-parse", "HEAD"],
+                        capture_output=True, text=True, timeout=2, check=False,
+                    )
+                    if hp.returncode == 0:
+                        head_oid = hp.stdout.strip()
+                except Exception:
+                    continue
+                if not head_oid:
+                    continue
+                cached_surv = scache.get_repo_survival(rroot, head_oid) if scache else None
+                if cached_surv is None:
+                    rev_map = scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
+                    recent_ai = ai_oids_by_repo.get(rroot, [])
+                    lsurv = measure_30d_line_survival(rroot, recent_ai) if recent_ai else {"added_lines": 0, "surviving_lines": 0}
+                    cached_surv = {"reverts": rev_map, "line_survival": lsurv}
+                    if scache is not None:
+                        scache.put_repo_survival(rroot, head_oid, cached_surv)
+                global_reverts.update(cached_surv.get("reverts") or {})
+                ls = cached_surv.get("line_survival") or {}
+                sampled_30d_added += int(ls.get("added_lines") or 0)
+                sampled_30d_surviving += int(ls.get("surviving_lines") or 0)
+        finally:
+            if scache:
+                scache.close()
+
+    for c in all_commits:
+        c["reverted_by"] = global_reverts.get(c["oid"])
+
+    for s in sessions:
+        if not s.linked_oids:
+            s.reverted_oids = []
+            s.outcome_durability = "N/A"
+            continue
+        s.reverted_oids = [oid for oid in s.linked_oids if oid in global_reverts]
+        if len(s.reverted_oids) == len(s.linked_oids):
+            s.outcome_durability = "REVERTED"
+        elif s.reverted_oids:
+            s.outcome_durability = "PARTIAL_REVERT"
+        else:
+            s.outcome_durability = "ACTIVE"
+
+    ai_reverted_cnt = sum(1 for oid in ai_oids_all if oid in global_reverts)
+    durability_summary = {
+        "total_commits": len(all_commits),
+        "reverted_commits": sum(1 for c in all_commits if c.get("reverted_by")),
+        "ai_attributed_commits": len(ai_oids_all),
+        "ai_reverted_commits": ai_reverted_cnt,
+        "commit_survival_pct": round(100.0 * (len(ai_oids_all) - ai_reverted_cnt) / len(ai_oids_all), 2) if ai_oids_all else 100.0,
+        "sampled_30d_added_lines": sampled_30d_added,
+        "sampled_30d_surviving_lines": sampled_30d_surviving,
+        "line_survival_30d_pct": round(100.0 * sampled_30d_surviving / sampled_30d_added, 2) if sampled_30d_added > 0 else None,
+    }
+
+    # Aggregate 4-Bucket metrics + 4-Category Conservation Check + Separated Side Ledgers
+    total_buckets = TokenBuckets()
+    total_cost_usd = 0.0
+    unexposed_sessions = 0
+    unexposed_turns = 0
+    est_tx_stats = {
+        "sessions": 0,
+        "turns": 0,
+        "est_input_tokens": 0,
+        "est_output_tokens": 0,
+        "attributed_repo_sessions": 0,
+        "linked_commits_count": 0,
+    }
+    causality_counts = {
+        "EXACT_HOOK_OID": 0,
+        "GIT_SHA_META": 0,
+        "TIME_WINDOW_HEURISTIC": 0,
+        "EPISODE_DAY_MATCH": 0,
+        "NONE": 0,
+    }
+    sqlite_only_sessions = 0
+    sqlite_only_cumulative = 0
+
+    attr_cats: dict[str, dict[str, Any]] = {
+        cat: {"sessions": 0, "buckets": TokenBuckets(), "cost_usd": 0.0}
+        for cat in ("VERIFIED_OUTCOME", "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT")
+    }
+
+    by_model: dict[str, dict[str, Any]] = {}
+    by_day: dict[str, dict[str, Any]] = {}
+
+    def _ensure_day(day: str) -> dict[str, Any]:
+        if day not in by_day:
+            by_day[day] = {
+                "day": day,
+                "commits": 0,
+                "episodes": 0,
+                "fresh_input": 0,
+                "cached_read": 0,
+                "generated_output": 0,
+                "cost_usd": 0.0,
+                "unexposed_sessions": 0,
+                "sessions": [],
+                "commit_list": [],
+                "episode_list": [],
+            }
+        return by_day[day]
+
+    for c in all_commits:
+        d_rec = _ensure_day(c["day"])
+        d_rec["commits"] += 1
+        d_rec["commit_list"].append(c)
+
+    for ep in all_outcomes:
+        d_rec = _ensure_day(ep["day"])
+        d_rec["episodes"] += 1
+        d_rec["episode_list"].append(ep)
+
+    for s in sessions:
+        d_rec = _ensure_day(s.day)
+        if s.status == "UNEXPOSED_LOCALLY":
+            unexposed_sessions += 1
+            unexposed_turns += s.request_count
+            d_rec["unexposed_sessions"] += 1
+            if s.bucket_fidelity == "estimated_transcript":
+                est_tx_stats["sessions"] += 1
+                est_tx_stats["turns"] += s.request_count
+                est_tx_stats["est_input_tokens"] += s.estimated_input_tokens
+                est_tx_stats["est_output_tokens"] += s.estimated_output_tokens
+                if s.canonical_repo_root:
+                    est_tx_stats["attributed_repo_sessions"] += 1
+                est_tx_stats["linked_commits_count"] += len(s.linked_oids)
+            continue
+
+        if s.bucket_fidelity == "total_only":
+            sqlite_only_sessions += 1
+            sqlite_only_cumulative += int(s.sqlite_reported_total or 0)
+            continue
+
+        causality_counts[s.causality_tier if s.causality_tier in causality_counts else "NONE"] += 1
+
+        total_buckets.add(s.buckets)
+        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
+        if scost is not None:
+            total_cost_usd += scost
+            d_rec["cost_usd"] += scost
+
+        cat_rec = attr_cats[s.attribution]
+        cat_rec["sessions"] += 1
+        cat_rec["buckets"].add(s.buckets)
+        if scost is not None:
+            cat_rec["cost_usd"] += scost
+
+        d_rec["fresh_input"] += s.buckets.fresh_input
+        d_rec["cached_read"] += s.buckets.cached_read
+        d_rec["generated_output"] += s.buckets.generated_output
+        d_rec["sessions"].append(s.to_dict())
+
+        from tokenblame.schema import resolve_model_pricing
+        _, psrc = resolve_model_pricing(s.model, speed_tier=s.speed_tier)
+        m_key = f"{s.provider}::{s.model}::{s.speed_tier}"
+        if m_key not in by_model:
+            by_model[m_key] = {
+                "provider": s.provider,
+                "model": s.model,
+                "speed_tier": s.speed_tier,
+                "pricing_source": psrc,
+                "sessions": 0,
+                "requests": 0,
+                "buckets": TokenBuckets(),
+                "cost_usd": 0.0,
+                "has_cost": False,
+                "verified_sessions": 0,
+                "explore_sessions": 0,
+                "high_burn_sessions": 0,
+                "non_git_sessions": 0,
+            }
+        m_rec = by_model[m_key]
+        m_rec["sessions"] += 1
+        m_rec["requests"] += s.request_count
+        m_rec["buckets"].add(s.buckets)
+        if scost is not None:
+            m_rec["cost_usd"] += scost
+            m_rec["has_cost"] = True
+        if s.attribution == "VERIFIED_OUTCOME":
+            m_rec["verified_sessions"] += 1
+        elif s.attribution == "HIGH_BURN_NO_COMMIT":
+            m_rec["high_burn_sessions"] += 1
+        elif s.attribution == "NON_GIT_WORKSPACE":
+            m_rec["non_git_sessions"] += 1
+        else:
+            m_rec["explore_sessions"] += 1
+
+    model_rows = []
+    tot_gen = max(1, total_buckets.generated_output)
+    unpriced_out = sum(
+        m["buckets"].generated_output for m in by_model.values() if m["pricing_source"] == "unpriced"
+    )
+    unpriced_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == "unpriced")
+    alias_or_fast_sess = sum(
+        m["sessions"]
+        for m in by_model.values()
+        if m["pricing_source"] not in ("official_snapshot", "unpriced")
+    )
+    official_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == "official_snapshot")
+    pricing_coverage = {
+        "official_sessions": official_sess,
+        "alias_or_fast_sessions": alias_or_fast_sess,
+        "unpriced_sessions": unpriced_sess,
+        "unpriced_generated_output": unpriced_out,
+        "unpriced_output_pct": round(100.0 * unpriced_out / tot_gen, 2),
+    }
+    for m in by_model.values():
+        b: TokenBuckets = m["buckets"]
+        model_rows.append({
+            "provider": m["provider"],
+            "model": m["model"],
+            "speed_tier": m["speed_tier"],
+            "pricing_source": m["pricing_source"],
+            "sessions": m["sessions"],
+            "requests": m["requests"],
+            "fresh_input": b.fresh_input,
+            "cached_read": b.cached_read,
+            "generated_output": b.generated_output,
+            "reasoning_output": b.reasoning_output,
+            "total_measured": b.total_measured_tokens,
+            "output_share_pct": round(100.0 * b.generated_output / tot_gen, 2),
+            "api_equiv_cost_usd": round(m["cost_usd"], 2) if m["has_cost"] else None,
+            "verified_sessions": m["verified_sessions"],
+            "explore_sessions": m["explore_sessions"],
+            "high_burn_sessions": m["high_burn_sessions"],
+            "non_git_sessions": m["non_git_sessions"],
+        })
+    model_rows.sort(key=lambda r: (r["generated_output"], r["fresh_input"]), reverse=True)
+
+    # True High-Burn No-Commit Radar (ONLY inside real Git repos!)
+    futile_burn = [
+        s.to_dict()
+        for s in sessions
+        if s.attribution == "HIGH_BURN_NO_COMMIT" and s.bucket_fidelity == "4_bucket"
+    ]
+    futile_burn.sort(
+        key=lambda r: (r["buckets"]["generated_output"] + r["buckets"]["fresh_input"]),
+        reverse=True,
+    )
+
+    burden_episodes = [
+        ep for ep in episodes
+        if ep["d3_reexplain"] > 0 or ep["d3_corrections"] > 0 or ep["d3_blocked_hours"] > 0 or ep["oracle"] == "none"
+    ]
+    burden_episodes.sort(
+        key=lambda e: (e["d3_reexplain"] + e["d3_corrections"], e["d3_blocked_hours"], e["day"]),
+        reverse=True,
+    )
+
+    valid_days = sorted(d for d in by_day.keys() if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d))
+    heatmap_days = [
+        {
+            "day": d,
+            "commits": by_day[d]["commits"],
+            "episodes": by_day[d]["episodes"],
+            "fresh_input": by_day[d]["fresh_input"],
+            "cached_read": by_day[d]["cached_read"],
+            "generated_output": by_day[d]["generated_output"],
+            "cost_usd": round(by_day[d]["cost_usd"], 2),
+            "unexposed_sessions": by_day[d]["unexposed_sessions"],
+        }
+        for d in valid_days
+    ]
+
+    # No artificial truncation: keep all active days!
+    feed_days = []
+    for d in reversed(valid_days):
+        rec = by_day[d]
+        if rec["commits"] == 0 and rec["episodes"] == 0 and not rec["sessions"]:
+            continue
+        feed_days.append({
+            "day": d,
+            "commits": rec["commits"],
+            "episodes": rec["episodes"],
+            "fresh_input": rec["fresh_input"],
+            "cached_read": rec["cached_read"],
+            "generated_output": rec["generated_output"],
+            "cost_usd": round(rec["cost_usd"], 2),
+            "commit_list": sorted(rec["commit_list"], key=lambda x: x.get("clock_ts", ""), reverse=True),
+            "episode_list": rec["episode_list"],
+            "session_list": sorted(
+                rec["sessions"],
+                key=lambda x: x["buckets"]["generated_output"],
+                reverse=True,
+            ),
+        })
+
+    attribution_summary = {
+        cat: {
+            "sessions": v["sessions"],
+            "generated_output": v["buckets"].generated_output,
+            "fresh_input": v["buckets"].fresh_input,
+            "cached_read": v["buckets"].cached_read,
+            "output_share_pct": round(100.0 * v["buckets"].generated_output / tot_gen, 2),
+            "api_equiv_cost_usd": round(v["cost_usd"], 2),
+        }
+        for cat, v in attr_cats.items()
+    }
+
+    return {
+        "schema": SCHEMA_VERSION,
+        "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "harvest_stats": harvest_stats,
+        "discovered_repos_count": len(all_repos),
+        "orca_bot_work_count": (orca_ctx or {}).get("bot_work_count", 0),
+        "totals": {
+            "measured_buckets": total_buckets.to_dict(),
+            "api_equiv_cost_usd": round(total_cost_usd, 2),
+            "cost_disclaimer": "PRICED_SUBSET_ESTIMATE_NOT_BILL_INCLUDES_ALIAS_TIERS",
+            "pricing_coverage": pricing_coverage,
+            "commits": len(all_commits),
+            "episodes": len(episodes),
+            "handoffs": len(handoffs or []),
+            "measured_4bucket_sessions": sum(r["sessions"] for r in model_rows),
+            "unexposed_sessions": unexposed_sessions,
+            "unexposed_turns": unexposed_turns,
+            "estimated_transcript": est_tx_stats,
+            "causality_breakdown": {
+                **causality_counts,
+                "provenance_receipts_count": len(provenance_records or []),
+            },
+            "durability": durability_summary,
+            "codex_sqlite_only_threads": sqlite_only_sessions,
+            "codex_sqlite_cumulative_tokens_unbucketed": sqlite_only_cumulative,
+            "attribution_breakdown": attribution_summary,
+        },
+        "models": model_rows,
+        "heatmap": heatmap_days,
+        "futile_burn": futile_burn[:25],
+        "burden_episodes": burden_episodes[:25],
+        "feed": feed_days,
+    }

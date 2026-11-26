@@ -1,0 +1,230 @@
+"""gwl-token-ledger/1.1 schema, 4-Bucket accounting, and verified 2026 cost estimator."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+from typing import Any, Optional
+
+SCHEMA_VERSION = "gwl-token-ledger/2.0"
+
+# Exact verified 2026 API List-Price per 1M tokens in USD:
+# (uncached_input, cache_write, cache_read, generated_output, pricing_source)
+MODEL_RATE_CARD_PER_1M: dict[str, tuple[float, float, float, float, str]] = {
+    # Anthropic Claude family (dots normalized to dashes at lookup)
+    "claude-opus-5-5": (4.00, 5.00, 0.20, 20.00, "official_snapshot"),
+    "claude-opus-5": (5.00, 6.25, 0.50, 25.00, "official_snapshot"),
+    "claude-opus-4-8": (5.00, 6.25, 0.50, 25.00, "official_snapshot"),
+    "claude-opus-4-7": (5.00, 6.25, 0.50, 25.00, "official_snapshot"),
+    "claude-opus-4-6": (5.00, 6.25, 0.50, 25.00, "official_snapshot"),
+    "claude-opus-4-5": (5.00, 6.25, 0.50, 25.00, "official_snapshot"),
+    "claude-opus-4-20250514": (15.00, 18.75, 1.50, 75.00, "official_snapshot"),
+    "claude-3-opus-20240229": (15.00, 18.75, 1.50, 75.00, "official_snapshot"),
+    "claude-sonnet-5-5": (3.00, 3.75, 0.30, 15.00, "official_snapshot"),
+    "claude-sonnet-4-6": (3.00, 3.75, 0.30, 15.00, "official_snapshot"),
+    "claude-sonnet-4-5": (3.00, 3.75, 0.30, 15.00, "official_snapshot"),
+    "claude-sonnet-4-20250514": (3.00, 3.75, 0.30, 15.00, "official_snapshot"),
+    "claude-3-5-sonnet-20241022": (3.00, 3.75, 0.30, 15.00, "official_snapshot"),
+    "claude-sonnet-5": (2.00, 2.50, 0.20, 10.00, "official_snapshot"),
+    "claude-haiku-5-5": (1.00, 1.25, 0.10, 5.00, "official_snapshot"),
+    "claude-haiku-4-5": (1.00, 1.25, 0.10, 5.00, "official_snapshot"),
+    "claude-haiku-4-5-20251001": (1.00, 1.25, 0.10, 5.00, "official_snapshot"),
+    "claude-3-5-haiku-20241022": (0.80, 1.00, 0.08, 4.00, "official_snapshot"),
+    # OpenAI / Codex family
+    "gpt-5.6-sol": (5.00, 6.25, 0.50, 30.00, "official_snapshot"),
+    "gpt-daybreak-blue-latest": (5.00, 6.25, 0.50, 30.00, "verified_sol_alias"),
+    "gpt-6-sol": (2.00, 2.50, 0.20, 10.00, "official_snapshot"),
+    "gpt-6.1-sol": (2.00, 2.50, 0.10, 10.00, "official_snapshot"),
+    "gpt-6.2-sol": (2.00, 2.50, 0.10, 10.00, "sol_tier_alias"),
+    "gpt-6-astra": (10.00, 12.50, 1.00, 50.00, "official_snapshot"),
+    "gpt-6.2-astra": (10.00, 12.50, 1.00, 50.00, "astra_tier_alias"),
+    "gpt-5.4": (2.50, 2.50, 0.25, 10.00, "tier_alias"),
+    "gpt-5.5": (2.50, 2.50, 0.25, 10.00, "tier_alias"),
+    "gpt-5.1-codex-max": (2.50, 2.50, 0.25, 10.00, "tier_alias"),
+    "gpt-5.1-codex": (2.50, 2.50, 0.25, 10.00, "tier_alias"),
+    "gpt-5.4-mini": (0.30, 0.30, 0.03, 1.20, "tier_alias"),
+    # Google Gemini family
+    "gemini-2.5-pro": (1.25, 1.25, 0.125, 10.00, "official_snapshot"),
+    "gemini-3-pro-preview": (2.00, 2.00, 0.20, 12.00, "official_snapshot"),
+    "gemini-3.1-pro": (2.00, 2.00, 0.20, 12.00, "official_snapshot"),
+    "gemini-3-flash-preview": (0.50, 0.50, 0.05, 3.00, "official_snapshot"),
+    "gemini-2.5-flash": (0.15, 0.15, 0.015, 0.60, "official_snapshot"),
+}
+
+_ANTHROPIC_FAST_ELIGIBLE = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"})
+
+
+def normalize_model_id(model_name: str) -> str:
+    """Normalize provider prefixes, dotted Anthropic versions, and effort/fast suffixes."""
+    if not model_name:
+        return ""
+    m = model_name.lower().strip()
+    if "/" in m:
+        m = m.split("/")[-1]
+    if m.startswith("claude-"):
+        m = re.sub(r"(\d+)\.(\d+)", r"\1-\2", m)
+        m = re.sub(r"-fast$", "", m)
+        m = re.sub(r"-(?:low|medium|high|xhigh)$", "", m)
+    return m
+
+
+def resolve_model_pricing(
+    model_name: str, speed_tier: str = "standard"
+) -> tuple[Optional[tuple[float, float, float, float]], str]:
+    """Return ((uncached_in, cache_write, cache_read, output), pricing_source)."""
+    if not model_name:
+        return (None, "unpriced")
+    raw = model_name.lower().strip()
+    norm = normalize_model_id(raw)
+    is_fast = (speed_tier == "fast") or raw.endswith("-fast")
+
+    row = MODEL_RATE_CARD_PER_1M.get(norm)
+    if row is None:
+        return (None, "unpriced")
+
+    r_in, r_cw, r_cr, r_out, source = row
+    if is_fast and norm in _ANTHROPIC_FAST_ELIGIBLE:
+        return ((r_in * 2.0, r_cw * 2.0, r_cr * 2.0, r_out * 2.0), "official_fast_mode")
+    return ((r_in, r_cw, r_cr, r_out), source)
+
+
+@dataclass
+class TokenBuckets:
+    """4-Bucket normalized token breakdown to prevent cache-read inflation."""
+    uncached_input: int = 0
+    cache_write: int = 0
+    cached_read: int = 0
+    visible_output: int = 0
+    reasoning_output: int = 0
+
+    @property
+    def fresh_input(self) -> int:
+        return self.uncached_input + self.cache_write
+
+    @property
+    def generated_output(self) -> int:
+        return self.visible_output + self.reasoning_output
+
+    @property
+    def total_measured_tokens(self) -> int:
+        return self.fresh_input + self.cached_read + self.generated_output
+
+    def add(self, other: "TokenBuckets") -> None:
+        self.uncached_input += other.uncached_input
+        self.cache_write += other.cache_write
+        self.cached_read += other.cached_read
+        self.visible_output += other.visible_output
+        self.reasoning_output += other.reasoning_output
+
+    def estimate_cost_usd(
+        self, model_name: str, speed_tier: str = "standard"
+    ) -> Optional[float]:
+        rates, _ = resolve_model_pricing(model_name, speed_tier=speed_tier)
+        if rates is None:
+            return None
+        r_in, r_cw, r_cr, r_out = rates
+        return (
+            (self.uncached_input * r_in)
+            + (self.cache_write * r_cw)
+            + (self.cached_read * r_cr)
+            + (self.generated_output * r_out)
+        ) / 1_000_000.0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "uncached_input": self.uncached_input,
+            "cache_write": self.cache_write,
+            "fresh_input": self.fresh_input,
+            "cached_read": self.cached_read,
+            "visible_output": self.visible_output,
+            "reasoning_output": self.reasoning_output,
+            "generated_output": self.generated_output,
+            "total_measured_tokens": self.total_measured_tokens,
+        }
+
+
+@dataclass
+class SessionRecord:
+    """Normalized single-model segment of an agent session."""
+    session_id: str
+    provider: str           # claude | codex | gemini_cli | antigravity
+    model: str
+    status: str             # MEASURED | UNEXPOSED_LOCALLY
+    bucket_fidelity: str    # 4_bucket | total_only | unexposed
+    day: str                # YYYY-MM-DD (Asia/Seoul)
+    timestamp: str          # ISO-8601
+    epoch_sec: float = 0.0
+    speed_tier: str = "standard"
+    cwd: Optional[str] = None
+    git_sha: Optional[str] = None
+    git_branch: Optional[str] = None
+    git_origin_url: Optional[str] = None
+    is_sidechain: bool = False
+    request_count: int = 0
+    buckets: TokenBuckets = field(default_factory=TokenBuckets)
+    sqlite_reported_total: Optional[int] = None
+    canonical_repo_root: Optional[str] = None
+    lane: Optional[str] = None
+    repo_name: Optional[str] = None
+    attribution: str = "UNATTRIBUTED"  # VERIFIED_OUTCOME | HIGH_BURN_NO_COMMIT | REPO_EXPLORATION | NON_GIT_WORKSPACE | UNEXPOSED
+    linked_oids: list[str] = field(default_factory=list)
+    linked_episodes: list[str] = field(default_factory=list)
+    estimated_input_tokens: int = 0
+    estimated_output_tokens: int = 0
+    parent_session_id: Optional[str] = None
+    transcript_oids: list[str] = field(default_factory=list)
+    provenance_oids: list[str] = field(default_factory=list)
+    causality_tier: str = "NONE"  # EXACT_HOOK_OID | GIT_SHA_META | TIME_WINDOW_HEURISTIC | NONE
+    reverted_oids: list[str] = field(default_factory=list)
+    outcome_durability: str = "N/A"  # ACTIVE | PARTIAL_REVERT | REVERTED | N/A
+    forensics: Optional[dict[str, Any]] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        _, pricing_source = resolve_model_pricing(self.model, speed_tier=self.speed_tier)
+        cost = (
+            self.buckets.estimate_cost_usd(self.model, speed_tier=self.speed_tier)
+            if self.status == "MEASURED" and self.bucket_fidelity == "4_bucket"
+            else None
+        )
+        est_tokens = (
+            {
+                "input": self.estimated_input_tokens,
+                "output": self.estimated_output_tokens,
+                "total": self.estimated_input_tokens + self.estimated_output_tokens,
+            }
+            if self.bucket_fidelity == "estimated_transcript"
+            else None
+        )
+        return {
+            "session_id": self.session_id,
+            "provider": self.provider,
+            "model": self.model,
+            "speed_tier": self.speed_tier,
+            "status": self.status,
+            "bucket_fidelity": self.bucket_fidelity,
+            "day": self.day,
+            "timestamp": self.timestamp,
+            "epoch_sec": round(self.epoch_sec, 3),
+            "cwd": self.cwd,
+            "canonical_repo_root": self.canonical_repo_root,
+            "git_sha": self.git_sha,
+            "git_branch": self.git_branch,
+            "git_origin_url": self.git_origin_url,
+            "is_sidechain": self.is_sidechain,
+            "parent_session_id": self.parent_session_id,
+            "request_count": self.request_count,
+            "buckets": self.buckets.to_dict(),
+            "estimated_tokens": est_tokens,
+            "sqlite_reported_total": self.sqlite_reported_total,
+            "api_equiv_cost_usd": round(cost, 4) if cost is not None else None,
+            "pricing_source": pricing_source,
+            "lane": self.lane,
+            "repo_name": self.repo_name,
+            "attribution": self.attribution,
+            "causality_tier": self.causality_tier,
+            "outcome_durability": self.outcome_durability,
+            "provenance_oids": self.provenance_oids,
+            "linked_oids": self.linked_oids,
+            "reverted_oids": self.reverted_oids,
+            "linked_episodes": self.linked_episodes,
+            "forensics": self.forensics,
+        }

@@ -1,0 +1,599 @@
+"""CLI entry point for ai-tokenblame (build, summary, open)."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from tokenblame.harvesters import harvest_all
+from tokenblame.joiner import (
+    build_observatory_ir,
+    load_git_worklog,
+    load_orca_context,
+    load_warmlogic_episodes,
+    load_wb_handoffs,
+)
+from tokenblame.provenance import (
+    load_commit_provenance,
+    record_hook_invocation,
+    resolve_default_observatory_dir,
+)
+from tokenblame.redact import build_shareable_ir
+from tokenblame.render import render_observatory_html
+from tokenblame.store import query_summary_from_store, write_observatory_store
+
+DEFAULT_GWL_CURRENT = Path.home() / "Library" / "Application Support" / "git-worklog" / "site" / "current"
+DEFAULT_WL_ROOT = Path.home() / "projects" / "warmlogic-experience"
+DEFAULT_WB_ROOT = Path.home() / "projects" / "research-workbench"
+DEFAULT_ORCA_DIR = Path.home() / "Library" / "Application Support" / "Orca"
+DEFAULT_OUT_DIR = resolve_default_observatory_dir()
+SEOUL_TZ = ZoneInfo("Asia/Seoul")
+
+
+def build_command(
+    gwl_dir: Path = DEFAULT_GWL_CURRENT,
+    wl_root: Path = DEFAULT_WL_ROOT,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    wb_root: Path = DEFAULT_WB_ROOT,
+    orca_dir: Path = DEFAULT_ORCA_DIR,
+    shareable: bool = False,
+    extra_scan_roots: list[Path] | None = None,
+) -> dict:
+    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    cache_db = out_dir / "harvest_cache.sqlite"
+
+    sessions, harvest_stats = harvest_all(cache_db=cache_db)
+    commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
+    episodes = load_warmlogic_episodes(wl_root if wl_root and wl_root.exists() else None)
+    handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
+    orca_ctx = load_orca_context(orca_dir if orca_dir and orca_dir.exists() else None)
+    provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
+
+    ir = build_observatory_ir(
+        sessions=sessions,
+        commits=commits,
+        episodes=episodes,
+        repo_map=repo_map,
+        harvest_stats=harvest_stats,
+        cache_db=cache_db,
+        orca_ctx=orca_ctx,
+        handoffs=handoffs,
+        provenance_records=provenance_records,
+        extra_scan_roots=extra_scan_roots,
+        discover_repos=True,
+    )
+    html_out = render_observatory_html(ir)
+
+    ir_path = out_dir / "observatory-ir.json"
+    html_path = out_dir / "observatory.html"
+    sqlite_path = out_dir / "observatory.sqlite"
+    ir_path.write_text(json.dumps(ir, indent=2), encoding="utf-8")
+    html_path.write_text(html_out, encoding="utf-8")
+    os.chmod(ir_path, 0o600)
+    os.chmod(html_path, 0o600)
+
+    commits_for_store = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
+    outcomes_for_store = [ep for fd in ir.get("feed", []) for ep in fd.get("episode_list", [])]
+    write_observatory_store(sqlite_path, ir, sessions, commits_for_store, outcomes_for_store)
+
+    result = {
+        "ir_path": str(ir_path),
+        "html_path": str(html_path),
+        "sqlite_path": str(sqlite_path),
+        "totals": ir["totals"],
+        "models_count": len(ir["models"]),
+        "discovered_repos_count": ir["discovered_repos_count"],
+        "harvest_stats": harvest_stats,
+    }
+    if shareable:
+        s_ir = build_shareable_ir(ir)
+        s_html = render_observatory_html(s_ir)
+        s_ir_path = out_dir / "shareable-ir.json"
+        s_html_path = out_dir / "shareable-observatory.html"
+        s_ir_path.write_text(json.dumps(s_ir, indent=2), encoding="utf-8")
+        s_html_path.write_text(s_html, encoding="utf-8")
+        os.chmod(s_ir_path, 0o600)
+        os.chmod(s_html_path, 0o600)
+        result["shareable_ir_path"] = str(s_ir_path)
+        result["shareable_html_path"] = str(s_html_path)
+    return result
+
+
+def _load_or_build_ir(out_dir: Path, gwl_dir: Path, wl_root: Path) -> dict:
+    ir_path = out_dir / "observatory-ir.json"
+    if not ir_path.exists():
+        build_command(gwl_dir, wl_root, out_dir)
+    return json.loads(ir_path.read_text(encoding="utf-8"))
+
+
+def summary_command(
+    out_dir: Path,
+    gwl_dir: Path,
+    wl_root: Path,
+    days: int | None = None,
+    lane: str | None = None,
+    model_filter: str | None = None,
+    as_json: bool = False,
+) -> dict:
+    cutoff_day = None
+    if days is not None and days > 0:
+        cutoff = dt.datetime.now(SEOUL_TZ).date() - dt.timedelta(days=days - 1)
+        cutoff_day = cutoff.isoformat()
+
+    sqlite_payload = query_summary_from_store(
+        db_path=out_dir / "observatory.sqlite",
+        html_path=out_dir / "observatory.html",
+        days=days,
+        cutoff_day=cutoff_day,
+        lane=lane,
+        model_filter=model_filter,
+    )
+    if sqlite_payload is not None:
+        payload = sqlite_payload
+    else:
+        ir = _load_or_build_ir(out_dir, gwl_dir, wl_root)
+        if cutoff_day is None and not lane and not model_filter:
+            payload = {
+                "generated_at": ir["generated_at"],
+                "window": "all_time",
+                "totals": ir["totals"],
+                "top_models": ir["models"][:8],
+                "top_high_burn_no_commit": [
+                    {
+                        "day": b["day"],
+                        "model": b["model"],
+                        "repo": b.get("repo_name") or b.get("lane"),
+                        "generated_output": b["buckets"]["generated_output"],
+                        "fresh_input": b["buckets"]["fresh_input"],
+                        "cost_usd": b.get("api_equiv_cost_usd"),
+                        "loop_warning": (b.get("forensics") or {}).get("loop_warning"),
+                    }
+                    for b in ir.get("futile_burn", [])[:5]
+                ],
+                "html_path": str(out_dir / "observatory.html"),
+            }
+        else:
+            # Filtered aggregation directly over IR feed days
+            mod_agg: dict[tuple[str, str], dict] = {}
+            tot_out = tot_fresh = tot_cache = tot_sess = tot_comm = tot_ep = 0
+            tot_cost = 0.0
+            burns = []
+            for fd in ir.get("feed", []):
+                if cutoff_day and fd["day"] < cutoff_day:
+                    continue
+                day_matched_comm = 0
+                for c in fd.get("commit_list", []):
+                    if lane and lane.lower() not in ",".join(c.get("lanes", []) + c.get("repos", [])).lower():
+                        continue
+                    day_matched_comm += 1
+                tot_comm += day_matched_comm
+                for ep in fd.get("episode_list", []):
+                    if lane and lane.lower() not in (ep.get("line") or "").lower():
+                        continue
+                    tot_ep += 1
+                for s in fd.get("session_list", []):
+                    s_loc = f"{s.get('lane') or ''} {s.get('repo_name') or ''} {s.get('cwd') or ''}".lower()
+                    if lane and lane.lower() not in s_loc:
+                        continue
+                    if model_filter and model_filter.lower() not in (s.get("model") or "").lower():
+                        continue
+                    bk = s["buckets"]
+                    tot_sess += 1
+                    tot_out += bk["generated_output"]
+                    tot_fresh += bk["fresh_input"]
+                    tot_cache += bk["cached_read"]
+                    if s.get("api_equiv_cost_usd") is not None:
+                        tot_cost += float(s["api_equiv_cost_usd"])
+                    key = (s["provider"], s["model"])
+                    mr = mod_agg.setdefault(key, {
+                        "provider": s["provider"], "model": s["model"],
+                        "sessions": 0, "generated_output": 0, "fresh_input": 0,
+                        "cached_read": 0, "api_equiv_cost_usd": 0.0,
+                    })
+                    mr["sessions"] += 1
+                    mr["generated_output"] += bk["generated_output"]
+                    mr["fresh_input"] += bk["fresh_input"]
+                    mr["cached_read"] += bk["cached_read"]
+                    if s.get("api_equiv_cost_usd") is not None:
+                        mr["api_equiv_cost_usd"] += float(s["api_equiv_cost_usd"])
+                    if s.get("attribution") == "HIGH_BURN_NO_COMMIT":
+                        burns.append({
+                            "day": s["day"], "model": s["model"],
+                            "repo": s.get("repo_name") or s.get("lane"),
+                            "generated_output": bk["generated_output"],
+                            "cost_usd": s.get("api_equiv_cost_usd"),
+                            "loop_warning": (s.get("forensics") or {}).get("loop_warning"),
+                        })
+            top_models = sorted(mod_agg.values(), key=lambda x: x["generated_output"], reverse=True)[:8]
+            for m in top_models:
+                m["api_equiv_cost_usd"] = round(m["api_equiv_cost_usd"], 2)
+            burns.sort(key=lambda x: x["generated_output"], reverse=True)
+            payload = {
+                "generated_at": ir["generated_at"],
+                "window": f"last_{days}_days" if days else "filtered",
+                "filters": {"days": days, "lane": lane, "model": model_filter},
+                "totals": {
+                    "sessions": tot_sess,
+                    "commits": tot_comm,
+                    "outcomes": tot_ep,
+                    "generated_output": tot_out,
+                    "fresh_input": tot_fresh,
+                    "cached_read": tot_cache,
+                    "api_equiv_cost_usd": round(tot_cost, 2),
+                },
+                "top_models": top_models,
+                "top_high_burn_no_commit": burns[:5],
+                "html_path": str(out_dir / "observatory.html"),
+            }
+
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        t = payload["totals"]
+        mb = t.get("measured_buckets", t)
+        print(f"# AI Worklog Observatory ({payload['window']})")
+        print(f"- Generated: {payload['generated_at']}")
+        print(f"- Output: {mb['generated_output']:,} | Fresh Input: {mb['fresh_input']:,} | Cache Read: {mb['cached_read']:,} | Est. Cost: ${t.get('api_equiv_cost_usd', 0):,.2f}")
+        print("\n## Top Models")
+        for m in payload["top_models"]:
+            c_str = f"${m['api_equiv_cost_usd']:,.2f}" if m.get("api_equiv_cost_usd") is not None else "Unpriced"
+            print(f"- {m['provider']}/{m['model']}: {m['sessions']} sess | out={m['generated_output']:,} | fresh={m['fresh_input']:,} | {c_str}")
+        print(f"\nReport: file://{quote(payload['html_path'])}")
+    return payload
+
+
+def resolve_orca_binary() -> str:
+    env_cmd = os.environ.get("ORCA_CLI_COMMAND")
+    if env_cmd:
+        return env_cmd
+    app_orca = Path("/Applications/Orca.app/Contents/Resources/bin/orca")
+    if app_orca.exists():
+        return str(app_orca)
+    return shutil.which("orca") or "orca"
+
+
+def open_command(
+    out_dir: Path,
+    gwl_dir: Path,
+    wl_root: Path,
+    refresh: bool = False,
+    dry_run: bool = False,
+    shareable: bool = False,
+) -> dict:
+    target_name = "shareable-observatory.html" if shareable else "observatory.html"
+    if refresh or not (out_dir / target_name).exists():
+        build_command(gwl_dir, wl_root, out_dir, shareable=shareable)
+    html_path = (out_dir / target_name).resolve()
+    url = f"file://{quote(str(html_path))}"
+    orca_bin = resolve_orca_binary()
+    cmd = [orca_bin, "tab", "create", "--url", url]
+    info = {
+        "command": cmd,
+        "url": url,
+        "html_path": str(html_path),
+        "exists": html_path.exists(),
+    }
+    if dry_run:
+        print(json.dumps(info, indent=2))
+        return info
+
+    # Prefer Orca embedded tab when Orca runtime is reachable; fallback to system browser for standalone OSS users
+    orca_exists = Path(orca_bin).is_file() or shutil.which(orca_bin) is not None
+    if orca_exists:
+        status_proc = subprocess.run(
+            [orca_bin, "status", "--json"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if status_proc.returncode == 0:
+            tab_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+            if tab_proc.returncode != 0:
+                raise RuntimeError(f"orca tab create failed: {tab_proc.stderr.strip()}")
+            info["orca_output"] = tab_proc.stdout.strip()
+            print(json.dumps(info, indent=2))
+            return info
+
+    import webbrowser
+    webbrowser.open(url)
+    info["opened_via"] = "system_browser"
+    print(json.dumps(info, indent=2))
+    return info
+
+
+def _write_precheck_health(out_dir: Path, status: str, exit_code: int, **extra) -> None:
+    """Record explicit fail-closed precheck status so crashes never masquerade as clean skips (H46)."""
+    try:
+        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        health_path = out_dir / "precheck_health.json"
+        payload = {
+            "checked_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "status": status,
+            "exit_code": exit_code,
+            **extra,
+        }
+        health_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.chmod(health_path, 0o600)
+    except OSError:
+        pass
+
+
+def ack_burn_alert_command(out_dir: Path) -> int:
+    """Confirm delivery of pending_burn_alert.json and commit its candidate keys into burn_alert_state.json."""
+    pending_path = out_dir / "pending_burn_alert.json"
+    if not pending_path.exists():
+        print("no pending_burn_alert.json to acknowledge", file=sys.stderr)
+        return 1
+    try:
+        alert = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"failed to read pending_burn_alert.json: {exc}", file=sys.stderr)
+        return 2
+    candidate_keys = list(alert.get("candidate_keys") or [])
+    state_path = out_dir / "burn_alert_state.json"
+    alerted_keys: list[str] = []
+    if state_path.exists():
+        try:
+            alerted_keys = list(json.loads(state_path.read_text(encoding="utf-8")).get("alerted_keys", []))
+        except (OSError, ValueError) as exc:
+            print(f"corrupt burn_alert_state.json: {exc}", file=sys.stderr)
+            return 2
+    merged = list(dict.fromkeys(alerted_keys + candidate_keys))[-2000:]
+    state_path.write_text(json.dumps({"alerted_keys": merged}, indent=2), encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    alert["delivery_state"] = "DELIVERED_ACKED"
+    alert["acked_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pending_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
+    os.chmod(pending_path, 0o600)
+    print(json.dumps({"acked": len(candidate_keys), "total_alerted_keys": len(merged)}, indent=2))
+    return 0
+
+
+def precheck_burn_command(
+    out_dir: Path,
+    gwl_dir: Path,
+    wl_root: Path,
+    days: int = 2,
+    min_cost: float = 25.0,
+    min_output: int = 100_000,
+    no_refresh: bool = False,
+    defer_ack: bool = False,
+) -> int:
+    """Zero-LLM precheck for new HIGH_BURN_NO_COMMIT sessions.
+
+    Exit codes (fail-closed per H46):
+      0 = threshold breached (alert candidate written to pending_burn_alert.json)
+      1 = healthy / below threshold (no alert needed)
+      2 = telemetry build/read/parse error (recorded to precheck_health.json; never confused with 1)
+    """
+    try:
+        if not no_refresh:
+            build_command(gwl_dir, wl_root, out_dir)
+        ir_path = out_dir / "observatory-ir.json"
+        if not ir_path.exists():
+            msg = "no observatory-ir.json found"
+            _write_precheck_health(out_dir, "ERROR", 2, error=msg)
+            print(msg, file=sys.stderr)
+            return 2
+        ir = json.loads(ir_path.read_text(encoding="utf-8"))
+        if not isinstance(ir, dict) or "feed" not in ir:
+            msg = "malformed observatory-ir.json: missing feed"
+            _write_precheck_health(out_dir, "ERROR", 2, error=msg)
+            print(msg, file=sys.stderr)
+            return 2
+    except Exception as exc:
+        msg = f"precheck telemetry error: {type(exc).__name__}: {exc}"
+        _write_precheck_health(out_dir, "ERROR", 2, error=msg)
+        print(msg, file=sys.stderr)
+        return 2
+
+    state_path = out_dir / "burn_alert_state.json"
+    alerted_keys: list[str] = []
+    if state_path.exists():
+        try:
+            alerted_keys = list(json.loads(state_path.read_text(encoding="utf-8")).get("alerted_keys", []))
+        except (OSError, ValueError) as exc:
+            msg = f"corrupt burn_alert_state.json: {type(exc).__name__}: {exc}"
+            _write_precheck_health(out_dir, "ERROR", 2, error=msg)
+            print(msg, file=sys.stderr)
+            return 2
+    alerted_set = set(alerted_keys)
+
+    cutoff_day = (dt.datetime.now(SEOUL_TZ).date() - dt.timedelta(days=max(1, days) - 1)).isoformat()
+    new_sessions: list[dict] = []
+    new_keys: list[str] = []
+    new_cost = 0.0
+    new_output = 0
+
+    for fd in ir.get("feed", []):
+        if fd.get("day", "") < cutoff_day:
+            continue
+        for s in fd.get("session_list", []):
+            if s.get("attribution") != "HIGH_BURN_NO_COMMIT":
+                continue
+            k = f"{s.get('provider')}:{s.get('session_id')}:{s.get('model')}:{s.get('day')}"
+            if k in alerted_set:
+                continue
+            alerted_set.add(k)
+            new_keys.append(k)
+            bk = s.get("buckets") or {}
+            out_tok = int(bk.get("generated_output") or 0)
+            cost_val = float(s.get("api_equiv_cost_usd") or 0.0)
+            new_output += out_tok
+            new_cost += cost_val
+            new_sessions.append(s)
+
+    if not new_sessions or (new_cost < min_cost and new_output < min_output):
+        _write_precheck_health(
+            out_dir,
+            "OK_NO_BREACH",
+            1,
+            cutoff_day=cutoff_day,
+            candidate_sessions=len(new_sessions),
+            candidate_output=new_output,
+            candidate_cost_usd=round(new_cost, 2),
+        )
+        print("no new high-burn threshold breach")
+        return 1
+
+    new_sessions.sort(
+        key=lambda r: (r["buckets"]["generated_output"] + r["buckets"]["fresh_input"]),
+        reverse=True,
+    )
+    html_path = (out_dir / "observatory.html").resolve()
+    delivery_state = "PENDING_ACK" if defer_ack else "CANDIDATE_EMITTED_UNCONFIRMED"
+    alert_payload = {
+        "detected_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cutoff_day": cutoff_day,
+        "thresholds": {"min_cost": min_cost, "min_output": min_output, "days": days},
+        "delivery_state": delivery_state,
+        "candidate_keys": new_keys,
+        "new_sessions_count": len(new_sessions),
+        "new_generated_output": new_output,
+        "new_api_equiv_cost_usd": round(new_cost, 2),
+        "top_sessions": [
+            {
+                "day": s.get("day"),
+                "provider": s.get("provider"),
+                "model": s.get("model"),
+                "repo_name": s.get("repo_name"),
+                "lane": s.get("lane"),
+                "generated_output": s["buckets"]["generated_output"],
+                "fresh_input": s["buckets"]["fresh_input"],
+                "api_equiv_cost_usd": s.get("api_equiv_cost_usd"),
+            }
+            for s in new_sessions[:8]
+        ],
+        "html_url": f"file://{quote(str(html_path))}",
+    }
+    pending_path = out_dir / "pending_burn_alert.json"
+    pending_path.write_text(json.dumps(alert_payload, indent=2), encoding="utf-8")
+    os.chmod(pending_path, 0o600)
+
+    if not defer_ack:
+        updated_keys = (alerted_keys + new_keys)[-2000:]
+        state_path.write_text(json.dumps({"alerted_keys": updated_keys}, indent=2), encoding="utf-8")
+        os.chmod(state_path, 0o600)
+
+    _write_precheck_health(
+        out_dir,
+        "ALERT_PENDING",
+        0,
+        cutoff_day=cutoff_day,
+        delivery_state=delivery_state,
+        new_sessions_count=len(new_sessions),
+        new_generated_output=new_output,
+        new_api_equiv_cost_usd=round(new_cost, 2),
+    )
+    print(json.dumps(alert_payload, indent=2))
+    return 0
+
+
+def record_hook_command(
+    provider: str,
+    spool_file: Path,
+    emit_empty_json: bool = False,
+) -> int:
+    """Fast, fail-safe hook receiver reading stdin JSON and spooling 1:1 commit receipts."""
+    try:
+        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+        if raw.strip():
+            record_hook_invocation(raw, provider=provider, spool_path=spool_file)
+    except Exception:
+        pass
+    if emit_empty_json:
+        print("{}")
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="tokenblame")
+    sub = parser.add_subparsers(dest="cmd", required=False)
+
+    b = sub.add_parser("build", help="Harvest tokens, join 3 layers, and render observatory.html")
+    b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
+    b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
+    b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT)
+    b.add_argument("--orca-dir", type=Path, default=DEFAULT_ORCA_DIR)
+    b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    b.add_argument("--shareable", action="store_true", help="Also emit deep-redacted shareable-observatory.html & shareable-ir.json")
+    b.add_argument("--scan-root", type=Path, action="append", dest="scan_roots", default=None, help="Additional parent directory to scan for Git repos")
+
+    s = sub.add_parser("summary", help="Print compact JSON or Markdown summary from tokenblame.sqlite / observatory-ir.json")
+    s.add_argument("--days", type=int, default=None)
+    s.add_argument("--lane", type=str, default=None)
+    s.add_argument("--model", type=str, default=None)
+    s.add_argument("--json", action="store_true", dest="as_json")
+    s.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
+    s.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
+    s.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+
+    o = sub.add_parser("open", help="Open observatory.html in Orca embedded browser or system browser")
+    o.add_argument("--refresh", action="store_true")
+    o.add_argument("--dry-run", action="store_true")
+    o.add_argument("--shareable", action="store_true")
+    o.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
+    o.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
+    o.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+
+    p = sub.add_parser("precheck-burn", help="Deterministic fail-closed precheck for high-burn alerts (0=alert,1=ok,2=error)")
+    p.add_argument("--days", type=int, default=2)
+    p.add_argument("--min-cost", type=float, default=25.0)
+    p.add_argument("--min-output", type=int, default=100_000)
+    p.add_argument("--no-refresh", action="store_true")
+    p.add_argument("--defer-ack", action="store_true", help="Do not commit dedup keys until ack-burn-alert runs")
+    p.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
+    p.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
+    p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+
+    ab = sub.add_parser("ack-burn-alert", help="Commit pending_burn_alert.json candidate keys after confirmed delivery")
+    ab.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+
+    rh = sub.add_parser("record-hook", help="Record post-tool commit provenance out-of-repo (fail-safe)")
+    rh.add_argument("--provider", type=str, default="claude")
+    rh.add_argument("--spool-file", type=Path, default=DEFAULT_OUT_DIR / "commit_provenance.jsonl")
+    rh.add_argument("--emit-empty-json", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd is None:
+        build_command()
+        summary_command(DEFAULT_OUT_DIR, DEFAULT_GWL_CURRENT, DEFAULT_WL_ROOT, days=30)
+        return 0
+    if args.cmd == "build":
+        res = build_command(
+            args.gwl_dir,
+            args.wl_root,
+            args.out_dir,
+            args.wb_root,
+            args.orca_dir,
+            shareable=args.shareable,
+            extra_scan_roots=args.scan_roots,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    if args.cmd == "summary":
+        summary_command(args.out_dir, args.gwl_dir, args.wl_root, args.days, args.lane, args.model, args.as_json)
+        return 0
+    if args.cmd == "open":
+        open_command(args.out_dir, args.gwl_dir, args.wl_root, args.refresh, args.dry_run, shareable=args.shareable)
+        return 0
+    if args.cmd == "precheck-burn":
+        return precheck_burn_command(
+            args.out_dir, args.gwl_dir, args.wl_root,
+            args.days, args.min_cost, args.min_output, args.no_refresh, args.defer_ack,
+        )
+    if args.cmd == "ack-burn-alert":
+        return ack_burn_alert_command(args.out_dir)
+    if args.cmd == "record-hook":
+        return record_hook_command(args.provider, args.spool_file, args.emit_empty_json)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
