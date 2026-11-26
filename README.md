@@ -33,8 +33,12 @@ Most local AI usage counters (`ccusage`, `tokscale`) stop at summing raw tokens 
 ## Quickstart (Zero-Config, Python 3.11+ Stdlib Only)
 
 ```bash
-uv tool install .
-# or: pip install .
+# Instant zero-install run via uvx:
+uvx tokenblame
+
+# Or install globally:
+uv tool install tokenblame
+# or: pip install tokenblame
 
 # Harvest logs + build offline HTML + print 30-day summary in one command:
 tokenblame
