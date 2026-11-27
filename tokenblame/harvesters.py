@@ -16,7 +16,7 @@ from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
-PARSER_REVISION = "v2.1"
+PARSER_REVISION = "v2.2"
 COMMIT_STDOUT_RE = re.compile(
     r"\[(?:[\w./-]+(?:\s+\(root-commit\))?|detached HEAD)\s+([0-9a-f]{7,40})\]\s+\S"
 )
@@ -156,17 +156,21 @@ def _classify_tool_outcome(text_or_obj: Any, *, explicit_result_present: bool = 
                 return _classify_tool_outcome(text_or_obj[tk], explicit_result_present=True)
         return "unknown"
     if isinstance(text_or_obj, list):
-        saw_text = False
+        saw_explicit_ok = False
         for item in text_or_obj:
             if isinstance(item, dict) and isinstance(item.get("text"), str):
-                saw_text = True
-                if _classify_tool_outcome(item["text"], explicit_result_present=True) == "error":
+                sub = _classify_tool_outcome(item["text"], explicit_result_present=True)
+                if sub == "error":
                     return "error"
+                if sub == "success":
+                    saw_explicit_ok = True
             elif isinstance(item, str):
-                saw_text = True
-                if _classify_tool_outcome(item, explicit_result_present=True) == "error":
+                sub = _classify_tool_outcome(item, explicit_result_present=True)
+                if sub == "error":
                     return "error"
-        return "success" if saw_text else "unknown"
+                if sub == "success":
+                    saw_explicit_ok = True
+        return "success" if saw_explicit_ok else "unknown"
     if isinstance(text_or_obj, str):
         m = _EXIT_CODE_RE.search(text_or_obj[:400])
         if m:
@@ -174,7 +178,7 @@ def _classify_tool_outcome(text_or_obj: Any, *, explicit_result_present: bool = 
                 return "error" if int(m.group(1)) != 0 else "success"
             except ValueError:
                 return "unknown"
-        return "success"
+        return "unknown"
     return "unknown"
 
 

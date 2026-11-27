@@ -465,6 +465,7 @@ def build_observatory_ir(
     discover_repos: bool = True,
     compute_survival: Optional[bool] = None,
     nocheat_verdicts: Optional[list[dict[str, Any]]] = None,
+    as_of_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
     # Merge Orca worktree paths + provenance repo paths into full repo_map if enabled
@@ -748,7 +749,9 @@ def build_observatory_ir(
     ai_oids_by_repo: dict[str, list[str]] = {}
     ai_commits_all_by_repo: dict[str, list[dict[str, Any]]] = {}
     max_commit_ep = max((float(c.get("epoch_sec") or 0.0) for c in all_commits), default=0.0)
-    cutoff_30d_ep = max_commit_ep - (30.0 * 86400.0) if max_commit_ep > 0 else 0.0
+    eff_as_of_ep = float(as_of_epoch) if as_of_epoch is not None else dt.datetime.now(dt.timezone.utc).timestamp()
+    as_of_day = dt.datetime.fromtimestamp(eff_as_of_ep, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+    cutoff_30d_ep = eff_as_of_ep - (30.0 * 86400.0) if eff_as_of_ep > 0 else 0.0
 
     for s in sessions:
         if s.status == "MEASURED":
@@ -809,21 +812,25 @@ def build_observatory_ir(
                     continue
                 if not head_oid:
                     continue
-                cached_surv = scache.get_repo_survival(rroot, head_oid) if scache else None
+                recent_ai = ai_oids_by_repo.get(rroot, [])
+                all_ai_repo = ai_commits_all_by_repo.get(rroot, [])
+                oids_sig_src = "|".join(sorted(recent_ai)) + "||" + "|".join(sorted(str(x.get("oid") or "") for x in all_ai_repo))
+                oids_digest = hashlib.sha256(oids_sig_src.encode("utf-8")).hexdigest()[:12]
+                surv_cache_key = f"{head_oid}|asof:{as_of_day}|oids:{oids_digest}"
+                cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
                 if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v2":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
-                    recent_ai = ai_oids_by_repo.get(rroot, [])
                     lsurv = (
                         measure_30d_line_survival(rroot, recent_ai, snapshot_oid=head_oid)
                         if recent_ai
                         else {"added_lines": 0, "surviving_lines": 0, "unobserved_lines": 0}
                     )
                     cohorts_r = measure_cohort_line_survival(
-                        rroot, ai_commits_all_by_repo.get(rroot, []), as_of_epoch=max_commit_ep, ref=head_oid
+                        rroot, all_ai_repo, as_of_epoch=eff_as_of_ep, ref=head_oid
                     )
-                    cached_surv = {"cohort_schema": "historical_v2", "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
+                    cached_surv = {"cohort_schema": "historical_v2", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
-                        scache.put_repo_survival(rroot, head_oid, cached_surv)
+                        scache.put_repo_survival(rroot, surv_cache_key, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
                 ls = cached_surv.get("line_survival") or {}
                 r_add = int(ls.get("added_lines") or 0)

@@ -1386,6 +1386,38 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertEqual(c_mix["t30d"]["matured_commits"], 1)
             self.assertEqual(c_mix["t30d"]["not_yet_commits"], 1)
 
+            # Survival cache in build_observatory_ir MUST recompute when as_of_epoch day changes on same HEAD
+            cache_db = Path(td) / "surv_cache.sqlite"
+            s_day0 = SessionRecord(
+                session_id="sess-day0", provider="claude", model="claude-opus-5-5",
+                status="MEASURED", bucket_fidelity="4_bucket", day="2025-06-15",
+                timestamp="2025-06-15T00:00:00+00:00", epoch_sec=float(day0),
+                cwd=str(repo.resolve()), git_sha=oid_day0,
+                buckets=TokenBuckets(uncached_input=100, cached_read=200, visible_output=300),
+            )
+            c_list = [{
+                "oid": oid_day0, "short_oid": oid_day0[:8], "day": "2025-06-15",
+                "epoch_sec": float(day0), "committer_epoch": float(day0),
+                "clock_ts": "2025-06-15T00:00:00+00:00", "lanes": ["Projects"],
+                "repos": ["cohort-repo"], "repo_root": str(repo.resolve()),
+                "subject": "day0 add 10 lines",
+            }]
+            ir_early = build_observatory_ir(
+                sessions=[s_day0], commits=c_list, episodes=[],
+                repo_map={str(repo.resolve()): ("Projects", "cohort-repo")},
+                harvest_stats={}, cache_db=cache_db, discover_repos=False,
+                compute_survival=True, as_of_epoch=float(day0 + 10 * 86400),
+            )
+            ir_matured = build_observatory_ir(
+                sessions=[s_day0], commits=c_list, episodes=[],
+                repo_map={str(repo.resolve()): ("Projects", "cohort-repo")},
+                harvest_stats={}, cache_db=cache_db, discover_repos=False,
+                compute_survival=True, as_of_epoch=float(day100),
+            )
+            self.assertEqual(ir_early["totals"]["durability"]["cohorts"]["t30d"]["matured_commits"], 0)
+            self.assertEqual(ir_matured["totals"]["durability"]["cohorts"]["t30d"]["matured_commits"], 1)
+            self.assertEqual(ir_matured["totals"]["durability"]["cohorts"]["t30d"]["retention_pct"], 100.0)
+
     def test_recency_single_quiet_commit_never_claims_exact_hook_oid(self):
         import subprocess
         from tokenblame.provenance import record_hook_invocation
@@ -1450,9 +1482,12 @@ class TestObservatoryAdversarial(unittest.TestCase):
         from tokenblame.harvesters import _classify_tool_outcome, parse_claude_jsonl
         from tokenblame.store import write_observatory_store
 
-        # Numeric HTTP status=200 must NEVER be misclassified as a non-zero process exit code
+        # Numeric HTTP status=200 and plain strings without explicit exit status MUST stay "unknown"
         self.assertEqual(_classify_tool_outcome({"status": 200}), "unknown")
         self.assertEqual(_classify_tool_outcome({"exitCode": 200}), "error")
+        self.assertEqual(_classify_tool_outcome("some output without exit code"), "unknown")
+        self.assertEqual(_classify_tool_outcome({"type": "tool_result", "content": "plain text"}), "unknown")
+        self.assertEqual(_classify_tool_outcome("Exit code 0: ok"), "success")
 
         def _write_claude(path: Path, outcomes: list[bool | None], *, reverse_results: bool = False) -> None:
             lines = []
