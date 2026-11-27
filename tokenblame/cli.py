@@ -630,7 +630,7 @@ def main(argv=None) -> int:
             mb = t["measured_buckets"]
             dur = t.get("durability") or {}
             ls = dur.get("line_survival_30d_pct")
-            surv_s = f"{ls}% 30d line survival" if ls is not None else f"{dur.get('commit_survival_pct', 100.0)}% commit survival"
+            surv_s = f"{ls}% HEAD line retention (recent 30d commits)" if ls is not None else f"{dur.get('commit_survival_pct', 100.0)}% commit survival"
             print(f"# TokenBlame Build Complete ({res['discovered_repos_count']} repos · {t['commits']:,} commits)")
             print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. ${t['api_equiv_cost_usd']:,.2f}")
             print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")

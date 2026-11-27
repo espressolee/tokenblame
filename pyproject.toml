@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenblame"
-version = "2.1.1"
-description = "Offline AI coding token ledger with 1:1 Git commit provenance, Squash-Merge-resilient 30-day git-blame survival rates, and root-cause burn forensics"
+version = "2.1.2"
+description = "Offline AI coding token ledger with out-of-repo Git commit provenance, Squash-Merge-resilient HEAD line retention, and allowlisted burn forensics"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

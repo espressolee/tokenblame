@@ -337,6 +337,8 @@ def record_hook_invocation(
     commits = capture_repo_provenance(cwd=cwd, dir_override=target_dir, now_epoch=now)
     if not commits:
         return []
+    oid_source = "recency_single"
+    ambiguous = False
     if stdout_oids:
         matched = [
             c for c in commits
@@ -344,8 +346,14 @@ def record_hook_invocation(
         ]
         if matched:
             commits = matched
+            oid_source = "stdout_oid"
         else:
             return []
+    elif command_hint == "git commit" and len(commits) > 1:
+        # Quiet `git commit -q` with multiple commits in recency window cannot prove 1:1 OID identity.
+        commits = commits[:1]
+        oid_source = "recency_ambiguous"
+        ambiguous = True
 
     env_map = os.environ if env is None else env
     session_id = str(payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id") or "")
@@ -386,6 +394,8 @@ def record_hook_invocation(
             "orca_terminal_id": term_id,
             "orca_worktree_id": wt_id,
             "command_hint": command_hint,
+            "oid_source": oid_source,
+            "ambiguous": ambiguous,
         }
         written.append(rec)
         lines_to_append.append(json.dumps(rec, ensure_ascii=False) + "\n")

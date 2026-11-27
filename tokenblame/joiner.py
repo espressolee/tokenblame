@@ -565,7 +565,7 @@ def build_observatory_ir(
     for pr in provenance_records or []:
         raw_oid = str(pr.get("commit_oid") or "")
         pr_repo = str(pr.get("repo_root") or "").rstrip("/")
-        if not raw_oid:
+        if not raw_oid or pr.get("ambiguous") is True:
             continue
         matched_oids: list[str] = []
         if raw_oid in commits_by_oid:
@@ -576,14 +576,11 @@ def build_observatory_ir(
         if not matched_oids:
             continue
 
+        # Exact hook attribution requires a direct session_id match; unmatched receipts
+        # fall through to TIME_WINDOW_HEURISTIC rather than claiming EXACT_HOOK_OID.
         sid = str(pr.get("session_id") or "")
         pr_epoch = float(pr.get("epoch_sec") or 0.0)
         targets = list(sessions_by_id.get(sid, [])) if sid else []
-        if not targets and pr_repo and pr_epoch > 0:
-            targets = [
-                cand for cand in sessions_by_repo.get(pr_repo, [])
-                if cand.epoch_sec > 0 and abs(cand.epoch_sec - pr_epoch) <= 900.0
-            ]
         if not targets:
             continue
 
@@ -756,6 +753,7 @@ def build_observatory_ir(
 
     sampled_30d_added = 0
     sampled_30d_surviving = 0
+    sampled_30d_unobserved = 0
     per_repo_line_surv: dict[str, tuple[int, int]] = {}
 
     if eff_survival and all_repos:
@@ -798,10 +796,12 @@ def build_observatory_ir(
                 ls = cached_surv.get("line_survival") or {}
                 r_add = int(ls.get("added_lines") or 0)
                 r_surv = int(ls.get("surviving_lines") or 0)
+                r_unobs = int(ls.get("unobserved_lines") or 0)
                 if r_add > 0:
                     per_repo_line_surv[rroot] = (r_add, r_surv)
                 sampled_30d_added += r_add
                 sampled_30d_surviving += r_surv
+                sampled_30d_unobserved += r_unobs
         finally:
             if scache:
                 scache.close()
@@ -831,7 +831,9 @@ def build_observatory_ir(
         "commit_survival_pct": round(100.0 * (len(ai_oids_all) - ai_reverted_cnt) / len(ai_oids_all), 2) if ai_oids_all else 100.0,
         "sampled_30d_added_lines": sampled_30d_added,
         "sampled_30d_surviving_lines": sampled_30d_surviving,
+        "sampled_30d_unobserved_lines": sampled_30d_unobserved,
         "line_survival_30d_pct": round(100.0 * sampled_30d_surviving / sampled_30d_added, 2) if sampled_30d_added > 0 else None,
+        "line_retention_metric_scope": "current_head_retention_of_recent_30d_commits",
     }
 
     # Aggregate 4-Bucket metrics + 4-Category Conservation Check + Separated Side Ledgers

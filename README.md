@@ -1,23 +1,28 @@
 # TokenBlame (`v2.1`)
 
 **Don't just count AI coding tokens — blame them.**  
-*Zero-config, 100% offline multi-agent token ledger with 1:1 Git commit provenance, Squash-Merge-resilient 30-day `git blame` patch survival rates, and root-cause burn forensics.*
+*Zero-config, 100% offline multi-agent token ledger with out-of-repo Git commit provenance, Squash-Merge-resilient HEAD line retention, and allowlisted burn forensics.*
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
 
-Most local AI usage counters (`ccusage`, `tokscale`) stop at summing raw tokens — often mixing `95%+` cached prompt reads with generated output and telling you nothing about whether an `$85` agent session shipped durable code or spun in an `Edit` / `pytest` retry loop.
+**TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
 
-**TokenBlame** joins your local multi-agent transcripts (**Claude Code**, **Codex CLI**, **Gemini CLI**, **Antigravity**) with your local **Git repositories** (100% read-only via `git --no-optional-locks`) to measure real engineering durability:
+### How TokenBlame Fits Alongside Existing Tools
 
-| Capability | Token Counters (`ccusage`, `tokscale`) | Git Trailers (`git-ai`, `Entire`) | **TokenBlame (`v2.0`)** |
-| :--- | :---: | :---: | :---: |
-| **4-Bucket Accounting** (`Fresh` / `Cache Read` / `Visible` / `Reasoning`) | Partial | No | **Yes** |
-| **Retention-Safe SQLite Archive** (survives 30-day CLI log purges) | Partial | Yes | **Yes** |
-| **Zero Repo Mutation** (no commit trailers, no `.git/refs` notes) | Yes | No | **Yes** (`record-hook` spool) |
-| **Post-Commit Revert & 30-Day `git blame` Line Survival Rate** | No | Partial | **Yes** |
-| **High-Burn Turn Spike & `RETRY_LOOP` Forensics** (zero prompt/arg leaks) | No | No | **Yes** |
-| **Sub-10ms Indexed SQLite CLI & `--shareable` Redacted HTML** | No | No | **Yes** (`3.5ms`, `CSP default-src 'none'`) |
-| **Runtime Dependencies** | Node / Rust | Go / Rust | **Zero** (Python 3.11+ stdlib) |
+Token accounting, commit attribution, and code survival each have strong existing tools (`ccusage`, `Tokscale`, `Git AI`, `Entire`, `survived`). TokenBlame's design choice is combining **zero repo mutation**, **zero third-party runtime dependencies (Python 3.11+ stdlib)**, **local SQLite retention archiving**, and **strict fidelity separation** in one offline personal workflow:
+
+| Tool | Primary Focus | Token Bucket Breakdown | Git / Outcome Linkage | Repo Mutation | Runtime |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **`ccusage` / `Tokscale`** | Multi-agent token & cost accounting (+ Tokscale recovery ledger & task reports) | Yes (`input` / `cache` / `output` / `reasoning`) | Cost/task-focused (no `git blame` retention) | None | Node / Rust |
+| **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
+| **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
+| **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
+| **`TokenBlame` (`v2.1`)** | **Local offline multi-agent cost + commit provenance + HEAD retention + burn loops** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert & HEAD line retention** | **None** | **Python 3.11+ stdlib only** |
+
+> **Honest measurement scope:**
+> - **HEAD Line Retention (`line_survival_30d_pct`):** Measures what fraction of sampled lines added by AI-attributed commits from the **recent 30-day window** remain at `HEAD` (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate when `git blame` fails). It is **not** yet a fixed-horizon `t+30d` matured cohort score.
+> - **Pre-Indexed Query Latency (`3.5ms`):** Refers specifically to filtered `tokenblame summary` reads against an already-built `observatory.sqlite`, not cold full-history harvesting or `git blame` scans.
+> - **Diagnostic Signals ≠ Causal Proof:** `RETRY_LOOP`, uncommitted high-burn sessions, and HEAD line retention are investigative signals — not automatic proofs of wasted effort, code correctness, or causal ROI.
 
 ---
 

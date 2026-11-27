@@ -264,12 +264,14 @@ def measure_30d_line_survival(
     per_oid: dict[str, dict[str, int]] = defaultdict(lambda: {"added": 0, "surviving": 0})
     ancestor_cache: dict[str, bool] = {}
     squash_fallback_oids: set[str] = set()
+    unobserved_lines = 0
+    unobserved_files: list[str] = []
     for _, _, rel_p, exists_now in selected:
         oid_map = file_oid_added[rel_p]
-        for oid, add_cnt in oid_map.items():
-            per_oid[oid]["added"] += add_cnt
-
         if not exists_now:
+            # Confirmed deleted at HEAD -> 0 surviving lines
+            for oid, add_cnt in oid_map.items():
+                per_oid[oid]["added"] += add_cnt
             continue
 
         try:
@@ -291,9 +293,16 @@ def measure_30d_line_survival(
                 check=False,
             )
             if bp.returncode != 0:
+                unobserved_lines += sum(oid_map.values())
+                unobserved_files.append(rel_p)
                 continue
         except Exception:
+            unobserved_lines += sum(oid_map.values())
+            unobserved_files.append(rel_p)
             continue
+
+        for oid, add_cnt in oid_map.items():
+            per_oid[oid]["added"] += add_cnt
 
         file_surviving: dict[str, int] = defaultdict(int)
         unmatched_head_lines: Counter[str] = Counter()
@@ -347,6 +356,8 @@ def measure_30d_line_survival(
     return {
         "added_lines": tot_added,
         "surviving_lines": tot_surv,
+        "unobserved_lines": unobserved_lines,
+        "unobserved_files": unobserved_files,
         "per_oid": dict(per_oid),
         "squash_fallback_oids": sorted(squash_fallback_oids),
     }

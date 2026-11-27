@@ -410,8 +410,8 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     for rrow in (ir.get("repo_leaderboard") or [])[:10]:
         ls_pct = rrow.get("line_survival_30d_pct")
         if ls_pct is not None:
-            surv_badge = f'<span class="badge {"ok" if ls_pct >= 75 else "warn"}">{ls_pct}% 30d survival</span>'
-            surv_detail = f'30d lines: <b>{int(rrow.get("surviving_lines_30d") or 0):,}/{int(rrow.get("added_lines_30d") or 0):,}</b>'
+            surv_badge = f'<span class="badge {"ok" if ls_pct >= 75 else "warn"}">{ls_pct}% HEAD retention</span>'
+            surv_detail = f'Recent 30d lines at HEAD: <b>{int(rrow.get("surviving_lines_30d") or 0):,}/{int(rrow.get("added_lines_30d") or 0):,}</b>'
         else:
             cs_pct = rrow.get("commit_survival_pct", 100.0)
             surv_badge = f'<span class="badge {"ok" if cs_pct >= 90 else "warn"}">{cs_pct}% commit surv</span>'
@@ -538,7 +538,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     dur = totals.get("durability") or {}
     commit_surv = dur.get("commit_survival_pct", 100.0)
     line_surv = dur.get("line_survival_30d_pct")
-    line_surv_txt = f"{line_surv}% 30d line survival" if line_surv is not None else "HEAD revert check"
+    line_surv_txt = f"{line_surv}% HEAD line retention (recent 30d commits)" if line_surv is not None else "HEAD revert check"
     eyebrow_txt = (
         "TokenBlame · Multi-Agent Token & Patch Survival Observatory · Shareable Redacted Edition · Zero Private Paths"
         if ir.get("shareable_redacted")

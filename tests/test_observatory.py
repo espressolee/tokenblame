@@ -1195,6 +1195,130 @@ class TestObservatoryAdversarial(unittest.TestCase):
         self.assertIn("--view", help_txt)
         self.assertIn("--json", help_txt)
 
+    def test_unmatched_session_id_and_ambiguous_quiet_commit_never_claim_exact_hook_oid(self):
+        import subprocess
+        from tokenblame.provenance import record_hook_invocation
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "quiet-repo"
+            repo.mkdir()
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Dev")
+            git("config", "user.email", "dev@example.com")
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "commit one")
+            oid1 = git("rev-parse", "HEAD")
+
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "commit two")
+            oid2 = git("rev-parse", "HEAD")
+
+            spool = Path(td) / "prov.jsonl"
+            now_ep = dt.datetime.now(dt.timezone.utc).timestamp()
+            recs = record_hook_invocation(
+                json.dumps({
+                    "session_id": "sess-quiet",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git commit -q -m 'commit two'"},
+                    "tool_response": {"exitCode": 0, "stdout": ""},
+                }),
+                provider="claude",
+                spool_path=spool,
+                now_epoch=now_ep,
+            )
+            self.assertEqual(len(recs), 1)
+            self.assertTrue(recs[0]["ambiguous"])
+            self.assertEqual(recs[0]["oid_source"], "recency_ambiguous")
+
+            unmatched_rec = {
+                "commit_oid": oid1,
+                "repo_root": str(repo.resolve()),
+                "session_id": "missing-session-id",
+                "epoch_sec": now_ep,
+                "ambiguous": False,
+            }
+            s_other = SessionRecord(
+                session_id="sess-quiet",
+                provider="claude",
+                model="claude-opus-5-5",
+                status="MEASURED",
+                bucket_fidelity="4_bucket",
+                day=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
+                timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                epoch_sec=now_ep - 30,
+                cwd=str(repo.resolve()),
+                buckets=TokenBuckets(uncached_input=500, cached_read=1000, visible_output=2000),
+            )
+            commits = [
+                {
+                    "oid": oid1, "short_oid": oid1[:8], "day": s_other.day,
+                    "epoch_sec": now_ep - 10, "clock_ts": s_other.timestamp,
+                    "lanes": ["Projects"], "repos": ["quiet-repo"],
+                    "repo_root": str(repo.resolve()), "subject": "commit one",
+                },
+                {
+                    "oid": oid2, "short_oid": oid2[:8], "day": s_other.day,
+                    "epoch_sec": now_ep, "clock_ts": s_other.timestamp,
+                    "lanes": ["Projects"], "repos": ["quiet-repo"],
+                    "repo_root": str(repo.resolve()), "subject": "commit two",
+                },
+            ]
+            ir = build_observatory_ir(
+                sessions=[s_other],
+                commits=commits,
+                episodes=[],
+                repo_map={str(repo.resolve()): ("Projects", "quiet-repo")},
+                harvest_stats={},
+                provenance_records=[recs[0], unmatched_rec],
+                discover_repos=False,
+            )
+            self.assertEqual(ir["totals"]["causality_breakdown"]["EXACT_HOOK_OID"], 0)
+            self.assertEqual(s_other.causality_tier, "TIME_WINDOW_HEURISTIC")
+
+    def test_blame_failure_separates_unobserved_lines_from_deletions(self):
+        import subprocess
+        from unittest.mock import patch
+        from tokenblame.survival import measure_30d_line_survival
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "blame-fail-repo"
+            repo.mkdir()
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Dev")
+            git("config", "user.email", "dev@example.com")
+            (repo / "mod.py").write_text("a = 1\nb = 2\nc = 3\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "add mod.py")
+            oid = git("rev-parse", "HEAD")
+
+            real_run = subprocess.run
+            def fake_run(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "blame" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="fatal: blame error")
+                return real_run(cmd, *args, **kwargs)
+
+            with patch("tokenblame.survival.subprocess.run", side_effect=fake_run):
+                res = measure_30d_line_survival(str(repo), [oid])
+            self.assertEqual(res["added_lines"], 0)
+            self.assertEqual(res["surviving_lines"], 0)
+            self.assertEqual(res["unobserved_lines"], 3)
+            self.assertEqual(res["unobserved_files"], ["mod.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
