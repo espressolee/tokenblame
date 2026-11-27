@@ -361,3 +361,60 @@ def measure_30d_line_survival(
         "per_oid": dict(per_oid),
         "squash_fallback_oids": sorted(squash_fallback_oids),
     }
+
+
+def measure_cohort_line_survival(
+    repo_root: str,
+    commit_records: list[dict[str, Any]],
+    as_of_epoch: float,
+    horizons_days: tuple[int, ...] = (30, 60, 90),
+    max_commits: int = 30,
+    max_files: int = 18,
+) -> dict[str, dict[str, Any]]:
+    """Measure fixed-horizon matured cohort HEAD line retention (`t+30/60/90d`) with explicit `notYet` separation."""
+    out: dict[str, dict[str, Any]] = {}
+    if not commit_records or not os.path.isdir(repo_root) or as_of_epoch <= 0:
+        for h in horizons_days:
+            out[f"t{h}d"] = {
+                "horizon_days": h,
+                "matured_commits": 0,
+                "not_yet_commits": 0,
+                "added_lines": 0,
+                "surviving_lines": 0,
+                "unobserved_lines": 0,
+                "retention_pct": None,
+            }
+        return out
+
+    seen: dict[str, float] = {}
+    for c in commit_records:
+        oid = str(c.get("oid") or "")
+        ep = float(c.get("epoch_sec") or 0.0)
+        if oid and ep > 0 and oid not in seen:
+            seen[oid] = ep
+
+    # Evaluate matured commits once per unique matured set (most recent matured first)
+    ordered = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)
+    for h in horizons_days:
+        min_age = float(h) * 86400.0
+        matured = [oid for oid, ep in ordered if (as_of_epoch - ep) >= min_age]
+        not_yet = [oid for oid, ep in ordered if (as_of_epoch - ep) < min_age]
+        if matured:
+            res = measure_30d_line_survival(
+                repo_root, matured, max_commits=max_commits, max_files=max_files
+            )
+            add_n = int(res.get("added_lines") or 0)
+            surv_n = int(res.get("surviving_lines") or 0)
+            unobs_n = int(res.get("unobserved_lines") or 0)
+        else:
+            add_n = surv_n = unobs_n = 0
+        out[f"t{h}d"] = {
+            "horizon_days": h,
+            "matured_commits": len(matured),
+            "not_yet_commits": len(not_yet),
+            "added_lines": add_n,
+            "surviving_lines": surv_n,
+            "unobserved_lines": unobs_n,
+            "retention_pct": round(100.0 * surv_n / add_n, 2) if add_n > 0 else None,
+        }
+    return out

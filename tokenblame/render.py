@@ -416,7 +416,8 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             cs_pct = rrow.get("commit_survival_pct", 100.0)
             surv_badge = f'<span class="badge {"ok" if cs_pct >= 90 else "warn"}">{cs_pct}% commit surv</span>'
             surv_detail = f'AI commits: <b>{int(rrow.get("ai_commits") or 0)}</b> ({int(rrow.get("ai_reverted") or 0)} reverted)'
-        wl_badge = f' <span class="badge warn">{_esc(rrow["worst_loop"])}</span>' if rrow.get("worst_loop") else ""
+        wl_cls = "commit" if str(rrow.get("worst_loop") or "").startswith("ITERATION_LOOP") else "warn"
+        wl_badge = f' <span class="badge {wl_cls}">{_esc(rrow["worst_loop"])}</span>' if rrow.get("worst_loop") else ""
         repo_cards.append(
             '<div class="mini-card">'
             f'<div class="mini-top"><code>{_esc(rrow["repo_name"])}</code><span>{surv_badge}{wl_badge}</span></div>'
@@ -537,8 +538,19 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
 
     dur = totals.get("durability") or {}
     commit_surv = dur.get("commit_survival_pct", 100.0)
+    cohorts = dur.get("cohorts") or {}
+    t30 = cohorts.get("t30d") or {}
     line_surv = dur.get("line_survival_30d_pct")
-    line_surv_txt = f"{line_surv}% HEAD line retention (recent 30d commits)" if line_surv is not None else "HEAD revert check"
+    if t30.get("retention_pct") is not None:
+        line_surv_txt = (
+            f"t+30d matured: {t30['retention_pct']}% ({t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet)"
+        )
+    elif line_surv is not None:
+        ny = int(t30.get("not_yet_commits") or 0)
+        ny_s = f" · {ny} notYet" if ny else ""
+        line_surv_txt = f"{line_surv}% HEAD line retention (recent 30d commits{ny_s})"
+    else:
+        line_surv_txt = "HEAD revert check"
     eyebrow_txt = (
         "TokenBlame · Multi-Agent Token & Patch Survival Observatory · Shareable Redacted Edition · Zero Private Paths"
         if ir.get("shareable_redacted")

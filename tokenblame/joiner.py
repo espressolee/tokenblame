@@ -16,7 +16,12 @@ from zoneinfo import ZoneInfo
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
 from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
-from tokenblame.survival import REVERT_SUBJ_RE, measure_30d_line_survival, scan_repo_reverts
+from tokenblame.survival import (
+    REVERT_SUBJ_RE,
+    measure_30d_line_survival,
+    measure_cohort_line_survival,
+    scan_repo_reverts,
+)
 
 SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 
@@ -738,6 +743,7 @@ def build_observatory_ir(
 
     ai_oids_all: set[str] = set()
     ai_oids_by_repo: dict[str, list[str]] = {}
+    ai_commits_all_by_repo: dict[str, list[dict[str, Any]]] = {}
     max_commit_ep = max((float(c.get("epoch_sec") or 0.0) for c in all_commits), default=0.0)
     cutoff_30d_ep = max_commit_ep - (30.0 * 86400.0) if max_commit_ep > 0 else 0.0
 
@@ -746,15 +752,31 @@ def build_observatory_ir(
             for oid in s.linked_oids:
                 ai_oids_all.add(oid)
                 c_obj = commits_by_oid.get(oid)
-                if c_obj and c_obj.get("repo_root") and float(c_obj.get("epoch_sec") or 0.0) >= cutoff_30d_ep:
-                    r_list = ai_oids_by_repo.setdefault(c_obj["repo_root"], [])
-                    if oid not in r_list:
-                        r_list.append(oid)
+                if c_obj and c_obj.get("repo_root"):
+                    all_list = ai_commits_all_by_repo.setdefault(c_obj["repo_root"], [])
+                    if not any(x["oid"] == oid for x in all_list):
+                        all_list.append(c_obj)
+                    if float(c_obj.get("epoch_sec") or 0.0) >= cutoff_30d_ep:
+                        r_list = ai_oids_by_repo.setdefault(c_obj["repo_root"], [])
+                        if oid not in r_list:
+                            r_list.append(oid)
 
     sampled_30d_added = 0
     sampled_30d_surviving = 0
     sampled_30d_unobserved = 0
     per_repo_line_surv: dict[str, tuple[int, int]] = {}
+    cohort_agg: dict[str, dict[str, Any]] = {
+        f"t{h}d": {
+            "horizon_days": h,
+            "matured_commits": 0,
+            "not_yet_commits": 0,
+            "added_lines": 0,
+            "surviving_lines": 0,
+            "unobserved_lines": 0,
+            "retention_pct": None,
+        }
+        for h in (30, 60, 90)
+    }
 
     if eff_survival and all_repos:
         commits_grouped_by_repo: dict[str, list[dict[str, Any]]] = {}
@@ -785,11 +807,18 @@ def build_observatory_ir(
                 if not head_oid:
                     continue
                 cached_surv = scache.get_repo_survival(rroot, head_oid) if scache else None
-                if cached_surv is None:
-                    rev_map = scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
+                if cached_surv is None or "cohorts" not in cached_surv:
+                    rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
                     recent_ai = ai_oids_by_repo.get(rroot, [])
-                    lsurv = measure_30d_line_survival(rroot, recent_ai) if recent_ai else {"added_lines": 0, "surviving_lines": 0}
-                    cached_surv = {"reverts": rev_map, "line_survival": lsurv}
+                    lsurv = (
+                        cached_surv["line_survival"]
+                        if (cached_surv and "line_survival" in cached_surv)
+                        else (measure_30d_line_survival(rroot, recent_ai) if recent_ai else {"added_lines": 0, "surviving_lines": 0, "unobserved_lines": 0})
+                    )
+                    cohorts_r = measure_cohort_line_survival(
+                        rroot, ai_commits_all_by_repo.get(rroot, []), as_of_epoch=max_commit_ep
+                    )
+                    cached_surv = {"reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
                         scache.put_repo_survival(rroot, head_oid, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
@@ -802,6 +831,13 @@ def build_observatory_ir(
                 sampled_30d_added += r_add
                 sampled_30d_surviving += r_surv
                 sampled_30d_unobserved += r_unobs
+                for ck, cv in (cached_surv.get("cohorts") or {}).items():
+                    if ck in cohort_agg and isinstance(cv, dict):
+                        cohort_agg[ck]["matured_commits"] += int(cv.get("matured_commits") or 0)
+                        cohort_agg[ck]["not_yet_commits"] += int(cv.get("not_yet_commits") or 0)
+                        cohort_agg[ck]["added_lines"] += int(cv.get("added_lines") or 0)
+                        cohort_agg[ck]["surviving_lines"] += int(cv.get("surviving_lines") or 0)
+                        cohort_agg[ck]["unobserved_lines"] += int(cv.get("unobserved_lines") or 0)
         finally:
             if scache:
                 scache.close()
@@ -822,6 +858,10 @@ def build_observatory_ir(
         else:
             s.outcome_durability = "ACTIVE"
 
+    for ck, cv in cohort_agg.items():
+        if cv["added_lines"] > 0:
+            cv["retention_pct"] = round(100.0 * cv["surviving_lines"] / cv["added_lines"], 2)
+
     ai_reverted_cnt = sum(1 for oid in ai_oids_all if oid in global_reverts)
     durability_summary = {
         "total_commits": len(all_commits),
@@ -834,6 +874,7 @@ def build_observatory_ir(
         "sampled_30d_unobserved_lines": sampled_30d_unobserved,
         "line_survival_30d_pct": round(100.0 * sampled_30d_surviving / sampled_30d_added, 2) if sampled_30d_added > 0 else None,
         "line_retention_metric_scope": "current_head_retention_of_recent_30d_commits",
+        "cohorts": cohort_agg,
     }
 
     # Aggregate 4-Bucket metrics + 4-Category Conservation Check + Separated Side Ledgers

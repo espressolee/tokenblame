@@ -117,11 +117,38 @@ def _safe_tool_label(raw_name: Any, raw_input: Any = None) -> Optional[str]:
     return f"{prefix}:{verb}" if verb else prefix
 
 
+_EXIT_CODE_RE = re.compile(r"(?:exit(?:ed with)? code|exit_code|returncode)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
+
+
+def _extract_nonzero_exit(text_or_obj: Any) -> bool:
+    """Return True iff tool output indicates a non-zero exit / error without storing content."""
+    if isinstance(text_or_obj, dict):
+        if text_or_obj.get("is_error") is True or text_or_obj.get("isError") is True:
+            return True
+        if str(text_or_obj.get("status") or "").lower() in ("error", "failed", "failure"):
+            return True
+        for k in ("exitCode", "exit_code", "returncode"):
+            v = text_or_obj.get(k)
+            if isinstance(v, int) and v != 0:
+                return True
+        return False
+    if isinstance(text_or_obj, str):
+        m = _EXIT_CODE_RE.search(text_or_obj[:400])
+        if m:
+            try:
+                return int(m.group(1)) != 0
+            except ValueError:
+                return False
+    return False
+
+
 def _build_forensics(
     turns: list[tuple[int, int, int, int, list[str]]],
     rec: SessionRecord,
+    tool_errors: Optional[Counter[str]] = None,
+    observed_results: int = 0,
 ) -> Optional[dict[str, Any]]:
-    """Summarize top 3 turn spikes, safe tool-basename counts, and retry-loop warnings."""
+    """Summarize top 3 turn spikes, safe tool-basename counts, and exit-code-aware loop warnings."""
     if not turns:
         return None
     tool_counter: Counter[str] = Counter()
@@ -141,6 +168,7 @@ def _build_forensics(
                 max_streak[lbl] = cur_streak[lbl]
 
     loop_warning: Optional[str] = None
+    loop_kind: Optional[str] = None
     best_loop: Optional[tuple[int, str]] = None
     for lbl, cnt in tool_counter.items():
         streak = max_streak[lbl]
@@ -150,7 +178,18 @@ def _build_forensics(
             if best_loop is None or cand_score > best_loop[0]:
                 best_loop = (cand_score, lbl)
     if best_loop is not None:
-        loop_warning = f"RETRY_LOOP({best_loop[1]} x{best_loop[0]})"
+        lbl = best_loop[1]
+        err_cnt = int((tool_errors or {}).get(lbl, 0))
+        tot_cnt = max(1, tool_counter[lbl])
+        if err_cnt >= 3 and (err_cnt / tot_cnt) >= 0.4:
+            loop_kind = "failure"
+            loop_warning = f"FAILURE_LOOP({lbl} x{best_loop[0]}, err={err_cnt})"
+        elif observed_results > 0:
+            loop_kind = "iteration"
+            loop_warning = f"ITERATION_LOOP({lbl} x{best_loop[0]})"
+        else:
+            loop_kind = "unclassified"
+            loop_warning = f"RETRY_LOOP({lbl} x{best_loop[0]})"
 
     ranked = sorted(turns, key=lambda t: (t[3], t[1]), reverse=True)[:3]
     top_spikes = [
@@ -164,11 +203,17 @@ def _build_forensics(
         for t_idx, f_in, c_rd, out_t, t_list in ranked
     ]
     top_tools = dict(tool_counter.most_common(6))
-    return {
+    err_summary = {k: int(v) for k, v in (tool_errors or Counter()).most_common(6) if v > 0}
+    out_fx: dict[str, Any] = {
         "top_spikes": top_spikes,
         "tool_counts": top_tools,
         "loop_warning": loop_warning,
     }
+    if loop_kind is not None:
+        out_fx["loop_kind"] = loop_kind
+    if err_summary:
+        out_fx["tool_errors"] = err_summary
+    return out_fx
 
 
 def extract_commit_oids_from_text(text: str) -> list[str]:
@@ -459,6 +504,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
     dedup: dict[str, tuple[str, str, dict[str, Any], str, Optional[str], Optional[str], bool, list[str]]] = {}
     session_id = path.stem
     transcript_oids: list[str] = []
+    tool_id_to_label: dict[str, str] = {}
+    tool_errors: Counter[str] = Counter()
+    observed_results = 0
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -467,7 +515,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                     for oid in extract_commit_oids_from_text(line):
                         if oid not in transcript_oids:
                             transcript_oids.append(oid)
-                if '"usage"' not in line:
+                has_usage = '"usage"' in line
+                has_tool_res = '"tool_result"' in line
+                if not has_usage and not has_tool_res:
                     continue
                 try:
                     d = json.loads(line)
@@ -475,6 +525,18 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                     continue
                 msg = d.get("message")
                 if not isinstance(msg, dict):
+                    continue
+                if has_tool_res:
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for blk in content:
+                            if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                                observed_results += 1
+                                tid = str(blk.get("tool_use_id") or "")
+                                lbl = tool_id_to_label.get(tid)
+                                if lbl and (blk.get("is_error") is True or _extract_nonzero_exit(blk.get("content"))):
+                                    tool_errors[lbl] += 1
+                if not has_usage:
                     continue
                 model = msg.get("model")
                 usage = msg.get("usage")
@@ -491,8 +553,12 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                     for blk in content:
                         if isinstance(blk, dict) and blk.get("type") == "tool_use":
                             lbl = _safe_tool_label(blk.get("name"), blk.get("input"))
-                            if lbl and lbl not in cur_tools:
-                                cur_tools.append(lbl)
+                            if lbl:
+                                tid = str(blk.get("id") or "")
+                                if tid:
+                                    tool_id_to_label[tid] = lbl
+                                if lbl not in cur_tools:
+                                    cur_tools.append(lbl)
                 dedup[req_id] = (
                     model,
                     speed_tier,
@@ -555,7 +621,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
             rec.git_branch = branch
 
     for key, rec in grouped.items():
-        rec.forensics = _build_forensics(turns_by_key[key], rec)
+        rec.forensics = _build_forensics(
+            turns_by_key[key], rec, tool_errors=tool_errors, observed_results=observed_results
+        )
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
@@ -575,6 +643,9 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
     pending_tools: list[str] = []
+    call_id_to_label: dict[str, str] = {}
+    tool_errors: Counter[str] = Counter()
+    observed_results = 0
     transcript_oids: list[str] = []
 
     try:
@@ -608,6 +679,15 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                     lbl = _safe_tool_label(payload.get("name"), payload.get("arguments") or payload.get("input"))
                     if lbl:
                         pending_tools.append(lbl)
+                        cid = str(payload.get("call_id") or payload.get("id") or "")
+                        if cid:
+                            call_id_to_label[cid] = lbl
+                elif ev_type == "response_item" and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
+                    observed_results += 1
+                    cid = str(payload.get("call_id") or "")
+                    lbl = call_id_to_label.get(cid)
+                    if lbl and (_extract_nonzero_exit(payload) or _extract_nonzero_exit(payload.get("output"))):
+                        tool_errors[lbl] += 1
                 elif ev_type == "event_msg" and payload.get("type") == "token_count":
                     info = payload.get("info")
                     if not isinstance(info, dict):
@@ -669,7 +749,9 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
         return []
 
     for key, rec in grouped.items():
-        rec.forensics = _build_forensics(turns_by_key[key], rec)
+        rec.forensics = _build_forensics(
+            turns_by_key[key], rec, tool_errors=tool_errors, observed_results=observed_results
+        )
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
@@ -688,6 +770,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
     session_id = d.get("sessionId") or path.stem
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    tool_errors: Counter[str] = Counter()
+    observed_results = 0
     transcript_oids: list[str] = []
 
     for m in d.get("messages", []):
@@ -739,10 +823,16 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
                 lbl = _safe_tool_label(tc.get("name"), tc.get("args"))
                 if lbl and lbl not in t_labels:
                     t_labels.append(lbl)
+                if "status" in tc or "result" in tc:
+                    observed_results += 1
+                    if lbl and (_extract_nonzero_exit(tc) or _extract_nonzero_exit(tc.get("result"))):
+                        tool_errors[lbl] += 1
         turns_by_key[key].append((rec.request_count, u_in, cached, gen_out, t_labels))
 
     for key, rec in grouped.items():
-        rec.forensics = _build_forensics(turns_by_key[key], rec)
+        rec.forensics = _build_forensics(
+            turns_by_key[key], rec, tool_errors=tool_errors, observed_results=observed_results
+        )
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
@@ -840,6 +930,8 @@ def parse_antigravity_transcript(
     seen_tok_steps: set[tuple[Any, Any, int, int, int]] = set()
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    tool_errors: Counter[str] = Counter()
+    observed_results = 0
     transcript_oids: list[str] = []
 
     try:
