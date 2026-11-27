@@ -422,6 +422,28 @@ def load_warmlogic_episodes(wl_root: Optional[Path]) -> list[dict[str, Any]]:
     return episodes
 
 
+def load_nocheat_verdicts(spool_path: Optional[Path]) -> list[dict[str, Any]]:
+    """Read optional zero-coupling NoCheat verdict receipts (`nocheat_verdicts.jsonl`)."""
+    if not spool_path or not spool_path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        with spool_path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("verdict"):
+                    records.append(rec)
+    except OSError:
+        return []
+    return records
+
+
 def build_observatory_ir(
     sessions: list[SessionRecord],
     commits: list[dict[str, Any]],
@@ -435,6 +457,7 @@ def build_observatory_ir(
     extra_scan_roots: Optional[list[Path]] = None,
     discover_repos: bool = True,
     compute_survival: Optional[bool] = None,
+    nocheat_verdicts: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
     # Merge Orca worktree paths + provenance repo paths into full repo_map if enabled
@@ -733,6 +756,7 @@ def build_observatory_ir(
 
     sampled_30d_added = 0
     sampled_30d_surviving = 0
+    per_repo_line_surv: dict[str, tuple[int, int]] = {}
 
     if eff_survival and all_repos:
         commits_grouped_by_repo: dict[str, list[dict[str, Any]]] = {}
@@ -772,8 +796,12 @@ def build_observatory_ir(
                         scache.put_repo_survival(rroot, head_oid, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
                 ls = cached_surv.get("line_survival") or {}
-                sampled_30d_added += int(ls.get("added_lines") or 0)
-                sampled_30d_surviving += int(ls.get("surviving_lines") or 0)
+                r_add = int(ls.get("added_lines") or 0)
+                r_surv = int(ls.get("surviving_lines") or 0)
+                if r_add > 0:
+                    per_repo_line_surv[rroot] = (r_add, r_surv)
+                sampled_30d_added += r_add
+                sampled_30d_surviving += r_surv
         finally:
             if scache:
                 scache.close()
@@ -1051,6 +1079,96 @@ def build_observatory_ir(
         for cat, v in attr_cats.items()
     }
 
+    # Per-Repository Durability & Burn Leaderboard (powers public OSS right-hand panel)
+    repo_agg: dict[str, dict[str, Any]] = {}
+    for s in sessions:
+        if s.status != "MEASURED" or s.bucket_fidelity != "4_bucket" or not s.canonical_repo_root:
+            continue
+        rroot = s.canonical_repo_root
+        rrec = repo_agg.setdefault(
+            rroot,
+            {
+                "repo_root": rroot,
+                "repo_name": s.repo_name or Path(rroot).name,
+                "lane": s.lane or "Projects",
+                "sessions": 0,
+                "verified_sessions": 0,
+                "high_burn_sessions": 0,
+                "generated_output": 0,
+                "verified_cost_usd": 0.0,
+                "high_burn_cost_usd": 0.0,
+                "ai_oids": set(),
+                "worst_loop": None,
+                "worst_loop_out": -1,
+            },
+        )
+        rrec["sessions"] += 1
+        rrec["generated_output"] += s.buckets.generated_output
+        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
+        if s.attribution == "VERIFIED_OUTCOME":
+            rrec["verified_sessions"] += 1
+            rrec["verified_cost_usd"] += scost
+        elif s.attribution == "HIGH_BURN_NO_COMMIT":
+            rrec["high_burn_sessions"] += 1
+            rrec["high_burn_cost_usd"] += scost
+        rrec["ai_oids"].update(s.linked_oids)
+        lw = (s.forensics or {}).get("loop_warning")
+        if lw and s.buckets.generated_output > rrec["worst_loop_out"]:
+            rrec["worst_loop"] = lw
+            rrec["worst_loop_out"] = s.buckets.generated_output
+
+    commits_per_repo_root: dict[str, int] = {}
+    for c in all_commits:
+        rr = c.get("repo_root")
+        if rr:
+            commits_per_repo_root[rr] = commits_per_repo_root.get(rr, 0) + 1
+
+    repo_leaderboard: list[dict[str, Any]] = []
+    for rroot, rrec in repo_agg.items():
+        ai_oids_r = rrec["ai_oids"]
+        ai_rev_r = sum(1 for oid in ai_oids_r if oid in global_reverts)
+        csurv_r = round(100.0 * (len(ai_oids_r) - ai_rev_r) / len(ai_oids_r), 1) if ai_oids_r else 100.0
+        add_30d, surv_30d = per_repo_line_surv.get(rroot, (0, 0))
+        lsurv_r = round(100.0 * surv_30d / add_30d, 1) if add_30d > 0 else None
+        repo_leaderboard.append({
+            "repo_name": rrec["repo_name"],
+            "lane": rrec["lane"],
+            "sessions": rrec["sessions"],
+            "verified_sessions": rrec["verified_sessions"],
+            "high_burn_sessions": rrec["high_burn_sessions"],
+            "commits": commits_per_repo_root.get(rroot, 0),
+            "ai_commits": len(ai_oids_r),
+            "ai_reverted": ai_rev_r,
+            "commit_survival_pct": csurv_r,
+            "added_lines_30d": add_30d,
+            "surviving_lines_30d": surv_30d,
+            "line_survival_30d_pct": lsurv_r,
+            "generated_output": rrec["generated_output"],
+            "verified_cost_usd": round(rrec["verified_cost_usd"], 2),
+            "high_burn_cost_usd": round(rrec["high_burn_cost_usd"], 2),
+            "worst_loop": rrec["worst_loop"],
+        })
+    repo_leaderboard.sort(key=lambda x: (x["generated_output"], x["ai_commits"], x["commits"]), reverse=True)
+
+    # Optional Zero-Coupling NoCheat Verdict Summary
+    nc_summary: Optional[dict[str, Any]] = None
+    if nocheat_verdicts:
+        nc_counts = {"PASS": 0, "BLOCK": 0, "ABSTAIN": 0, "BASELINE_FAIL": 0}
+        nc_surv = 0
+        nc_t0 = 0
+        for rec in nocheat_verdicts:
+            v = str(rec.get("verdict") or "").upper()
+            if v in nc_counts:
+                nc_counts[v] += 1
+            nc_surv += int(rec.get("survived_mutants") or 0)
+            nc_t0 += int(rec.get("tier0_count") or 0)
+        nc_summary = {
+            "total": len(nocheat_verdicts),
+            "verdicts": nc_counts,
+            "survived_mutants_flagged": nc_surv,
+            "tier0_findings_flagged": nc_t0,
+        }
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1079,6 +1197,8 @@ def build_observatory_ir(
             "attribution_breakdown": attribution_summary,
         },
         "models": model_rows,
+        "repo_leaderboard": repo_leaderboard[:25],
+        "nocheat_summary": nc_summary,
         "heatmap": heatmap_days,
         "futile_burn": futile_burn[:25],
         "burden_episodes": burden_episodes[:25],

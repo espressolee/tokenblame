@@ -200,6 +200,8 @@ def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
         '<span class="weekday" style="grid-row:4">W</span>',
         '<span class="weekday" style="grid-row:6">F</span>',
     ]
+    month_labels: list[tuple[int, str]] = []
+    cell_parts: list[str] = []
     prior_month = None
     cur = first
     while cur <= last:
@@ -208,13 +210,20 @@ def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
         row = cur.weekday() + 2
         mkey = (cur.year, cur.month)
         if mkey != prior_month:
-            parts.append(
-                f'<span class="month" style="grid-column:{col};grid-row:1">'
-                f'{MONTHS[cur.month - 1]}</span>'
-            )
+            mlbl = MONTHS[cur.month - 1]
+            if month_labels and (col - month_labels[-1][0]) < 3:
+                if len(month_labels) == 1:
+                    # Replace a tiny partial stub at the far-left edge so labels never collide (e.g. May/Jun -> MJay)
+                    month_labels[0] = (col, mlbl)
+                else:
+                    shifted = month_labels[-1][0] + 3
+                    if shifted <= weeks + 1:
+                        month_labels.append((shifted, mlbl))
+            else:
+                month_labels.append((col, mlbl))
             prior_month = mkey
         d = by_day.get(ds, {})
-        parts.append(
+        cell_parts.append(
             f'<button type="button" class="heat-cell" '
             f'style="grid-column:{col};grid-row:{row};background:{SCALE[0]}" '
             f'data-day="{ds}" '
@@ -226,6 +235,11 @@ def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
         )
         cur += dt.timedelta(days=1)
 
+    for mcol, mlbl in month_labels:
+        parts.append(
+            f'<span class="month" style="grid-column:{mcol};grid-row:1">{mlbl}</span>'
+        )
+    parts.extend(cell_parts)
     return "".join(parts), weeks
 
 
@@ -294,8 +308,8 @@ def _forensics_line(fx: Any) -> str:
     return f'<div class="fx-line">{" | ".join(parts)}</div>'
 
 
-def render_observatory_html(ir: dict[str, Any]) -> str:
-    """Render standalone offline Observatory HTML with strict CSP hash."""
+def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> str:
+    """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view."""
     script_b64 = _script_sha256_b64()
     csp = (
         "default-src 'none'; style-src 'unsafe-inline'; "
@@ -306,6 +320,17 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
     )
 
     totals = ir["totals"]
+    has_workbench = bool(
+        int(totals.get("episodes") or 0)
+        or int(totals.get("handoffs") or 0)
+        or ir.get("burden_episodes")
+    )
+    if view_mode in ("public", "workbench"):
+        eff_view = view_mode
+    else:
+        eff_view = "public" if (ir.get("shareable_redacted") or not has_workbench) else "workbench"
+    is_public = eff_view == "public"
+
     mb = totals["measured_buckets"]
     fresh_in = mb["fresh_input"]
     cached_rd = mb["cached_read"]
@@ -320,11 +345,16 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
 
     # 4-Category Attribution Cards
     ab = totals.get("attribution_breakdown") or {}
+    verified_desc = (
+        "Linked to Git commits via 1:1 hook, SHA, or time window"
+        if is_public
+        else "Linked to commits or same-day episodes/handoffs (link != causal proof)"
+    )
     attr_cards_meta = [
-        ("VERIFIED_OUTCOME", "Artifact-Linked", "ok", "Linked to commits or same-day episodes/handoffs (link != causal proof)"),
+        ("VERIFIED_OUTCOME", "Commit-Linked" if is_public else "Artifact-Linked", "ok", verified_desc),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
         ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit (triage queue, not waste label)"),
-        ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Coursework, home, or non-repo dirs"),
+        ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Home, scratch, or non-repo directories"),
     ]
     attr_cards_html = []
     for key, title, cls, desc in attr_cards_meta:
@@ -375,7 +405,26 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
             '</div>'
         )
 
-    # Burden episodes HTML
+    # Right-hand radar panel: Repository Survival Leaderboard (public) vs Burden Episodes (workbench)
+    repo_cards = []
+    for rrow in (ir.get("repo_leaderboard") or [])[:10]:
+        ls_pct = rrow.get("line_survival_30d_pct")
+        if ls_pct is not None:
+            surv_badge = f'<span class="badge {"ok" if ls_pct >= 75 else "warn"}">{ls_pct}% 30d survival</span>'
+            surv_detail = f'30d lines: <b>{int(rrow.get("surviving_lines_30d") or 0):,}/{int(rrow.get("added_lines_30d") or 0):,}</b>'
+        else:
+            cs_pct = rrow.get("commit_survival_pct", 100.0)
+            surv_badge = f'<span class="badge {"ok" if cs_pct >= 90 else "warn"}">{cs_pct}% commit surv</span>'
+            surv_detail = f'AI commits: <b>{int(rrow.get("ai_commits") or 0)}</b> ({int(rrow.get("ai_reverted") or 0)} reverted)'
+        wl_badge = f' <span class="badge warn">{_esc(rrow["worst_loop"])}</span>' if rrow.get("worst_loop") else ""
+        repo_cards.append(
+            '<div class="mini-card">'
+            f'<div class="mini-top"><code>{_esc(rrow["repo_name"])}</code><span>{surv_badge}{wl_badge}</span></div>'
+            f'<div class="mini-meta">{_esc(rrow.get("lane") or "Projects")} · {int(rrow.get("sessions") or 0)} sessions ({int(rrow.get("verified_sessions") or 0)} linked / {int(rrow.get("high_burn_sessions") or 0)} high-burn) · {int(rrow.get("commits") or 0)} commits</div>'
+            f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified ${float(rrow.get("verified_cost_usd") or 0.0):,.2f} / Burn ${float(rrow.get("high_burn_cost_usd") or 0.0):,.2f}</div>'
+            '</div>'
+        )
+
     burden_cards = []
     for ep in ir["burden_episodes"][:10]:
         oc = ep["oracle"]
@@ -397,7 +446,7 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
         def_open = "1" if idx < 14 else "0"
         sections = []
 
-        if fd["episode_list"]:
+        if fd["episode_list"] and not is_public:
             ep_items = []
             for ep in fd["episode_list"]:
                 oc = ep["oracle"]
@@ -469,13 +518,14 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
         if not sections:
             continue
 
+        ep_pill = f'<span>{fd["episodes"]} outcomes</span>' if (not is_public and fd["episodes"] > 0) else ""
         feed_html.append(
             f'<details class="day-group" data-day="{_esc(fd["day"])}" data-default-open="{def_open}"{open_attr}>'
             f'<summary class="day-head">'
             f'<h3>{_esc(fd["day"])}</h3>'
             f'<div class="day-pills">'
             f'<span>{fd["commits"]} commits</span>'
-            f'<span>{fd["episodes"]} outcomes</span>'
+            f'{ep_pill}'
             f'<span>{len(fd["session_list"])} sessions</span>'
             f'<span>Out <b>{_fmt_tok(fd["generated_output"])}</b></span>'
             f'<span>Fresh {_fmt_tok(fd["fresh_input"])}</span>'
@@ -490,9 +540,75 @@ def render_observatory_html(ir: dict[str, Any]) -> str:
     line_surv = dur.get("line_survival_30d_pct")
     line_surv_txt = f"{line_surv}% 30d line survival" if line_surv is not None else "HEAD revert check"
     eyebrow_txt = (
-        "TokenBlame · 3-Layer AI Engineering Observatory · Shareable Redacted Edition · Zero Private Paths"
+        "TokenBlame · Multi-Agent Token & Patch Survival Observatory · Shareable Redacted Edition · Zero Private Paths"
         if ir.get("shareable_redacted")
-        else "TokenBlame · 3-Layer AI Engineering Observatory · Offline · 4-Bucket & 4-Tier Attributed"
+        else (
+            "TokenBlame · Multi-Agent Token & Patch Survival Observatory · Offline · 4-Bucket & Read-Only Git Blame"
+            if is_public
+            else "TokenBlame · 3-Layer AI Engineering Observatory · Offline · 4-Bucket & 4-Tier Attributed"
+        )
+    )
+    subtitle_tail = (
+        "Multi-Agent SQLite Archive · Read-Only Git Blame"
+        if is_public
+        else "Multi-Agent Archive + Outcome Ledger"
+    )
+    kpi6_html = (
+        f'<div class="kpi"><strong>{ir.get("discovered_repos_count", 0):,} / {totals["commits"]:,}</strong>'
+        f'<span>Git Repos / Commits</span>'
+        f'<small>{totals["measured_4bucket_sessions"]:,} model-day rows · {purged_files} purged archived</small></div>'
+        if is_public
+        else f'<div class="kpi"><strong>{totals["commits"]:,} / {totals["episodes"]} / {totals.get("handoffs", 0)}</strong>'
+             f'<span>Commits / Episodes / Handoffs</span>'
+             f'<small>{totals["measured_4bucket_sessions"]:,} model-day rows · {purged_files} purged archived</small></div>'
+    )
+
+    cb = totals.get("causality_breakdown") or {}
+    link_parts = [
+        f'<b>{cb.get("EXACT_HOOK_OID", 0)}</b> 1:1 Hook',
+        f'<b>{cb.get("GIT_SHA_META", 0)}</b> SHA Meta',
+        f'<b>{cb.get("TIME_WINDOW_HEURISTIC", 0)}</b> Time Heuristic',
+    ]
+    if not is_public or int(cb.get("EPISODE_DAY_MATCH") or 0) > 0:
+        link_parts.append(f'<b>{cb.get("EPISODE_DAY_MATCH", 0)}</b> Day Episode')
+    pc = totals.get("pricing_coverage") or {}
+    notice_sentences = [
+        f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
+        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
+    ]
+    if int(totals.get("unexposed_sessions") or 0) > 0:
+        est = totals.get("estimated_transcript") or {}
+        notice_sentences.append(
+            f'Legacy Antigravity IDE ({totals["unexposed_sessions"]} convs, {totals["unexposed_turns"]:,} turns) stays isolated from measured sums — separated <code>ESTIMATED_TRANSCRIPT</code> side ledger: <b>{_fmt_tok(est.get("est_input_tokens", 0))}</b> est-in / <b>{_fmt_tok(est.get("est_output_tokens", 0))}</b> est-out ({est.get("attributed_repo_sessions", 0)} repo-attributed).'
+        )
+    if int(totals.get("codex_sqlite_only_threads") or 0) > 0:
+        notice_sentences.append(
+            f'Codex SQLite-only threads ({totals["codex_sqlite_only_threads"]:,}) remain frozen separate from exact 4-bucket totals.'
+        )
+    nc = ir.get("nocheat_summary")
+    if isinstance(nc, dict) and int(nc.get("total") or 0) > 0:
+        ncv = nc.get("verdicts") or {}
+        notice_sentences.append(
+            f'NoCheat Pre-Merge Gate: <b>{nc["total"]}</b> receipts (<b>{ncv.get("PASS", 0)}</b> PASS · <b>{ncv.get("BLOCK", 0)}</b> BLOCK · <b>{ncv.get("ABSTAIN", 0)}</b> ABSTAIN · {int(nc.get("survived_mutants_flagged") or 0)} surviving mutants caught).'
+        )
+    notice_html = " ".join(notice_sentences)
+
+    right_panel_html = (
+        '<div class="panel">'
+        '<h2>Repository Survival &amp; Burn Leaderboard</h2>'
+        f'{"".join(repo_cards) or "<p class=muted>No Git repositories with measured sessions yet.</p>"}'
+        '</div>'
+        if is_public
+        else '<div class="panel">'
+             '<h2>D3 Burden &amp; Unverified Oracle Episodes</h2>'
+             f'{"".join(burden_cards) or "<p class=muted>No high-burden episodes detected.</p>"}'
+             '</div>'
+    )
+    outcomes_btn = '' if is_public else '<button type="button" class="kind-btn" data-kind="episode" aria-pressed="false">Outcomes</button>'
+    search_placeholder = (
+        "Filter by model, commit subject, OID, or repo (/ to focus)"
+        if is_public
+        else "Filter by model, commit subject, OID, repo, lane, or episode (/ to focus)"
     )
 
     return f'''<!doctype html>
@@ -580,28 +696,25 @@ summary.day-head::-webkit-details-marker{{display:none}}
   <header class="hero">
     <div class="eyebrow">{_esc(eyebrow_txt)}</div>
     <h1>TokenBlame &mdash; AI Token &amp; Patch Survival Observatory</h1>
-    <div class="sub">Generated {_esc(ir["generated_at"])} · Schema {_esc(ir["schema"])} · {ir.get("discovered_repos_count", 0)} Git Repos + Multi-Agent Archive + Outcome Ledger</div>
+    <div class="sub">Generated {_esc(ir["generated_at"])} · Schema {_esc(ir["schema"])} · {ir.get("discovered_repos_count", 0)} Git Repos · {subtitle_tail}</div>
     <div class="kpis">
       <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
       <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
       <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
       <div class="kpi"><strong>${totals["api_equiv_cost_usd"]:,.2f}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
       <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
-      <div class="kpi"><strong>{totals["commits"]:,} / {totals["episodes"]} / {totals.get("handoffs", 0)}</strong><span>Commits / Episodes / Handoffs</span><small>{totals["measured_4bucket_sessions"]:,} model-day rows · {purged_files} purged archived</small></div>
+      {kpi6_html}
     </div>
     <div class="attr-strip">{"".join(attr_cards_html)}</div>
-    <div class="notice">
-      <strong>Integrity &amp; Epistemic Separation:</strong>
-      Linkage Strength Tiers: <b>{(totals.get("causality_breakdown") or {}).get("EXACT_HOOK_OID", 0)}</b> 1:1 Hook · <b>{(totals.get("causality_breakdown") or {}).get("GIT_SHA_META", 0)}</b> SHA Meta · <b>{(totals.get("causality_breakdown") or {}).get("TIME_WINDOW_HEURISTIC", 0)}</b> Time Heuristic · <b>{(totals.get("causality_breakdown") or {}).get("EPISODE_DAY_MATCH", 0)}</b> Day Episode.
-      Pricing coverage: <b>{(totals.get("pricing_coverage") or {}).get("official_sessions", 0):,}</b> official · <b>{(totals.get("pricing_coverage") or {}).get("alias_or_fast_sessions", 0):,}</b> alias/fast · <b>{(totals.get("pricing_coverage") or {}).get("unpriced_sessions", 0):,}</b> unpriced ({(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).
-      Legacy Antigravity IDE ({totals["unexposed_sessions"]} convs, {totals["unexposed_turns"]:,} turns) stays isolated from measured sums — separated <code>ESTIMATED_TRANSCRIPT</code> side ledger: <b>{_fmt_tok((totals.get("estimated_transcript") or {}).get("est_input_tokens", 0))}</b> est-in / <b>{_fmt_tok((totals.get("estimated_transcript") or {}).get("est_output_tokens", 0))}</b> est-out ({(totals.get("estimated_transcript") or {}).get("attributed_repo_sessions", 0)} repo-attributed).
-      Codex SQLite-only threads ({totals["codex_sqlite_only_threads"]:,}) remain frozen separate from exact 4-bucket totals.
-    </div>
+    <div class="notice">{notice_html}</div>
   </header>
 
   <section class="panel">
     <div class="panel-head">
-      <h2>Model Breakdown (4-Bucket Normalized)</h2>
+      <div>
+        <h2>Model Breakdown (4-Bucket Normalized)</h2>
+        <div class="sub">Sessions legend: <b>V</b>=Commit-Linked · <b>E</b>=Explore · <b>H</b>=High-Burn No-Commit · <b>N</b>=Non-Git</div>
+      </div>
       <div class="btn-group">
         <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
         <button type="button" class="prov-btn" data-provider="claude" aria-pressed="false">Claude</button>
@@ -613,7 +726,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     <div style="overflow-x:auto">
       <table>
         <thead>
-          <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num">Sessions (V/E/H/N)</th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
+          <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / Explore / High-Burn / Non-Git">Sessions (V/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
         </thead>
         <tbody id="model-tbody">{"".join(model_rows_html)}</tbody>
       </table>
@@ -638,18 +751,15 @@ summary.day-head::-webkit-details-marker{{display:none}}
       <h2>High-Burn No-Commit Radar (Git Repos Only)</h2>
       {"".join(burn_cards) or '<p class="muted">No high-burn uncommitted repo sessions detected.</p>'}
     </div>
-    <div class="panel">
-      <h2>D3 Burden &amp; Unverified Oracle Episodes</h2>
-      {"".join(burden_cards) or '<p class="muted">No high-burden episodes detected.</p>'}
-    </div>
+    {right_panel_html}
   </section>
 
   <section class="panel controls">
     <div class="toolbar">
-      <input id="obs-search" type="search" placeholder="Filter by model, commit subject, OID, repo, lane, or episode (/ to focus)">
+      <input id="obs-search" type="search" placeholder="{search_placeholder}">
       <div class="btn-group">
         <button type="button" class="kind-btn" data-kind="all" aria-pressed="true">All</button>
-        <button type="button" class="kind-btn" data-kind="episode" aria-pressed="false">Outcomes</button>
+        {outcomes_btn}
         <button type="button" class="kind-btn" data-kind="session" aria-pressed="false">Sessions</button>
         <button type="button" class="kind-btn" data-kind="commit" aria-pressed="false">Commits</button>
       </div>

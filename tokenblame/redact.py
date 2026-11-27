@@ -66,6 +66,12 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         if b.get("lane") and str(b["lane"]) not in GENERIC_LANES:
             lane_freq[str(b["lane"])] += 1
 
+    for rrow in out.get("repo_leaderboard", []):
+        if rrow.get("repo_name"):
+            repo_freq[str(rrow["repo_name"])] += 1
+        if rrow.get("lane") and str(rrow["lane"]) not in GENERIC_LANES:
+            lane_freq[str(rrow["lane"])] += 1
+
     for ep in out.get("burden_episodes", []):
         if ep.get("line") and str(ep["line"]) not in GENERIC_LANES:
             lane_freq[str(ep["line"])] += 1
@@ -146,6 +152,13 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
 
     for b in out.get("futile_burn", []):
         scrub_session(b)
+
+    for rrow in out.get("repo_leaderboard", []):
+        rrow["repo_name"] = map_repo(rrow.get("repo_name")) or "repo-redacted"
+        rrow["lane"] = map_lane(rrow.get("lane")) or "Projects"
+        wl = rrow.get("worst_loop")
+        if wl is not None and not re.fullmatch(r"RETRY_LOOP\([A-Za-z0-9_.:-]+ x\d+\)", str(wl)):
+            rrow["worst_loop"] = "RETRY_LOOP(redacted)"
 
     for ep in out.get("burden_episodes", []):
         scrub_episode(ep)

@@ -16,6 +16,7 @@ from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
     build_observatory_ir,
     load_git_worklog,
+    load_nocheat_verdicts,
     load_orca_context,
     load_warmlogic_episodes,
     load_wb_handoffs,
@@ -45,6 +46,7 @@ def build_command(
     orca_dir: Path = DEFAULT_ORCA_DIR,
     shareable: bool = False,
     extra_scan_roots: list[Path] | None = None,
+    view_mode: str = "auto",
 ) -> dict:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
@@ -56,6 +58,7 @@ def build_command(
     handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
     orca_ctx = load_orca_context(orca_dir if orca_dir and orca_dir.exists() else None)
     provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
+    nocheat_verdicts = load_nocheat_verdicts(out_dir / "nocheat_verdicts.jsonl")
 
     ir = build_observatory_ir(
         sessions=sessions,
@@ -69,8 +72,9 @@ def build_command(
         provenance_records=provenance_records,
         extra_scan_roots=extra_scan_roots,
         discover_repos=True,
+        nocheat_verdicts=nocheat_verdicts,
     )
-    html_out = render_observatory_html(ir)
+    html_out = render_observatory_html(ir, view_mode=view_mode)
 
     ir_path = out_dir / "observatory-ir.json"
     html_path = out_dir / "observatory.html"
@@ -95,7 +99,7 @@ def build_command(
     }
     if shareable:
         s_ir = build_shareable_ir(ir)
-        s_html = render_observatory_html(s_ir)
+        s_html = render_observatory_html(s_ir, view_mode="public" if view_mode == "auto" else view_mode)
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
         s_ir_path.write_text(json.dumps(s_ir, indent=2), encoding="utf-8")
@@ -267,10 +271,12 @@ def open_command(
     refresh: bool = False,
     dry_run: bool = False,
     shareable: bool = False,
+    view_mode: str = "auto",
+    as_json: bool = False,
 ) -> dict:
     target_name = "shareable-observatory.html" if shareable else "observatory.html"
     if refresh or not (out_dir / target_name).exists():
-        build_command(gwl_dir, wl_root, out_dir, shareable=shareable)
+        build_command(gwl_dir, wl_root, out_dir, shareable=shareable, view_mode=view_mode)
     html_path = (out_dir / target_name).resolve()
     url = f"file://{quote(str(html_path))}"
     orca_bin = resolve_orca_binary()
@@ -282,7 +288,10 @@ def open_command(
         "exists": html_path.exists(),
     }
     if dry_run:
-        print(json.dumps(info, indent=2))
+        if as_json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Dashboard ({'shareable' if shareable else 'local'}): {url}")
         return info
 
     # Prefer Orca embedded tab when Orca runtime is reachable; fallback to system browser for standalone OSS users
@@ -297,13 +306,19 @@ def open_command(
             if tab_proc.returncode != 0:
                 raise RuntimeError(f"orca tab create failed: {tab_proc.stderr.strip()}")
             info["orca_output"] = tab_proc.stdout.strip()
-            print(json.dumps(info, indent=2))
+            if as_json:
+                print(json.dumps(info, indent=2))
+            else:
+                print(f"Opened in Orca tab: {url}")
             return info
 
     import webbrowser
     webbrowser.open(url)
     info["opened_via"] = "system_browser"
-    print(json.dumps(info, indent=2))
+    if as_json:
+        print(json.dumps(info, indent=2))
+    else:
+        print(f"Opened in browser: {url}")
     return info
 
 
@@ -517,33 +532,37 @@ def main(argv=None) -> int:
     parser.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
     sub = parser.add_subparsers(dest="cmd", required=False)
 
-    b = sub.add_parser("build", help="Harvest tokens, join 3 layers, and render observatory.html")
-    b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
-    b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
-    b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT)
-    b.add_argument("--orca-dir", type=Path, default=DEFAULT_ORCA_DIR)
-    b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    b.add_argument("--shareable", action="store_true", help="Also emit deep-redacted shareable-observatory.html & shareable-ir.json")
+    b = sub.add_parser("build", help="Harvest local agent logs, join Git survival, and build offline HTML dashboard")
+    b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT, help=argparse.SUPPRESS)
+    b.add_argument("--orca-dir", type=Path, default=DEFAULT_ORCA_DIR, help=argparse.SUPPRESS)
+    b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
+    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
+    b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")
     b.add_argument("--scan-root", type=Path, action="append", dest="scan_roots", default=None, help="Additional parent directory to scan for Git repos")
     b.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
+    b.add_argument("--json", action="store_true", dest="as_json", help="Emit raw JSON build summary")
 
-    s = sub.add_parser("summary", help="Print compact JSON or Markdown summary from tokenblame.sqlite / observatory-ir.json")
-    s.add_argument("--days", type=int, default=None)
-    s.add_argument("--lane", type=str, default=None)
-    s.add_argument("--model", type=str, default=None)
-    s.add_argument("--json", action="store_true", dest="as_json")
-    s.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
-    s.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
-    s.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    s = sub.add_parser("summary", help="Print sub-10ms summary from observatory.sqlite / observatory-ir.json")
+    s.add_argument("--days", type=int, default=None, help="Limit summary to last N days")
+    s.add_argument("--lane", "--repo", dest="lane", type=str, default=None, help="Filter by repository or lane substring")
+    s.add_argument("--model", type=str, default=None, help="Filter by model substring")
+    s.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    s.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    s.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    s.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
     s.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
-    o = sub.add_parser("open", help="Open observatory.html in Orca embedded browser or system browser")
-    o.add_argument("--refresh", action="store_true")
-    o.add_argument("--dry-run", action="store_true")
-    o.add_argument("--shareable", action="store_true")
-    o.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
-    o.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
-    o.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    o = sub.add_parser("open", help="Open offline HTML dashboard in browser (or Orca tab)")
+    o.add_argument("--refresh", action="store_true", help="Rebuild ledger before opening")
+    o.add_argument("--dry-run", action="store_true", help="Print target URL without launching browser")
+    o.add_argument("--shareable", action="store_true", help="Open privacy-redacted shareable dashboard")
+    o.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile when refreshing")
+    o.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    o.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    o.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    o.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
     o.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     p = sub.add_parser("precheck-burn", help="Deterministic fail-closed precheck for high-burn alerts (0=alert,1=ok,2=error)")
@@ -552,8 +571,8 @@ def main(argv=None) -> int:
     p.add_argument("--min-output", type=int, default=100_000)
     p.add_argument("--no-refresh", action="store_true")
     p.add_argument("--defer-ack", action="store_true", help="Do not commit dedup keys until ack-burn-alert runs")
-    p.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT)
-    p.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT)
+    p.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    p.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     p.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
@@ -602,14 +621,37 @@ def main(argv=None) -> int:
             args.orca_dir,
             shareable=args.shareable,
             extra_scan_roots=args.scan_roots,
+            view_mode=args.view,
         )
-        print(json.dumps(res, indent=2))
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            t = res["totals"]
+            mb = t["measured_buckets"]
+            dur = t.get("durability") or {}
+            ls = dur.get("line_survival_30d_pct")
+            surv_s = f"{ls}% 30d line survival" if ls is not None else f"{dur.get('commit_survival_pct', 100.0)}% commit survival"
+            print(f"# TokenBlame Build Complete ({res['discovered_repos_count']} repos · {t['commits']:,} commits)")
+            print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. ${t['api_equiv_cost_usd']:,.2f}")
+            print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")
+            print(f"- Dashboard: file://{quote(res['html_path'])}")
+            if res.get("shareable_html_path"):
+                print(f"- Shareable: file://{quote(res['shareable_html_path'])}")
         return 0
     if args.cmd == "summary":
         summary_command(args.out_dir, args.gwl_dir, args.wl_root, args.days, args.lane, args.model, args.as_json)
         return 0
     if args.cmd == "open":
-        open_command(args.out_dir, args.gwl_dir, args.wl_root, args.refresh, args.dry_run, shareable=args.shareable)
+        open_command(
+            args.out_dir,
+            args.gwl_dir,
+            args.wl_root,
+            args.refresh,
+            args.dry_run,
+            shareable=args.shareable,
+            view_mode=args.view,
+            as_json=args.as_json,
+        )
         return 0
     if args.cmd == "precheck-burn":
         return precheck_burn_command(

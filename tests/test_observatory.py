@@ -1125,6 +1125,76 @@ class TestObservatoryAdversarial(unittest.TestCase):
         rc_bad = tb_main(["doctor", "--tz", "Not/A_Real_Zone"])
         self.assertEqual(rc_bad, 2)
 
+    def test_heatmap_month_labels_never_collide_on_partial_month_start(self):
+        from tokenblame.render import _heatmap_markup
+
+        # Partial month start: May 30 -> Jun 1 -> Jul 1 -> Aug 1 (previously caused May/Jun "MJay" overlap)
+        days = [
+            {"day": "2025-05-30", "generated_output": 1000, "fresh_input": 200, "commits": 1, "cost_usd": 0.1},
+            {"day": "2025-06-01", "generated_output": 1000, "fresh_input": 200, "commits": 1, "cost_usd": 0.1},
+            {"day": "2025-07-15", "generated_output": 1000, "fresh_input": 200, "commits": 1, "cost_usd": 0.1},
+            {"day": "2025-08-10", "generated_output": 1000, "fresh_input": 200, "commits": 1, "cost_usd": 0.1},
+        ]
+        markup, _ = _heatmap_markup(days)
+        cols = [int(m.group(1)) for m in re.finditer(r'<span class="month" style="grid-column:(\d+);grid-row:1">([A-Za-z]+)</span>', markup)]
+        labels = [m.group(2) for m in re.finditer(r'<span class="month" style="grid-column:(\d+);grid-row:1">([A-Za-z]+)</span>', markup)]
+        self.assertGreaterEqual(len(cols), 3)
+        self.assertNotIn("May", labels)  # Tiny 2-day May stub replaced by clean Jun
+        for prev_c, next_c in zip(cols, cols[1:]):
+            self.assertGreaterEqual(next_c - prev_c, 3)
+
+    def test_public_adaptive_view_hides_research_jargon_and_renders_repo_leaderboard(self):
+        from tokenblame.redact import build_shareable_ir
+
+        rroot = "/Users/dev/projects/awesome-oss"
+        now_ep = dt.datetime.fromisoformat("2026-11-26T12:00:00+00:00").timestamp()
+        s = SessionRecord(
+            session_id="s-pub", provider="claude", model="claude-opus-5-5",
+            status="MEASURED", bucket_fidelity="4_bucket", day="2026-11-26",
+            timestamp="2026-11-26T12:00:00+00:00", epoch_sec=now_ep,
+            cwd=rroot, buckets=TokenBuckets(uncached_input=5000, cached_read=40000, visible_output=30000),
+            forensics={"loop_warning": "RETRY_LOOP(Edit x12)", "top_spikes": [], "tool_counts": {"Edit": 12}},
+        )
+        ir = build_observatory_ir(
+            sessions=[s], commits=[], episodes=[],
+            repo_map={rroot: ("Projects", "awesome-oss")},
+            harvest_stats={}, discover_repos=False,
+            nocheat_verdicts=[{"verdict": "BLOCK", "survived_mutants": 3, "tier0_count": 1}],
+        )
+        self.assertEqual(len(ir["repo_leaderboard"]), 1)
+        self.assertEqual(ir["repo_leaderboard"][0]["repo_name"], "awesome-oss")
+        self.assertEqual(ir["nocheat_summary"]["verdicts"]["BLOCK"], 1)
+
+        pub_html = render_observatory_html(ir)
+        self.assertIn("Repository Survival &amp; Burn Leaderboard", pub_html)
+        self.assertIn("Git Repos / Commits", pub_html)
+        self.assertIn("NoCheat Pre-Merge Gate", pub_html)
+        for hidden_jargon in ("D3 Burden", "Episodes / Handoffs", "Outcome Ledger", "Legacy Antigravity IDE"):
+            self.assertNotIn(hidden_jargon, pub_html)
+
+        # Shareable mode must also redact repo_leaderboard names cleanly and stay in public view
+        s_ir = build_shareable_ir(ir, salt="test-salt")
+        self.assertEqual(s_ir["repo_leaderboard"][0]["repo_name"], "repo-01")
+        s_html = render_observatory_html(s_ir)
+        self.assertIn("Repository Survival &amp; Burn Leaderboard", s_html)
+        self.assertNotIn("awesome-oss", s_html)
+        self.assertNotIn("D3 Burden", s_html)
+
+    def test_cli_help_hides_internal_owner_flags(self):
+        from tokenblame.cli import main as tb_main
+
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit) as cm:
+            with redirect_stdout(buf):
+                tb_main(["build", "--help"])
+        self.assertEqual(cm.exception.code, 0)
+        help_txt = buf.getvalue()
+        for internal_flag in ("--gwl-dir", "--wl-root", "--wb-root", "--orca-dir"):
+            self.assertNotIn(internal_flag, help_txt)
+        self.assertIn("--shareable", help_txt)
+        self.assertIn("--view", help_txt)
+        self.assertIn("--json", help_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
