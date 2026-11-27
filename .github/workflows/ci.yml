@@ -92,7 +92,7 @@ jobs:
                   "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
               }
               p_build = subprocess.run(
-                  ["tokenblame", "build", "--shareable"],
+                  ["tokenblame", "build", "--shareable", "--json"],
                   env=env, capture_output=True, text=True, check=True,
               )
               res = json.loads(p_build.stdout)
