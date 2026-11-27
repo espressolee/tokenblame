@@ -542,8 +542,10 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     t30 = cohorts.get("t30d") or {}
     line_surv = dur.get("line_survival_30d_pct")
     if t30.get("retention_pct") is not None:
+        unobs_c = int(t30.get("unobserved_lines") or 0)
+        unobs_s = f", {unobs_c} unobserved" if unobs_c else ""
         line_surv_txt = (
-            f"t+30d matured: {t30['retention_pct']}% ({t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet)"
+            f"t+30d snapshot: {t30['retention_pct']}% ({t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet{unobs_s})"
         )
     elif line_surv is not None:
         ny = int(t30.get("not_yet_commits") or 0)

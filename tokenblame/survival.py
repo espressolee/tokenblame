@@ -1,4 +1,4 @@
-"""Post-commit revert detection and cached 30-day line-level survival analysis."""
+"""Post-commit revert detection and cached line-level survival analysis (HEAD & historical fixed-horizon)."""
 from __future__ import annotations
 
 from collections import Counter, defaultdict
@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any
+from typing import Any, Optional
 
 REVERT_BODY_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)
 REVERT_SUBJ_RE = re.compile(r'^Revert\s+"(.+)"\s*$')
@@ -26,8 +26,68 @@ def _is_substantive_line(norm: str) -> bool:
     return len(norm) >= 10 and any(ch.isalnum() for ch in norm)
 
 
-def _is_commit_ancestor(repo_root: str, oid: str) -> bool:
-    """Return True if `oid` is an ancestor of HEAD (not rewritten by squash/rebase)."""
+def _resolve_ref_oid(repo_root: str, ref: str = "HEAD") -> Optional[str]:
+    """Resolve a branch/ref/OID once to its canonical 40-char commit OID."""
+    try:
+        proc = subprocess.run(
+            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            oid = proc.stdout.strip()
+            return oid if oid else None
+    except Exception:
+        pass
+    return None
+
+
+def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> Optional[dict[str, int]]:
+    """Inspect blob existence and byte size strictly inside `snapshot_oid` (zero working-tree reads)."""
+    if not rel_paths:
+        return {}
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "--no-optional-locks",
+                "-C",
+                repo_root,
+                "ls-tree",
+                "-l",
+                "-z",
+                snapshot_oid,
+                "--",
+                *rel_paths,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+    except Exception:
+        return None
+
+    sizes: dict[str, int] = {}
+    for rec in proc.stdout.split("\x00"):
+        if not rec or "\t" not in rec:
+            continue
+        meta, path = rec.split("\t", 1)
+        parts = meta.split()
+        if len(parts) >= 4 and parts[1] == "blob":
+            try:
+                sizes[path] = int(parts[3])
+            except ValueError:
+                continue
+    return sizes
+
+
+def _is_commit_ancestor(repo_root: str, oid: str, target_ref: str = "HEAD") -> bool:
+    """Return True if `oid` is an ancestor of `target_ref` (not rewritten by squash/rebase)."""
     try:
         proc = subprocess.run(
             [
@@ -38,7 +98,7 @@ def _is_commit_ancestor(repo_root: str, oid: str) -> bool:
                 "merge-base",
                 "--is-ancestor",
                 oid,
-                "HEAD",
+                target_ref,
             ],
             capture_output=True,
             timeout=2,
@@ -47,6 +107,47 @@ def _is_commit_ancestor(repo_root: str, oid: str) -> bool:
         return proc.returncode == 0
     except Exception:
         return True
+
+
+def _resolve_snapshot_at_epoch(
+    repo_root: str,
+    tip_oid: str,
+    target_epoch: int,
+    commit_oid: str,
+) -> Optional[str]:
+    """Select the exact historical commit OID on `tip_oid`'s history at or before `target_epoch`."""
+    for extra in (["--first-parent"], []):
+        try:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-C",
+                    repo_root,
+                    "rev-list",
+                    "-n",
+                    "1",
+                    *extra,
+                    f"--before={int(target_epoch)}",
+                    tip_oid,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if proc.returncode == 0:
+                snap = proc.stdout.strip()
+                if snap:
+                    # Guard against clock skew where selected snapshot predates the commit itself
+                    if snap == commit_oid or _is_commit_ancestor(repo_root, commit_oid, snap):
+                        return snap
+                    # If commit was squashed/rebased (not ancestor of tip_oid), allow snap on tip_oid
+                    if not _is_commit_ancestor(repo_root, commit_oid, tip_oid):
+                        return snap
+        except Exception:
+            continue
+    return None
 
 
 def _extract_commit_added_lines(repo_root: str, oid: str, rel_p: str) -> list[str]:
@@ -184,13 +285,35 @@ def measure_30d_line_survival(
     candidate_oids: list[str],
     max_commits: int = 30,
     max_files: int = 18,
+    snapshot_oid: str = "HEAD",
 ) -> dict[str, Any]:
-    """Measure exact HEAD line survival via single-pass per-file `git blame --porcelain`."""
+    """Measure exact line survival at pinned `snapshot_oid` via pure Git objects + `git blame --porcelain`.
+
+    Never inspects working-tree filesystem state; file presence and sizes come strictly from
+    `git ls-tree -l <snapshot_oid>`.
+    """
+    empty: dict[str, Any] = {
+        "snapshot_oid": None,
+        "added_lines": 0,
+        "surviving_lines": 0,
+        "unobserved_lines": 0,
+        "unobserved_files": [],
+        "unobserved_commits": 0,
+        "denominator_unknown": False,
+        "per_oid": {},
+        "squash_fallback_oids": [],
+    }
     if not candidate_oids or not os.path.isdir(repo_root):
-        return {"added_lines": 0, "surviving_lines": 0, "per_oid": {}}
+        return empty
 
     sampled_oids = list(dict.fromkeys(candidate_oids))[:max_commits]
     oid_set = set(sampled_oids)
+
+    resolved_snap = _resolve_ref_oid(repo_root, snapshot_oid)
+    if not resolved_snap:
+        empty["unobserved_commits"] = len(sampled_oids)
+        empty["denominator_unknown"] = True
+        return empty
 
     try:
         ns = subprocess.run(
@@ -211,9 +334,15 @@ def measure_30d_line_survival(
             check=False,
         )
         if ns.returncode != 0:
-            return {"added_lines": 0, "surviving_lines": 0, "per_oid": {}}
+            empty["snapshot_oid"] = resolved_snap
+            empty["unobserved_commits"] = len(sampled_oids)
+            empty["denominator_unknown"] = True
+            return empty
     except Exception:
-        return {"added_lines": 0, "surviving_lines": 0, "per_oid": {}}
+        empty["snapshot_oid"] = resolved_snap
+        empty["unobserved_commits"] = len(sampled_oids)
+        empty["denominator_unknown"] = True
+        return empty
 
     # Map file -> {oid: added_lines}
     file_oid_added: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
@@ -239,23 +368,26 @@ def measure_30d_line_survival(
         file_oid_added[rel_path][cur_oid] += added_n
 
     if not file_oid_added:
-        return {"added_lines": 0, "surviving_lines": 0, "per_oid": {}}
+        empty["snapshot_oid"] = resolved_snap
+        return empty
 
-    # Prioritize files touched by the most sampled commits; exclude oversized >256KB files
-    repo_p = Path(repo_root)
+    # Inspect file presence & blob sizes strictly inside `resolved_snap` (zero working-tree mixing)
+    blob_sizes = _ls_tree_blobs(repo_root, resolved_snap, list(file_oid_added.keys()))
+    if blob_sizes is None:
+        empty["snapshot_oid"] = resolved_snap
+        empty["unobserved_lines"] = sum(sum(m.values()) for m in file_oid_added.values())
+        empty["unobserved_files"] = sorted(file_oid_added.keys())
+        empty["denominator_unknown"] = True
+        return empty
+
     eligible_files: list[tuple[int, int, str, bool]] = []
     for rel_p, oid_counts in file_oid_added.items():
-        fp = repo_p / rel_p
-        if fp.is_file():
-            try:
-                sz = fp.stat().st_size
-            except OSError:
-                continue
-            if sz > 262_144:
+        if rel_p in blob_sizes:
+            if blob_sizes[rel_p] > 262_144:
                 continue
             eligible_files.append((len(oid_counts), sum(oid_counts.values()), rel_p, True))
-        elif not fp.exists():
-            # Deleted file at HEAD -> 0 surviving lines, 0ms cost!
+        else:
+            # Confirmed absent from Git tree at `resolved_snap` -> 0 surviving lines
             eligible_files.append((len(oid_counts), sum(oid_counts.values()), rel_p, False))
 
     eligible_files.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -266,10 +398,9 @@ def measure_30d_line_survival(
     squash_fallback_oids: set[str] = set()
     unobserved_lines = 0
     unobserved_files: list[str] = []
-    for _, _, rel_p, exists_now in selected:
+    for _, _, rel_p, exists_at_snap in selected:
         oid_map = file_oid_added[rel_p]
-        if not exists_now:
-            # Confirmed deleted at HEAD -> 0 surviving lines
+        if not exists_at_snap:
             for oid, add_cnt in oid_map.items():
                 per_oid[oid]["added"] += add_cnt
             continue
@@ -283,7 +414,7 @@ def measure_30d_line_survival(
                     repo_root,
                     "blame",
                     "--porcelain",
-                    "HEAD",
+                    resolved_snap,
                     "--",
                     rel_p,
                 ],
@@ -305,7 +436,7 @@ def measure_30d_line_survival(
             per_oid[oid]["added"] += add_cnt
 
         file_surviving: dict[str, int] = defaultdict(int)
-        unmatched_head_lines: Counter[str] = Counter()
+        unmatched_snap_lines: Counter[str] = Counter()
         cur_blame_oid = ""
         cur_matched_exact = False
         for bline in bp.stdout.splitlines():
@@ -320,15 +451,15 @@ def measure_30d_line_survival(
                         cur_matched_exact = False
             elif bline.startswith("\t"):
                 if not cur_matched_exact:
-                    unmatched_head_lines[_normalize_code_line(bline[1:])] += 1
+                    unmatched_snap_lines[_normalize_code_line(bline[1:])] += 1
 
-        # Pass 2 (v2.1): Squash-Merge / Rebase line-fingerprint fallback for non-ancestor OIDs
-        if unmatched_head_lines:
+        # Pass 2: Squash-Merge / Rebase line-fingerprint fallback for non-ancestor OIDs
+        if unmatched_snap_lines:
             for oid, add_cnt in oid_map.items():
                 if file_surviving.get(oid, 0) > 0:
                     continue
                 if oid not in ancestor_cache:
-                    ancestor_cache[oid] = _is_commit_ancestor(repo_root, oid)
+                    ancestor_cache[oid] = _is_commit_ancestor(repo_root, oid, target_ref=resolved_snap)
                 if ancestor_cache[oid]:
                     continue
                 added_lines = _extract_commit_added_lines(repo_root, oid, rel_p)
@@ -336,13 +467,13 @@ def measure_30d_line_survival(
                     continue
                 substantive = [l for l in added_lines if _is_substantive_line(l)]
                 if substantive:
-                    subst_hits = sum((Counter(substantive) & unmatched_head_lines).values())
+                    subst_hits = sum((Counter(substantive) & unmatched_snap_lines).values())
                     if subst_hits == 0:
                         continue
                 matched = 0
                 for norm in added_lines:
-                    if unmatched_head_lines[norm] > 0:
-                        unmatched_head_lines[norm] -= 1
+                    if unmatched_snap_lines[norm] > 0:
+                        unmatched_snap_lines[norm] -= 1
                         matched += 1
                 if matched > 0:
                     file_surviving[oid] += min(matched, add_cnt)
@@ -354,10 +485,13 @@ def measure_30d_line_survival(
     tot_added = sum(v["added"] for v in per_oid.values())
     tot_surv = sum(v["surviving"] for v in per_oid.values())
     return {
+        "snapshot_oid": resolved_snap,
         "added_lines": tot_added,
         "surviving_lines": tot_surv,
         "unobserved_lines": unobserved_lines,
         "unobserved_files": unobserved_files,
+        "unobserved_commits": 0,
+        "denominator_unknown": False,
         "per_oid": dict(per_oid),
         "squash_fallback_oids": sorted(squash_fallback_oids),
     }
@@ -370,18 +504,33 @@ def measure_cohort_line_survival(
     horizons_days: tuple[int, ...] = (30, 60, 90),
     max_commits: int = 30,
     max_files: int = 18,
+    ref: str = "HEAD",
+    time_policy: str = "committer_epoch",
 ) -> dict[str, dict[str, Any]]:
-    """Measure fixed-horizon matured cohort HEAD line retention (`t+30/60/90d`) with explicit `notYet` separation."""
+    """Measure true historical fixed-horizon cohort line survival (`t+30/60/90d`) with `notYet` separation.
+
+    For each matured commit `c` (where `as_of_epoch - commit_epoch >= H * 86400`), resolves the exact
+    historical Git snapshot OID on `ref`'s pinned history at `commit_epoch + H * 86400` and evaluates
+    file presence + `git blame --porcelain <snapshot_oid>` against that historical snapshot.
+    `added_lines` denotes observed added lines whose files were blamable at `snapshot_oid`; failed
+    reads are kept separate in `unobserved_lines` and `unobserved_commits`.
+    """
     out: dict[str, dict[str, Any]] = {}
-    if not commit_records or not os.path.isdir(repo_root) or as_of_epoch <= 0:
+    tip_oid = _resolve_ref_oid(repo_root, ref) if os.path.isdir(repo_root) else None
+    if not commit_records or not tip_oid or as_of_epoch <= 0:
         for h in horizons_days:
             out[f"t{h}d"] = {
                 "horizon_days": h,
+                "ref": ref,
+                "tip_oid": tip_oid,
+                "time_policy": time_policy,
                 "matured_commits": 0,
                 "not_yet_commits": 0,
                 "added_lines": 0,
                 "surviving_lines": 0,
                 "unobserved_lines": 0,
+                "unobserved_commits": 0,
+                "snapshots_evaluated": [],
                 "retention_pct": None,
             }
         return out
@@ -389,32 +538,55 @@ def measure_cohort_line_survival(
     seen: dict[str, float] = {}
     for c in commit_records:
         oid = str(c.get("oid") or "")
-        ep = float(c.get("epoch_sec") or 0.0)
+        ep = float(c.get("committer_epoch") or c.get("epoch_sec") or 0.0)
         if oid and ep > 0 and oid not in seen:
             seen[oid] = ep
 
-    # Evaluate matured commits once per unique matured set (most recent matured first)
     ordered = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)
     for h in horizons_days:
         min_age = float(h) * 86400.0
-        matured = [oid for oid, ep in ordered if (as_of_epoch - ep) >= min_age]
-        not_yet = [oid for oid, ep in ordered if (as_of_epoch - ep) < min_age]
-        if matured:
+        matured_pairs = [(oid, ep) for oid, ep in ordered if (as_of_epoch - ep) >= min_age]
+        not_yet_pairs = [(oid, ep) for oid, ep in ordered if (as_of_epoch - ep) < min_age]
+
+        add_n = 0
+        surv_n = 0
+        unobs_lines = 0
+        unobs_commits = 0
+        by_snapshot: dict[str, list[str]] = defaultdict(list)
+
+        for oid, ep in matured_pairs[:max_commits]:
+            target_ep = int(ep + min_age)
+            snap_oid = _resolve_snapshot_at_epoch(repo_root, tip_oid, target_ep, oid)
+            if not snap_oid:
+                unobs_commits += 1
+                continue
+            by_snapshot[snap_oid].append(oid)
+
+        for snap_oid, snap_oids in by_snapshot.items():
             res = measure_30d_line_survival(
-                repo_root, matured, max_commits=max_commits, max_files=max_files
+                repo_root,
+                snap_oids,
+                max_commits=len(snap_oids),
+                max_files=max_files,
+                snapshot_oid=snap_oid,
             )
-            add_n = int(res.get("added_lines") or 0)
-            surv_n = int(res.get("surviving_lines") or 0)
-            unobs_n = int(res.get("unobserved_lines") or 0)
-        else:
-            add_n = surv_n = unobs_n = 0
+            add_n += int(res.get("added_lines") or 0)
+            surv_n += int(res.get("surviving_lines") or 0)
+            unobs_lines += int(res.get("unobserved_lines") or 0)
+            unobs_commits += int(res.get("unobserved_commits") or 0)
+
         out[f"t{h}d"] = {
             "horizon_days": h,
-            "matured_commits": len(matured),
-            "not_yet_commits": len(not_yet),
+            "ref": ref,
+            "tip_oid": tip_oid,
+            "time_policy": time_policy,
+            "matured_commits": len(matured_pairs),
+            "not_yet_commits": len(not_yet_pairs),
             "added_lines": add_n,
             "surviving_lines": surv_n,
-            "unobserved_lines": unobs_n,
+            "unobserved_lines": unobs_lines,
+            "unobserved_commits": unobs_commits,
+            "snapshots_evaluated": sorted(by_snapshot.keys())[:10],
             "retention_pct": round(100.0 * surv_n / add_n, 2) if add_n > 0 else None,
         }
     return out

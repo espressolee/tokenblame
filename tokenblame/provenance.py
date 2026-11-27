@@ -338,7 +338,7 @@ def record_hook_invocation(
     if not commits:
         return []
     oid_source = "recency_single"
-    ambiguous = False
+    ambiguous = True
     if stdout_oids:
         matched = [
             c for c in commits
@@ -347,10 +347,15 @@ def record_hook_invocation(
         if matched:
             commits = matched
             oid_source = "stdout_oid"
+            ambiguous = False
         else:
             return []
     elif command_hint == "git commit" and len(commits) > 1:
         # Quiet `git commit -q` with multiple commits in recency window cannot prove 1:1 OID identity.
+        commits = commits[:1]
+        oid_source = "recency_ambiguous"
+        ambiguous = True
+    elif len(commits) > 1:
         commits = commits[:1]
         oid_source = "recency_ambiguous"
         ambiguous = True

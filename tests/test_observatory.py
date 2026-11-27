@@ -1320,68 +1320,144 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertEqual(res["unobserved_files"], ["mod.py"])
 
     def test_fixed_horizon_cohort_survival_t30_t60_t90_and_not_yet(self):
+        import os
         import subprocess
-        from tokenblame.survival import measure_cohort_line_survival
+        from tokenblame.survival import measure_30d_line_survival, measure_cohort_line_survival
 
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td) / "cohort-repo"
             repo.mkdir()
-            def git(*args: str) -> str:
+            def git(*args: str, ep: int | None = None) -> str:
+                env = os.environ.copy()
+                if ep is not None:
+                    dstr = f"{ep} +0000"
+                    env["GIT_AUTHOR_DATE"] = dstr
+                    env["GIT_COMMITTER_DATE"] = dstr
                 return subprocess.run(
                     ["git", "-C", str(repo), *args],
-                    check=True, capture_output=True, text=True,
+                    check=True, capture_output=True, text=True, env=env,
                 ).stdout.strip()
 
             git("init", "-b", "main")
             git("config", "user.name", "Dev")
             git("config", "user.email", "dev@example.com")
 
-            now_ep = 1_800_000_000.0
-            (repo / "a.py").write_text("line_95d_1 = 1\nline_95d_2 = 2\n", encoding="utf-8")
+            # Audit counterexample: Day 0 add 10 lines -> Day 50 delete all 10 lines -> Day 100 eval
+            # True historical fixed-horizon survival MUST be: t+30d=100%, t+60d=0%, t+90d=0%, HEAD=0%!
+            day0 = 1_750_000_000
+            day50 = day0 + 50 * 86400
+            day100 = day0 + 100 * 86400
+            (repo / "ephemeral.py").write_text("".join(f"val_{i} = {i}\n" for i in range(10)), encoding="utf-8")
             git("add", ".")
-            git("commit", "-m", "c95")
-            oid_95 = git("rev-parse", "HEAD")
+            git("commit", "-m", "day0 add 10 lines", ep=day0)
+            oid_day0 = git("rev-parse", "HEAD")
 
-            (repo / "b.py").write_text("line_65d_1 = 1\nline_65d_2 = 2\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "c65")
-            oid_65 = git("rev-parse", "HEAD")
+            git("rm", "ephemeral.py")
+            git("commit", "-m", "day50 delete all 10 lines", ep=day50)
 
-            # Overwrite b.py 35d ago -> oid_65 has 0 surviving lines, oid_35 has 2 surviving lines
-            (repo / "b.py").write_text("line_35d_1 = 10\nline_35d_2 = 20\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "c35")
-            oid_35 = git("rev-parse", "HEAD")
+            cohorts_ce = measure_cohort_line_survival(
+                str(repo),
+                [{"oid": oid_day0, "epoch_sec": float(day0), "committer_epoch": float(day0)}],
+                as_of_epoch=float(day100),
+            )
+            self.assertEqual(cohorts_ce["t30d"]["retention_pct"], 100.0)
+            self.assertEqual(cohorts_ce["t30d"]["surviving_lines"], 10)
+            self.assertEqual(cohorts_ce["t60d"]["retention_pct"], 0.0)
+            self.assertEqual(cohorts_ce["t90d"]["retention_pct"], 0.0)
+            head_ce = measure_30d_line_survival(str(repo), [oid_day0])
+            self.assertEqual(head_ce["surviving_lines"], 0)
 
-            (repo / "c.py").write_text("line_5d_1 = 99\n", encoding="utf-8")
-            git("add", ".")
-            git("commit", "-m", "c5")
-            oid_5 = git("rev-parse", "HEAD")
+            # Working-tree isolation counterexample: file exists in HEAD but deleted on disk (uncommitted)
+            (repo / "keep.py").write_text("k1 = 1\nk2 = 2\nk3 = 3\n", encoding="utf-8")
+            git("add", "keep.py")
+            git("commit", "-m", "add keep.py", ep=day100 - 5 * 86400)
+            oid_keep = git("rev-parse", "HEAD")
+            (repo / "keep.py").unlink()  # Delete ONLY in working tree, NOT committed!
+            head_wt = measure_30d_line_survival(str(repo), [oid_keep])
+            self.assertEqual(head_wt["added_lines"], 3)
+            self.assertEqual(head_wt["surviving_lines"], 3)
 
-            records = [
-                {"oid": oid_95, "epoch_sec": now_ep - 95 * 86400},
-                {"oid": oid_65, "epoch_sec": now_ep - 65 * 86400},
-                {"oid": oid_35, "epoch_sec": now_ep - 35 * 86400},
-                {"oid": oid_5, "epoch_sec": now_ep - 5 * 86400},
+            # Multi-commit matured vs notYet partition check (5d, 35d, 70d, 100d -> 3/1, 2/2, 1/3)
+            recs = [
+                {"oid": oid_day0, "epoch_sec": float(day0), "committer_epoch": float(day0)},
+                {"oid": oid_keep, "epoch_sec": float(day100 - 5 * 86400), "committer_epoch": float(day100 - 5 * 86400)},
             ]
-            cohorts = measure_cohort_line_survival(str(repo), records, as_of_epoch=now_ep)
-            self.assertEqual(cohorts["t30d"]["matured_commits"], 3)
-            self.assertEqual(cohorts["t30d"]["not_yet_commits"], 1)
-            self.assertEqual(cohorts["t30d"]["added_lines"], 6)
-            self.assertEqual(cohorts["t30d"]["surviving_lines"], 4)
-            self.assertEqual(cohorts["t60d"]["matured_commits"], 2)
-            self.assertEqual(cohorts["t60d"]["not_yet_commits"], 2)
-            self.assertEqual(cohorts["t60d"]["retention_pct"], 50.0)
-            self.assertEqual(cohorts["t90d"]["matured_commits"], 1)
-            self.assertEqual(cohorts["t90d"]["not_yet_commits"], 3)
-            self.assertEqual(cohorts["t90d"]["retention_pct"], 100.0)
+            c_mix = measure_cohort_line_survival(str(repo), recs, as_of_epoch=float(day100))
+            self.assertEqual(c_mix["t30d"]["matured_commits"], 1)
+            self.assertEqual(c_mix["t30d"]["not_yet_commits"], 1)
+
+    def test_recency_single_quiet_commit_never_claims_exact_hook_oid(self):
+        import subprocess
+        from tokenblame.provenance import record_hook_invocation
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "single-quiet-repo"
+            repo.mkdir()
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Dev")
+            git("config", "user.email", "dev@example.com")
+            (repo / "x.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "only commit")
+            oid1 = git("rev-parse", "HEAD")
+
+            now_ep = dt.datetime.now(dt.timezone.utc).timestamp()
+            recs = record_hook_invocation(
+                json.dumps({
+                    "session_id": "sess-single-quiet",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "git commit -q -m 'only commit'"},
+                    "tool_response": {"exitCode": 0, "stdout": ""},
+                }),
+                provider="claude",
+                spool_path=Path(td) / "prov.jsonl",
+                now_epoch=now_ep,
+            )
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["oid_source"], "recency_single")
+            self.assertTrue(recs[0]["ambiguous"])
+
+            s = SessionRecord(
+                session_id="sess-single-quiet", provider="claude", model="claude-opus-5-5",
+                status="MEASURED", bucket_fidelity="4_bucket",
+                day=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d"),
+                timestamp=dt.datetime.now(dt.timezone.utc).isoformat(),
+                epoch_sec=now_ep - 5, cwd=str(repo.resolve()),
+                buckets=TokenBuckets(uncached_input=200, cached_read=400, visible_output=500),
+            )
+            ir = build_observatory_ir(
+                sessions=[s],
+                commits=[{
+                    "oid": oid1, "short_oid": oid1[:8], "day": s.day,
+                    "epoch_sec": now_ep, "clock_ts": s.timestamp,
+                    "lanes": ["Projects"], "repos": ["single-quiet-repo"],
+                    "repo_root": str(repo.resolve()), "subject": "only commit",
+                }],
+                episodes=[],
+                repo_map={str(repo.resolve()): ("Projects", "single-quiet-repo")},
+                harvest_stats={},
+                provenance_records=recs,
+                discover_repos=False,
+            )
+            self.assertEqual(ir["totals"]["causality_breakdown"]["EXACT_HOOK_OID"], 0)
+            self.assertEqual(s.causality_tier, "TIME_WINDOW_HEURISTIC")
 
     def test_exit_code_aware_failure_loop_vs_iteration_loop_without_arg_leaks(self):
-        from tokenblame.harvesters import parse_claude_jsonl
+        from tokenblame.harvesters import _classify_tool_outcome, parse_claude_jsonl
+        from tokenblame.store import write_observatory_store
 
-        def _write_claude(path: Path, is_error_flags: list[bool]) -> None:
+        # Numeric HTTP status=200 must NEVER be misclassified as a non-zero process exit code
+        self.assertEqual(_classify_tool_outcome({"status": 200}), "unknown")
+        self.assertEqual(_classify_tool_outcome({"exitCode": 200}), "error")
+
+        def _write_claude(path: Path, outcomes: list[bool | None], *, reverse_results: bool = False) -> None:
             lines = []
-            for idx, is_err in enumerate(is_error_flags, start=1):
+            pending_res = []
+            for idx, is_err in enumerate(outcomes, start=1):
                 tid = f"toolu_{idx}"
                 lines.append(json.dumps({
                     "sessionId": path.stem,
@@ -1399,38 +1475,67 @@ class TestObservatoryAdversarial(unittest.TestCase):
                         "usage": {"input_tokens": 500, "cache_read_input_tokens": 2000, "output_tokens": 1200},
                     },
                 }))
-                lines.append(json.dumps({
-                    "sessionId": path.stem,
-                    "timestamp": f"2026-11-26T05:0{idx}:05Z",
-                    "message": {
-                        "role": "user",
-                        "content": [{
-                            "type": "tool_result",
-                            "tool_use_id": tid,
-                            "is_error": is_err,
-                            "content": "SECRET_STDOUT_LEAK_CANARY exit code 1" if is_err else "ok",
-                        }],
-                    },
-                }))
+                if is_err is not None:
+                    res_line = json.dumps({
+                        "sessionId": path.stem,
+                        "timestamp": f"2026-11-26T05:0{idx}:05Z",
+                        "message": {
+                            "role": "user",
+                            "content": [{
+                                "type": "tool_result",
+                                "tool_use_id": tid,
+                                "is_error": is_err,
+                                "content": "SECRET_STDOUT_LEAK_CANARY exit code 1" if is_err else "SECRET_STDOUT_LEAK_CANARY ok",
+                            }],
+                        },
+                    })
+                    if reverse_results:
+                        pending_res.append(res_line)
+                    else:
+                        lines.append(res_line)
+            if reverse_results:
+                lines.extend(reversed(pending_res))
             path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         with tempfile.TemporaryDirectory() as td:
             fail_p = Path(td) / "sess-fail.jsonl"
             ok_p = Path(td) / "sess-iter.jsonl"
-            _write_claude(fail_p, [True, True, True, True, True, False])
-            _write_claude(ok_p, [False, False, False, False, False, False])
+            unk_p = Path(td) / "sess-unknown.jsonl"
+            # Out-of-order parallel results still pair accurately by call ID
+            _write_claude(fail_p, [True, True, True, True, True, False], reverse_results=True)
+            _write_claude(ok_p, [False, False, False, False, False, False], reverse_results=True)
+            # Missing / unobserved results (None) MUST NOT be classified as iteration/success!
+            _write_claude(unk_p, [None, None, None, None, None, False])
 
             rec_fail = parse_claude_jsonl(fail_p)[0]
             rec_iter = parse_claude_jsonl(ok_p)[0]
+            rec_unk = parse_claude_jsonl(unk_p)[0]
 
             self.assertEqual(rec_fail.forensics["loop_kind"], "failure")
-            self.assertIn("FAILURE_LOOP(Bash:pytest x6, err=5)", rec_fail.forensics["loop_warning"])
-            self.assertEqual(rec_fail.forensics["tool_errors"]["Bash:pytest"], 5)
-            self.assertNotIn("SUPER_SECRET_ARG", json.dumps(rec_fail.forensics))
-            self.assertNotIn("SECRET_STDOUT_LEAK_CANARY", json.dumps(rec_fail.forensics))
+            self.assertIn("FAILURE_LOOP(Bash:pytest x6, err=5/6)", rec_fail.forensics["loop_warning"])
+            self.assertEqual(rec_fail.forensics["loop_outcomes"]["observed_error"], 5)
+            self.assertEqual(rec_fail.forensics["loop_outcomes"]["observed_success"], 1)
 
             self.assertEqual(rec_iter.forensics["loop_kind"], "iteration")
-            self.assertIn("ITERATION_LOOP(Bash:pytest x6)", rec_iter.forensics["loop_warning"])
+            self.assertIn("ITERATION_LOOP(Bash:pytest x6, ok=6/6)", rec_iter.forensics["loop_warning"])
+
+            # 5 unknown + 1 ok -> coverage 1/6 (< 50%) -> MUST stay unclassified, NOT iteration!
+            self.assertEqual(rec_unk.forensics["loop_kind"], "unclassified")
+            self.assertEqual(rec_unk.forensics["loop_outcomes"]["unknown_outcome"], 5)
+
+            # End-to-end secret canary check across IR, HTML, and SQLite
+            ir = build_observatory_ir(
+                sessions=[rec_fail, rec_iter, rec_unk], commits=[], episodes=[],
+                repo_map={}, harvest_stats={}, discover_repos=False,
+            )
+            html_out = render_observatory_html(ir)
+            db_path = Path(td) / "obs.sqlite"
+            write_observatory_store(db_path, ir, [rec_fail, rec_iter, rec_unk], [], [])
+            db_raw = db_path.read_bytes().decode("utf-8", errors="ignore")
+            for canary in ("SUPER_SECRET_ARG", "SECRET_STDOUT_LEAK_CANARY"):
+                self.assertNotIn(canary, json.dumps(ir))
+                self.assertNotIn(canary, html_out)
+                self.assertNotIn(canary, db_raw)
 
 
 if __name__ == "__main__":

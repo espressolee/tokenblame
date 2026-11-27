@@ -286,17 +286,18 @@ def _fetch_repo_commits_cached(
     try:
         proc = subprocess.run(
             ["git", "-C", repo_root, "log", "--all", "--no-merges", f"--since={since}",
-             "--format=%H\x1f%at\x1f%s", "-n", "8000"],
+             "--format=%H\x1f%at\x1f%ct\x1f%s", "-n", "8000"],
             capture_output=True, text=True, timeout=8, check=False,
         )
         if proc.returncode == 0:
             for line in proc.stdout.splitlines():
-                parts = line.split("\x1f", 2)
-                if len(parts) != 3:
+                parts = line.split("\x1f", 3)
+                if len(parts) != 4:
                     continue
-                oid, at_str, subj = parts
+                oid, at_str, ct_str, subj = parts
                 try:
                     ep_sec = float(at_str)
+                    committer_ep = float(ct_str)
                     local_tz = resolve_local_tz()
                     day = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(local_tz).strftime("%Y-%m-%d")
                     iso_ts = dt.datetime.fromtimestamp(ep_sec, tz=dt.timezone.utc).astimezone(local_tz).isoformat()
@@ -307,6 +308,7 @@ def _fetch_repo_commits_cached(
                     "short_oid": oid[:8],
                     "day": day,
                     "epoch_sec": ep_sec,
+                    "committer_epoch": committer_ep,
                     "clock_ts": iso_ts,
                     "lanes": [lane],
                     "repos": [repo_name],
@@ -570,7 +572,8 @@ def build_observatory_ir(
     for pr in provenance_records or []:
         raw_oid = str(pr.get("commit_oid") or "")
         pr_repo = str(pr.get("repo_root") or "").rstrip("/")
-        if not raw_oid or pr.get("ambiguous") is True:
+        oid_src = str(pr.get("oid_source") or "")
+        if not raw_oid or pr.get("ambiguous") is True or oid_src in ("recency_single", "recency_ambiguous"):
             continue
         matched_oids: list[str] = []
         if raw_oid in commits_by_oid:
@@ -807,18 +810,18 @@ def build_observatory_ir(
                 if not head_oid:
                     continue
                 cached_surv = scache.get_repo_survival(rroot, head_oid) if scache else None
-                if cached_surv is None or "cohorts" not in cached_surv:
+                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v2":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
                     recent_ai = ai_oids_by_repo.get(rroot, [])
                     lsurv = (
-                        cached_surv["line_survival"]
-                        if (cached_surv and "line_survival" in cached_surv)
-                        else (measure_30d_line_survival(rroot, recent_ai) if recent_ai else {"added_lines": 0, "surviving_lines": 0, "unobserved_lines": 0})
+                        measure_30d_line_survival(rroot, recent_ai, snapshot_oid=head_oid)
+                        if recent_ai
+                        else {"added_lines": 0, "surviving_lines": 0, "unobserved_lines": 0}
                     )
                     cohorts_r = measure_cohort_line_survival(
-                        rroot, ai_commits_all_by_repo.get(rroot, []), as_of_epoch=max_commit_ep
+                        rroot, ai_commits_all_by_repo.get(rroot, []), as_of_epoch=max_commit_ep, ref=head_oid
                     )
-                    cached_surv = {"reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
+                    cached_surv = {"cohort_schema": "historical_v2", "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
                         scache.put_repo_survival(rroot, head_oid, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
