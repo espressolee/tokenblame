@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -313,12 +314,29 @@ def _to_seoul_time(ts_val: Any) -> tuple[str, str, float]:
         return ("unknown", str(ts_val), 0.0)
 
 
+def harvest_cache_path(out_dir: Path, revision: Optional[str] = None) -> Path:
+    """Cache file for one parser revision.
+
+    Another build that parses with a different PARSER_REVISION must not share this file:
+    each open of a mismatched revision deletes every live row, so two revisions alternating
+    on one file re-parse everything every run.
+    """
+    return Path(out_dir) / f"harvest_cache.{revision or PARSER_REVISION}.sqlite"
+
+
 class IncrementalCache:
     """SQLite mtime/size cache + retention-safe archive for deleted CLI logs."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        # README promises owner-only (0600) artifacts: create the file 0600 before sqlite
+        # opens it and tighten a pre-existing one (the cache holds session paths/records).
+        try:
+            os.close(os.open(str(db_path), os.O_CREAT | os.O_RDWR, 0o600))
+            os.chmod(str(db_path), 0o600)
+        except OSError:
+            pass
         self.conn = sqlite3.connect(str(db_path))
         self._init_schema()
 

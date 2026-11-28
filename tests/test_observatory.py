@@ -6,11 +6,13 @@ import datetime as dt
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 from tokenblame.cli import (
     ack_burn_alert_command,
@@ -218,7 +220,9 @@ class TestObservatoryAdversarial(unittest.TestCase):
             repo_map={repo_root: ("Projects", "demo-repo")},
             harvest_stats={}, discover_repos=False,
         )
-        self.assertEqual(s.attribution, "VERIFIED_OUTCOME")
+        # Time-window join only: linked, but named as a heuristic stage (not VERIFIED_OUTCOME).
+        self.assertEqual(s.causality_tier, "TIME_WINDOW_HEURISTIC")
+        self.assertEqual(s.attribution, "WINDOW_OUTCOME")
         self.assertEqual(len(ir["futile_burn"]), 0)
 
     def test_non_git_and_high_burn_and_conservation_law(self):
@@ -290,7 +294,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertEqual(payload["window"], "last_7_days")
 
             buf2 = io.StringIO()
-            with redirect_stdout(buf2):
+            with redirect_stdout(buf2), mock.patch.dict(os.environ, {"TOKENBLAME_OPEN_COMMAND": "viewer tab create --url"}):
                 info = open_command(out_dir, Path(td) / "none", Path(td) / "none", dry_run=True)
             self.assertIn("tab", info["command"])
             self.assertTrue(info["url"].startswith("file:///"))
@@ -392,6 +396,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
             "repo_root": repo_root,
             "provider": "claude",
             "session_id": "sess-A",
+            "oid_source": "stdout_oid",
         }]
         ir = build_observatory_ir(
             sessions=[s_a, s_b], commits=[commit], episodes=[],
@@ -433,6 +438,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
             "repo_root": repo_root,
             "session_id": "sess-rebase",
             "epoch_sec": author_ep,
+            "oid_source": "stdout_oid",
         }]
         build_observatory_ir(
             sessions=[s], commits=[rebased_commit], episodes=[],
@@ -493,10 +499,10 @@ class TestObservatoryAdversarial(unittest.TestCase):
                 "tool_input": {"command": "git commit -am 'fresh commit'"},
                 "tool_response": {"exit_code": 0},
             })
-            written = record_hook_invocation(ok_payload, "claude", spool_path=spool, env={"ORCA_PANE_KEY": "pane-1"})
+            written = record_hook_invocation(ok_payload, "claude", spool_path=spool, env={"TOKENBLAME_PANE_ENV_KEYS": "MY_PANE_KEY", "MY_PANE_KEY": "pane-1"})
             self.assertEqual(len(written), 1)
             self.assertEqual(written[0]["commit_oid"], head_oid)
-            self.assertEqual(written[0]["orca_pane_key"], "pane-1")
+            self.assertEqual(written[0]["pane_key"], "pane-1")
             loaded = load_commit_provenance(spool)
             self.assertEqual(len(loaded), 1)
             st = subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain=v1"], text=True).strip()

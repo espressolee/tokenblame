@@ -260,6 +260,8 @@ def _pricing_badge(src: str) -> str:
 def _attr_badge(attr: str) -> str:
     cls_map = {
         "VERIFIED_OUTCOME": "ok",
+        "SHA_META_OUTCOME": "commit",
+        "WINDOW_OUTCOME": "",
         "REPO_EXPLORATION": "commit",
         "NON_GIT_WORKSPACE": "",
         "HIGH_BURN_NO_COMMIT": "warn",
@@ -346,12 +348,14 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     # 4-Category Attribution Cards
     ab = totals.get("attribution_breakdown") or {}
     verified_desc = (
-        "Linked to Git commits via 1:1 hook, SHA, or time window"
+        "Linked to Git commits via an exact 1:1 hook receipt"
         if is_public
-        else "Linked to commits or same-day episodes/handoffs (link != causal proof)"
+        else "Exact hook receipt or same-day episodes/handoffs (link != causal proof)"
     )
     attr_cards_meta = [
         ("VERIFIED_OUTCOME", "Commit-Linked" if is_public else "Artifact-Linked", "ok", verified_desc),
+        ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in session transcript/metadata (no hook receipt)"),
+        ("WINDOW_OUTCOME", "Window-Linked", "", "Commit landed near the session in time (heuristic, not proof)"),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
         ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit (triage queue, not waste label)"),
         ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Home, scratch, or non-repo directories"),
@@ -378,7 +382,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'<td><code>{_esc(r["model"])}</code>{fast_tag}</td>'
             f'<td><span class="badge prov-{_esc(r["provider"])}">{_esc(r["provider"])}</span></td>'
             f'<td>{_pricing_badge(r.get("pricing_source", "unpriced"))}</td>'
-            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n)</span></td>'
+            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r.get("sha_meta_sessions", 0)}s / {r.get("window_sessions", 0)}w / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n)</span></td>'
             f'<td class="num">{_fmt_tok(r["fresh_input"])}</td>'
             f'<td class="num muted">{_fmt_tok(r["cached_read"])}</td>'
             f'<td class="num"><strong>{_fmt_tok(r["generated_output"])}</strong></td>'

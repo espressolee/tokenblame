@@ -1,18 +1,22 @@
 """Out-of-repo deterministic commit provenance spool for 1:1 session causality."""
 from __future__ import annotations
 
-from collections import deque
 import datetime as dt
+import errno
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
 from typing import Any, Mapping, Optional
+
+from tokenblame.gitenv import clean_git_env
 
 PROVENANCE_SCHEMA = "gwl-commit-provenance/1.0"
 
@@ -175,6 +179,7 @@ def capture_repo_provenance(
             text=True,
             timeout=2,
             check=False,
+            env=clean_git_env(),
         )
         if rp.returncode != 0:
             return []
@@ -205,6 +210,7 @@ def capture_repo_provenance(
             text=True,
             timeout=2,
             check=False,
+            env=clean_git_env(),
         )
         if lg.returncode != 0:
             return []
@@ -240,28 +246,74 @@ def capture_repo_provenance(
     return captured
 
 
-def _tail_recent_keys(spool_path: Path, max_lines: int = 50) -> set[tuple[str, str, str]]:
+def _receipt_pane_key(d: Mapping[str, Any]) -> str:
+    # `orca_pane_key` is the legacy field name written by older versions.
+    return str(d.get("pane_key") or d.get("orca_pane_key") or "")
+
+
+def _keys_from_ledger_bytes(data: bytes) -> set[tuple[str, str, str]]:
+    """Dedup keys for EVERY line already in the ledger (not just a recent tail)."""
     keys: set[tuple[str, str, str]] = set()
-    if not spool_path.exists():
-        return keys
-    try:
-        with spool_path.open("r", encoding="utf-8", errors="replace") as f:
-            for raw in deque(f, maxlen=max_lines):
-                raw = raw.strip()
-                if not raw:
-                    continue
-                try:
-                    d = json.loads(raw)
-                except ValueError:
-                    continue
-                keys.add((
-                    str(d.get("commit_oid") or ""),
-                    str(d.get("session_id") or ""),
-                    str(d.get("orca_pane_key") or ""),
-                ))
-    except OSError:
-        pass
+    for raw in data.decode("utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            d = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        keys.add((
+            str(d.get("commit_oid") or ""),
+            str(d.get("session_id") or ""),
+            _receipt_pane_key(d),
+        ))
     return keys
+
+
+def _open_ledger_fd(path: Path) -> Optional[int]:
+    """Open the ledger for locked append, refusing symlinks, hardlinks and non-regular files."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            return None
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            return None
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError("short write to provenance ledger")
+        view = view[n:]
+    os.fsync(fd)
+
+
+def _read_all(fd: int) -> bytes:
+    chunks: list[bytes] = []
+    off = 0
+    while True:
+        chunk = os.pread(fd, 1 << 20, off)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        off += len(chunk)
+    return b"".join(chunks)
 
 
 def record_hook_invocation(
@@ -362,9 +414,19 @@ def record_hook_invocation(
 
     env_map = os.environ if env is None else env
     session_id = str(payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id") or "")
-    pane_key = str(env_map.get("ORCA_PANE_KEY") or env_map.get("ORCA_AGENT_PANE") or "")
-    term_id = str(env_map.get("ORCA_TERMINAL_ID") or env_map.get("ORCA_TAB_ID") or "")
-    wt_id = str(env_map.get("ORCA_WORKTREE_ID") or "")
+    # Which environment variables identify a pane/terminal/worktree is configuration, not code:
+    # TOKENBLAME_PANE_ENV_KEYS / _TERMINAL_ENV_KEYS / _WORKTREE_ENV_KEYS (comma lists, unset = none).
+    def _first_env(list_var: str) -> str:
+        names = [n.strip() for n in str(env_map.get(list_var) or "").split(",") if n.strip()]
+        for n in names:
+            val = env_map.get(n)
+            if val:
+                return str(val)
+        return ""
+
+    pane_key = _first_env("TOKENBLAME_PANE_ENV_KEYS")
+    term_id = _first_env("TOKENBLAME_TERMINAL_ENV_KEYS")
+    wt_id = _first_env("TOKENBLAME_WORKTREE_ENV_KEYS")
     ts_iso = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     out_path = spool_path or DEFAULT_PROVENANCE_FILE
@@ -374,10 +436,51 @@ def record_hook_invocation(
     except OSError:
         pass
 
-    recent = _tail_recent_keys(out_path)
+    fd = _open_ledger_fd(out_path)
+    if fd is None:
+        return []  # symlink / hardlink / non-regular ledger path: never write through it
     written: list[dict[str, Any]] = []
-    lines_to_append: list[str] = []
 
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        existing = _read_all(fd)
+        recent = _keys_from_ledger_bytes(existing)
+        records = _build_receipts(
+            commits, recent, now, ts_iso, provider, session_id, pane_key, term_id, wt_id,
+            command_hint, oid_source, ambiguous,
+        )
+        if records:
+            prefix = b"" if (not existing or existing.endswith(b"\n")) else b"\n"
+            payload = prefix + "".join(
+                json.dumps(r, ensure_ascii=False) + "\n" for r in records
+            ).encode("utf-8")
+            _write_all(fd, payload)
+            written = records
+    except OSError:
+        return []
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return written
+
+
+def _build_receipts(
+    commits: list[dict[str, Any]],
+    recent: set[tuple[str, str, str]],
+    now: float,
+    ts_iso: str,
+    provider: str,
+    session_id: str,
+    pane_key: str,
+    term_id: str,
+    wt_id: str,
+    command_hint: str,
+    oid_source: str,
+    ambiguous: bool,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
     for c in commits:
         dedup_key = (c["commit_oid"], session_id, pane_key)
         if dedup_key in recent:
@@ -395,25 +498,15 @@ def record_hook_invocation(
             "worktree_path": c["worktree_path"],
             "provider": provider,
             "session_id": session_id,
-            "orca_pane_key": pane_key,
-            "orca_terminal_id": term_id,
-            "orca_worktree_id": wt_id,
+            "pane_key": pane_key,
+            "terminal_id": term_id,
+            "worktree_id": wt_id,
             "command_hint": command_hint,
             "oid_source": oid_source,
             "ambiguous": ambiguous,
         }
-        written.append(rec)
-        lines_to_append.append(json.dumps(rec, ensure_ascii=False) + "\n")
-
-    if lines_to_append:
-        with out_path.open("a", encoding="utf-8") as f:
-            f.writelines(lines_to_append)
-        try:
-            os.chmod(out_path, 0o600)
-        except OSError:
-            pass
-
-    return written
+        out.append(rec)
+    return out
 
 
 def load_commit_provenance(spool_path: Optional[Path] = None) -> list[dict[str, Any]]:

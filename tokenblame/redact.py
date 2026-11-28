@@ -9,9 +9,49 @@ import re
 from typing import Any, Optional
 
 GENERIC_LANES = frozenset({
-    "Projects", "Non-Git", "Orca", "Programme", "Lanes", "Unmapped", "Unknown", "unspecified", ""
+    "Projects", "Non-Git", "Workspace", "Unmapped", "Unknown", "unspecified", ""
 })
 SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+_MCP_PUBLIC_NAME = "mcp"
+
+
+def _public_tool_name(name: Any) -> Optional[str]:
+    """Shareable tool label: generic tool/command names pass; third-party MCP names do not.
+
+    An MCP tool name embeds the server and tool (`mcp__<server>__<tool>`), which can name a
+    customer, vendor or internal system, so the public IR keeps only the family `mcp`.
+    """
+    text = str(name)
+    if not SAFE_TOOL_RE.fullmatch(text):
+        return None
+    if text.lower().startswith("mcp__") or text.lower() == "mcp":
+        return _MCP_PUBLIC_NAME
+    return text
+
+
+_LOOP_LBL = r"[A-Za-z0-9_.:-]+"
+_LOOP_RES = {
+    "RETRY_LOOP": re.compile(rf"RETRY_LOOP\({_LOOP_LBL} x\d+\)"),
+    "FAILURE_LOOP": re.compile(rf"FAILURE_LOOP\({_LOOP_LBL} x\d+, err=\d+/\d+\)"),
+    "ITERATION_LOOP": re.compile(rf"ITERATION_LOOP\({_LOOP_LBL} x\d+, ok=\d+/\d+\)"),
+}
+
+
+def _safe_loop_warning(lw: Any) -> Optional[str]:
+    """Keep a well-formed loop label (kind preserved); redact anything else to its kind."""
+    if lw is None:
+        return None
+    text = str(lw)
+    for kind, rx in _LOOP_RES.items():
+        if rx.fullmatch(text):
+            # A loop label may carry an MCP tool name: keep the kind, drop the server/tool.
+            return re.sub(r"\((mcp__[A-Za-z0-9_.:-]*)( x\d+)", rf"({_MCP_PUBLIC_NAME}\2", text, flags=re.IGNORECASE)
+    for kind in ("FAILURE_LOOP", "ITERATION_LOOP"):
+        if text.startswith(kind + "("):
+            return f"{kind}(redacted)"
+    return "RETRY_LOOP(redacted)"
 
 
 def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
@@ -24,14 +64,14 @@ def _sanitize_forensics(fx: Any) -> Optional[dict[str, Any]]:
         return None
     clean_counts: dict[str, int] = {}
     for k, v in (fx.get("tool_counts") or {}).items():
-        ks = str(k)
-        if SAFE_TOOL_RE.fullmatch(ks):
-            clean_counts[ks] = int(v)
+        ks = _public_tool_name(k)
+        if ks:
+            clean_counts[ks] = clean_counts.get(ks, 0) + int(v)
     clean_spikes = []
     for sp in fx.get("top_spikes") or []:
         if not isinstance(sp, dict):
             continue
-        tools = [str(t) for t in (sp.get("tools") or []) if SAFE_TOOL_RE.fullmatch(str(t))]
+        tools = [t for t in (_public_tool_name(t) for t in (sp.get("tools") or [])) if t]
         clean_spikes.append({
             "turn": int(sp.get("turn") or 0),
             "out": int(sp.get("out") or 0),
@@ -40,8 +80,7 @@ def _sanitize_forensics(fx: Any) -> Optional[dict[str, Any]]:
             "tools": tools,
         })
     lw = fx.get("loop_warning")
-    if lw is not None and not re.fullmatch(r"RETRY_LOOP\([A-Za-z0-9_.:-]+ x\d+\)", str(lw)):
-        lw = "RETRY_LOOP(redacted)"
+    lw = _safe_loop_warning(lw)
     return {
         "top_spikes": clean_spikes,
         "tool_counts": clean_counts,
@@ -156,9 +195,7 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
     for rrow in out.get("repo_leaderboard", []):
         rrow["repo_name"] = map_repo(rrow.get("repo_name")) or "repo-redacted"
         rrow["lane"] = map_lane(rrow.get("lane")) or "Projects"
-        wl = rrow.get("worst_loop")
-        if wl is not None and not re.fullmatch(r"RETRY_LOOP\([A-Za-z0-9_.:-]+ x\d+\)", str(wl)):
-            rrow["worst_loop"] = "RETRY_LOOP(redacted)"
+        rrow["worst_loop"] = _safe_loop_warning(rrow.get("worst_loop"))
 
     for ep in out.get("burden_episodes", []):
         scrub_episode(ep)

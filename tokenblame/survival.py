@@ -8,6 +8,15 @@ import re
 import subprocess
 from typing import Any, Optional
 
+from tokenblame.gitenv import clean_git_env
+
+
+def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
+    """Run a read-only git child with every inherited `GIT_*` variable removed."""
+    kw.setdefault("env", clean_git_env())
+    return subprocess.run(cmd, **kw)
+
+
 REVERT_BODY_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)
 REVERT_SUBJ_RE = re.compile(r'^Revert\s+"(.+)"\s*$')
 BLAME_HDR_RE = re.compile(r"^([0-9a-f]{40})\s+\d+\s+\d+(?:\s+\d+)?$")
@@ -29,7 +38,7 @@ def _is_substantive_line(norm: str) -> bool:
 def _resolve_ref_oid(repo_root: str, ref: str = "HEAD") -> Optional[str]:
     """Resolve a branch/ref/OID once to its canonical 40-char commit OID."""
     try:
-        proc = subprocess.run(
+        proc = _git_run(
             ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"],
             capture_output=True,
             text=True,
@@ -49,7 +58,7 @@ def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> O
     if not rel_paths:
         return {}
     try:
-        proc = subprocess.run(
+        proc = _git_run(
             [
                 "git",
                 "--no-optional-locks",
@@ -89,7 +98,7 @@ def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> O
 def _is_commit_ancestor(repo_root: str, oid: str, target_ref: str = "HEAD") -> bool:
     """Return True if `oid` is an ancestor of `target_ref` (not rewritten by squash/rebase)."""
     try:
-        proc = subprocess.run(
+        proc = _git_run(
             [
                 "git",
                 "--no-optional-locks",
@@ -118,7 +127,7 @@ def _resolve_snapshot_at_epoch(
     """Select the exact historical commit OID on `tip_oid`'s history at or before `target_epoch`."""
     for extra in (["--first-parent"], []):
         try:
-            proc = subprocess.run(
+            proc = _git_run(
                 [
                     "git",
                     "--no-optional-locks",
@@ -153,7 +162,7 @@ def _resolve_snapshot_at_epoch(
 def _extract_commit_added_lines(repo_root: str, oid: str, rel_p: str) -> list[str]:
     """Extract normalized added lines from `oid` for `rel_p` (used for squash-merge fallback)."""
     try:
-        proc = subprocess.run(
+        proc = _git_run(
             [
                 "git",
                 "--no-optional-locks",
@@ -210,7 +219,7 @@ def scan_repo_reverts(
         lst.sort(key=lambda x: x[0])
 
     try:
-        proc = subprocess.run(
+        proc = _git_run(
             [
                 "git",
                 "--no-optional-locks",
@@ -316,7 +325,7 @@ def measure_30d_line_survival(
         return empty
 
     try:
-        ns = subprocess.run(
+        ns = _git_run(
             [
                 "git",
                 "--no-optional-locks",
@@ -406,7 +415,7 @@ def measure_30d_line_survival(
             continue
 
         try:
-            bp = subprocess.run(
+            bp = _git_run(
                 [
                     "git",
                     "--no-optional-locks",

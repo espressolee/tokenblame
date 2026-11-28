@@ -1,0 +1,34 @@
+# TokenBlame Roadmap (DRAFT — lane `axiom/integrity`, 2026-11-28)
+
+Package `tokenblame`, version `2.2.2` (matches `pyproject.toml`). Command: `tokenblame`.
+This file is the single canonical roadmap. The private `ai-worklog-observatory` repository is a personal fork and is not a second source of truth.
+
+Status words used below: **verified-here** = a test or script in this repository reproduces it and was run;
+**claimed** = stated by an earlier document, not reproduced in this repository; **open** = not started.
+Items 1 (partly), 2, 3 and 5 are verified-here on 2026-11-29 (lane `axiom/integrity`, `python3.14`, temp HOME and ledger; test names are given per item). Item 4 is partly done; items 6–8 are open.
+
+## What the product is (and is not)
+- Local, offline CLI that joins agent transcripts (Claude Code, Codex CLI, Gemini CLI, Antigravity) with local Git history, without writing into the repositories it reads.
+- It links a **session** to a set of commits. It does not split tokens per commit. "Tokens attributed to a commit" is not defined.
+- Attribution tiers, strongest first: `EXACT_HOOK_OID` (hook receipt with a matching session id) → `GIT_SHA_META` (a SHA found in transcript metadata) → `TIME_WINDOW_HEURISTIC` (a commit within `[-2h, +12h]` of the session start). A heuristic is never reported as verified.
+
+## Known limits (stated up front)
+- Session → commit by time window can link a commit that a human made hours later. It was labelled `VERIFIED_OUTCOME` (reproduced 2026-11-29: `TestStageSeparation`); it is now `WINDOW_OUTCOME`. The link itself is still a time guess.
+- `EPISODE_DAY_MATCH` (a same-day outcome episode, no commit evidence) still maps to `VERIFIED_OUTCOME` for compatibility with the existing test; owner choice whether to rename it.
+- Receipts written by the old recorder (no `oid_source`) no longer count as `EXACT`, so ledgers written before this change lose their `EXACT` links until rewritten by the new recorder.
+- Line survival is sampled (first 30 commits, 18 most-edited files), ignores renames, and is not a validated measure (claimed).
+- Latency and scale numbers from the earlier private roadmap have no script in this repository and are not repeated here (see the number table in the lane report).
+
+## Order of work (each line starts only after the previous one is finished)
+1. **One canonical repository.** This file, `pyproject.toml` and `README.md` state one name and one version. The private repository is marked "personal fork, frozen" once this is merged. *Done when:* name and version agree in the three files (verified by a test) and the machine's hooks call one executable. *Status:* partly — `__version__` (was `0.1.0`) now equals `pyproject.toml` (`TestOneNameOneVersion`, failed before); marking the private repository frozen and the one-executable check are open.
+2. **Bring the recorder repairs into this repository.** Ledger path protection (symlink, hardlink), lock plus write confirmation, full-file duplicate check, `GIT_*` removal and `--no-optional-locks` in child git calls, unconditional parent chmod, no `EXACT` for lines without `oid_source`, and both sessions demoted when two sessions claim one commit as `EXACT`. Until then the README and `init` do not promise "1:1 EXACT". *Done when:* each repair has a test in `tests/` that failed before the change. *Status:* done in this lane (`TestRecorderRepairs`, `TestExactGating`). Exceptions: the unconditional parent chmod was already present (test pins it, did not fail before); `--no-optional-locks` was already in the recorder's own git calls and was added to the joiner's; the "failed before" run for the new recorder/Wave 1 tests was not executed because the hook refused the baseline command (see report), so for those the evidence is code reading plus passing after.
+3. **Separate the stages.** Name `EXACT` / `SHA_META` / `WINDOW` outcomes differently; report model tables and survival per stage; add a per-commit stage ratio (`totals.commit_stage_counts`). The shareable edition must keep the new names. *Done when:* tests in `tests/test_integrity.py::TestStageSeparation` and `TestShareableKeepsLoopNames` pass. *Status:* done (all failed on 334c83a, pass now). Names: `VERIFIED_OUTCOME` = exact receipt only, `SHA_META_OUTCOME`, `WINDOW_OUTCOME`; model and repo rows carry `sha_meta_sessions` / `window_sessions`. Survival is not yet split per stage (item 6 territory).
+4. **A script for every number.** Every figure in README/ROADMAP has a script and a denominator in `bench/`, or is removed. Comparison sentences about other tools stay only if checked on the same data. *Done when:* `bench/` regenerates each remaining figure. *Status:* partly — the README's "0600" claim now holds for `harvest_cache.*.sqlite` (`TestCachePermissions`, failed before). The latency/scale figures (109.27 s, 3.63 s, 0.62 ms, 364.4 ms, 86 repos, 19,871 commits, README "3.5ms") still have no script here; they are not repeated in this file and the owner decides: delete or write `bench/`.
+5. **Remove owner-only code from the public package.** No default paths or labels for the owner's private tools; optional settings instead (`docs/OWNER_CONFIG.md`). CI fails if the banned words reappear. *Done when:* `tests/test_integrity.py::TestNoOwnerOnlyDefaults` passes and the CI step is in place. *Status:* done (failed on 334c83a with 30 hits; CI step added in `.github/workflows/ci.yml`; the CI step itself has not run on a CI machine).
+6. **Survival measure checked against known answers.** Small repositories with renames, moved lines, abandoned branches and squash, answer known in advance. If the error is large the survival number is withdrawn from reports. Ten measurement choices from the outside survival literature go into the limits section. *Status:* open (not part of this lane).
+7. **Fourteen days of one owner's real use.** Daily share of agent commits that are `EXACT`, `WINDOW`, or none; read on 2026-12-12. *Stop rule:* if `EXACT` is under half, drop the hook approach and consider the commit SHA that Claude Code already emits through OpenTelemetry. The same reading produces the weekly one-line share of sessions and tokens per work line (owner-filled mapping; `scripts/weekly_lines.py` draft). *Status:* open.
+8. **Extensions (TB-1..4) only after demand.** At least three outside users report the same problem as issues. Cursor database reading needs a terms-of-use check first; the team rollup needs a key-management design first (a pseudonym under a shared key can be reversed by a team member who knows commit ids). *Stop rule:* no outside install or issue by 2026-12-31 → freeze extensions and keep this a personal instrument. *Status:* open.
+
+## Not claimed
+- Token spend correlated with commits or line retention does not show correctness, productivity, or return on investment.
+- The report states what was observed and at which tier. A heuristic is never upgraded to a deterministic claim.

@@ -6,20 +6,23 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
+from typing import Optional
 from urllib.parse import quote
 
-from tokenblame.harvesters import harvest_all
+from tokenblame.config import env_path
+from tokenblame.harvesters import harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
     build_observatory_ir,
     load_git_worklog,
+    load_episodes,
     load_nocheat_verdicts,
-    load_orca_context,
-    load_warmlogic_episodes,
     load_wb_handoffs,
+    load_workspace_context,
 )
 from tokenblame.provenance import (
     load_commit_provenance,
@@ -31,32 +34,33 @@ from tokenblame.render import render_observatory_html
 from tokenblame.schema import resolve_local_tz
 from tokenblame.store import query_summary_from_store, write_observatory_store
 
-DEFAULT_GWL_CURRENT = Path.home() / "Library" / "Application Support" / "git-worklog" / "site" / "current"
-DEFAULT_WL_ROOT = Path.home() / "projects" / "warmlogic-experience"
-DEFAULT_WB_ROOT = Path.home() / "projects" / "research-workbench"
-DEFAULT_ORCA_DIR = Path.home() / "Library" / "Application Support" / "Orca"
+# Optional integrations: unset (None) unless the matching TOKENBLAME_* variable is exported.
+DEFAULT_GWL_CURRENT = env_path("TOKENBLAME_GWL_DIR")
+DEFAULT_WL_ROOT = env_path("TOKENBLAME_WL_ROOT")
+DEFAULT_WB_ROOT = env_path("TOKENBLAME_WB_ROOT")
+DEFAULT_WORKSPACE_DIR = env_path("TOKENBLAME_WORKSPACE_DIR")
 DEFAULT_OUT_DIR = resolve_default_observatory_dir()
 
 
 def build_command(
-    gwl_dir: Path = DEFAULT_GWL_CURRENT,
-    wl_root: Path = DEFAULT_WL_ROOT,
+    gwl_dir: Optional[Path] = DEFAULT_GWL_CURRENT,
+    wl_root: Optional[Path] = DEFAULT_WL_ROOT,
     out_dir: Path = DEFAULT_OUT_DIR,
-    wb_root: Path = DEFAULT_WB_ROOT,
-    orca_dir: Path = DEFAULT_ORCA_DIR,
+    wb_root: Optional[Path] = DEFAULT_WB_ROOT,
+    orca_dir: Optional[Path] = DEFAULT_WORKSPACE_DIR,
     shareable: bool = False,
     extra_scan_roots: list[Path] | None = None,
     view_mode: str = "auto",
 ) -> dict:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
-    cache_db = out_dir / "harvest_cache.sqlite"
+    cache_db = harvest_cache_path(out_dir)
 
     sessions, harvest_stats = harvest_all(cache_db=cache_db)
     commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
-    episodes = load_warmlogic_episodes(wl_root if wl_root and wl_root.exists() else None)
+    episodes = load_episodes(wl_root if wl_root and wl_root.exists() else None)
     handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
-    orca_ctx = load_orca_context(orca_dir if orca_dir and orca_dir.exists() else None)
+    orca_ctx = load_workspace_context(orca_dir if orca_dir and orca_dir.exists() else None)
     provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
     nocheat_verdicts = load_nocheat_verdicts(out_dir / "nocheat_verdicts.jsonl")
 
@@ -254,14 +258,15 @@ def summary_command(
     return payload
 
 
-def resolve_orca_binary() -> str:
-    env_cmd = os.environ.get("ORCA_CLI_COMMAND")
-    if env_cmd:
-        return env_cmd
-    app_orca = Path("/Applications/Orca.app/Contents/Resources/bin/orca")
-    if app_orca.exists():
-        return str(app_orca)
-    return shutil.which("orca") or "orca"
+def resolve_open_command() -> list[str]:
+    """Optional external opener from `TOKENBLAME_OPEN_COMMAND` (URL is appended as last argument)."""
+    raw = os.environ.get("TOKENBLAME_OPEN_COMMAND", "").strip()
+    if not raw:
+        return []
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return []
 
 
 def open_command(
@@ -279,8 +284,8 @@ def open_command(
         build_command(gwl_dir, wl_root, out_dir, shareable=shareable, view_mode=view_mode)
     html_path = (out_dir / target_name).resolve()
     url = f"file://{quote(str(html_path))}"
-    orca_bin = resolve_orca_binary()
-    cmd = [orca_bin, "tab", "create", "--url", url]
+    opener = resolve_open_command()
+    cmd = [*opener, url] if opener else ["system-browser", url]
     info = {
         "command": cmd,
         "url": url,
@@ -294,22 +299,19 @@ def open_command(
             print(f"Dashboard ({'shareable' if shareable else 'local'}): {url}")
         return info
 
-    # Prefer Orca embedded tab when Orca runtime is reachable; fallback to system browser for standalone OSS users
-    orca_exists = Path(orca_bin).is_file() or shutil.which(orca_bin) is not None
-    if orca_exists:
-        status_proc = subprocess.run(
-            [orca_bin, "status", "--json"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-        if status_proc.returncode == 0:
-            tab_proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
-            if tab_proc.returncode != 0:
-                raise RuntimeError(f"orca tab create failed: {tab_proc.stderr.strip()}")
-            info["orca_output"] = tab_proc.stdout.strip()
+    # Optional configured opener first; any failure falls back to the system browser.
+    if opener and (Path(opener[0]).is_file() or shutil.which(opener[0]) is not None):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
+            info["opener_output"] = proc.stdout.strip()
+            info["opened_via"] = "configured_opener"
             if as_json:
                 print(json.dumps(info, indent=2))
             else:
-                print(f"Opened in Orca tab: {url}")
+                print(f"Opened via configured opener: {url}")
             return info
 
     import webbrowser
@@ -536,7 +538,7 @@ def main(argv=None) -> int:
     b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
     b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
     b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT, help=argparse.SUPPRESS)
-    b.add_argument("--orca-dir", type=Path, default=DEFAULT_ORCA_DIR, help=argparse.SUPPRESS)
+    b.add_argument("--orca-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
     b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
     b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")
@@ -554,7 +556,7 @@ def main(argv=None) -> int:
     s.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
     s.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
-    o = sub.add_parser("open", help="Open offline HTML dashboard in browser (or Orca tab)")
+    o = sub.add_parser("open", help="Open offline HTML dashboard in browser (or TOKENBLAME_OPEN_COMMAND)")
     o.add_argument("--refresh", action="store_true", help="Rebuild ledger before opening")
     o.add_argument("--dry-run", action="store_true", help="Print target URL without launching browser")
     o.add_argument("--shareable", action="store_true", help="Open privacy-redacted shareable dashboard")

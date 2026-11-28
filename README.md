@@ -51,7 +51,7 @@ tokenblame
 # Also emit privacy-redacted shareable HTML + IR:
 tokenblame build --shareable
 
-# Open dashboard in your browser (or Orca tab when running inside Orca):
+# Open dashboard in your browser (or via TOKENBLAME_OPEN_COMMAND if you set one):
 tokenblame open
 tokenblame open --shareable
 

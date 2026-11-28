@@ -13,6 +13,9 @@ import subprocess
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
+from tokenblame.config import WORKSPACE_LANE, lane_labels
+from tokenblame.config import scan_roots as _config_scan_roots
+from tokenblame.gitenv import clean_git_env
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
 from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
@@ -24,6 +27,22 @@ from tokenblame.survival import (
 )
 
 SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
+
+
+def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
+    """Run a read-only git child with every inherited `GIT_*` variable removed."""
+    kw.setdefault("env", clean_git_env())
+    return subprocess.run(cmd, **kw)
+
+# Evidence stage -> attribution name. Only an exact hook receipt (or a same-day episode record)
+# is "VERIFIED_OUTCOME"; SHA-in-transcript and time-window links keep their own names so a
+# heuristic join is never reported as verified.
+TIER_ATTRIBUTION = {
+    "EXACT_HOOK_OID": "VERIFIED_OUTCOME",
+    "EPISODE_DAY_MATCH": "VERIFIED_OUTCOME",
+    "GIT_SHA_META": "SHA_META_OUTCOME",
+    "TIME_WINDOW_HEURISTIC": "WINDOW_OUTCOME",
+}
 
 
 def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
@@ -41,8 +60,8 @@ def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
         return ("unknown", 0.0)
 
 
-def load_orca_context(orca_dir: Optional[Path]) -> dict[str, Any]:
-    """Read Orca worktree history and bot-work metadata (read-only)."""
+def load_workspace_context(orca_dir: Optional[Path]) -> dict[str, Any]:
+    """Read optional workspace-manager worktree history and bot-work metadata (read-only)."""
     ctx: dict[str, Any] = {"worktree_paths": [], "bot_work_count": 0, "task_ids": []}
     if not orca_dir or not orca_dir.exists():
         return ctx
@@ -71,7 +90,7 @@ def load_orca_context(orca_dir: Optional[Path]) -> dict[str, Any]:
 
 
 def load_wb_handoffs(wb_root: Optional[Path]) -> list[dict[str, Any]]:
-    """Read research-workbench/board/handoff/*.jsonl read-only."""
+    """Read optional `<root>/board/handoff/*.jsonl` handoff records read-only."""
     if not wb_root:
         return []
     hdir = wb_root / "board" / "handoff"
@@ -145,20 +164,14 @@ def discover_local_git_repos(
     home_str = str(Path.home())
 
     if scan_roots is None:
-        scan_roots = [
-            Path.home() / dname
-            for dname in ("projects", "Resonance", "lanes", "code", "dev", "src", "work", "repos", "GitHub")
-        ]
+        scan_roots = _config_scan_roots()
 
+    labels = lane_labels()
     candidates: list[tuple[Path, str]] = []
     for root in scan_roots:
         if not root.exists():
             continue
-        default_lane = {
-            "projects": "Projects",
-            "Resonance": "Programme",
-            "lanes": "Lanes",
-        }.get(root.name, root.name)
+        default_lane = labels.get(root.name, root.name)
         if (root / ".git").exists():
             candidates.append((root, default_lane))
         try:
@@ -171,7 +184,7 @@ def discover_local_git_repos(
     for p_str in extra_paths or []:
         p = Path(p_str)
         if p.exists() and (p / ".git").exists() and str(p) != home_str:
-            candidates.append((p, "Orca"))
+            candidates.append((p, WORKSPACE_LANE))
 
     for cpath, default_lane in candidates:
         c_str = str(cpath.resolve())
@@ -196,7 +209,7 @@ def resolve_cwd_to_repo(
     """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None)."""
     home_str = str(Path.home())
 
-    # 1. Exact/prefix match (longest prefix wins for nested repos like Resonance vs WarmLogic-canonical)
+    # 1. Exact/prefix match (longest prefix wins for nested repos)
     if cwd:
         norm = cwd.rstrip("/")
         best_root = None
@@ -216,7 +229,7 @@ def resolve_cwd_to_repo(
                 return (parent_repo, lane, rname)
             return (parent_repo, "Projects", Path(parent_repo).name)
 
-        # 3. Orca workspace pattern: .../workspaces/<repo_slug>/...
+        # 3. Generic workspace layout: .../workspaces/<repo_slug>/...
         parts = Path(norm).parts
         if "workspaces" in parts:
             idx = parts.index("workspaces")
@@ -253,6 +266,42 @@ def resolve_cwd_to_repo(
     return (None, None, None)
 
 
+def _worktree_heads(repo_root: str) -> list[str]:
+    """HEAD OIDs of every worktree (main + linked), so detached linked-worktree commits count."""
+    try:
+        proc = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    heads: list[str] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("HEAD "):
+            oid = line.split(" ", 1)[1].strip()
+            if re.fullmatch(r"[0-9a-f]{40}", oid) and oid not in heads:
+                heads.append(oid)
+    return heads
+
+
+def _repo_cache_key(repo_root: str, head_oid: str, wt_heads: list[str]) -> str:
+    """HEAD + every ref tip + every worktree HEAD, hashed."""
+    refs = ""
+    try:
+        proc = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "for-each-ref", "--format=%(refname) %(objectname)"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if proc.returncode == 0:
+            refs = proc.stdout
+    except Exception:
+        pass
+    digest = hashlib.sha256((refs + "|" + ",".join(sorted(wt_heads))).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"{head_oid}:{digest}"
+
+
 def _fetch_repo_commits_cached(
     repo_root: str,
     lane: str,
@@ -265,8 +314,8 @@ def _fetch_repo_commits_cached(
         return []
     head_oid = ""
     try:
-        hp = subprocess.run(
-            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+        hp = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "HEAD"],
             capture_output=True, text=True, timeout=3, check=False,
         )
         if hp.returncode == 0:
@@ -277,6 +326,12 @@ def _fetch_repo_commits_cached(
     if not head_oid:
         return []
 
+    # The log below spans every ref and every linked worktree's HEAD, so the cache key must too:
+    # keying on this checkout's HEAD alone served a stale list after a commit on another
+    # branch / linked worktree.
+    wt_heads = _worktree_heads(repo_root)
+    head_oid = _repo_cache_key(repo_root, head_oid, wt_heads)
+
     if cache is not None:
         cached = cache.get_repo_commits(repo_root, head_oid)
         if cached is not None:
@@ -284,8 +339,8 @@ def _fetch_repo_commits_cached(
 
     commits: list[dict[str, Any]] = []
     try:
-        proc = subprocess.run(
-            ["git", "-C", repo_root, "log", "--all", "--no-merges", f"--since={since}",
+        proc = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "log", "--all", *wt_heads, "--no-merges", f"--since={since}",
              "--format=%H\x1f%at\x1f%ct\x1f%s", "-n", "8000"],
             capture_output=True, text=True, timeout=8, check=False,
         )
@@ -377,8 +432,8 @@ def load_git_worklog(gwl_run_dir: Optional[Path]) -> tuple[list[dict[str, Any]],
     return commits, repo_map
 
 
-def load_warmlogic_episodes(wl_root: Optional[Path]) -> list[dict[str, Any]]:
-    """Load CONFIG_A episodes from warmlogic-experience."""
+def load_episodes(wl_root: Optional[Path]) -> list[dict[str, Any]]:
+    """Load optional outcome episodes from `<root>/records/episodes/*.json`."""
     if not wl_root:
         return []
     ep_dir = wl_root / "records" / "episodes"
@@ -468,7 +523,7 @@ def build_observatory_ir(
     as_of_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
-    # Merge Orca worktree paths + provenance repo paths into full repo_map if enabled
+    # Merge optional workspace-manager worktree paths + provenance repo paths into full repo_map if enabled
     all_repos = dict(repo_map)
     if discover_repos:
         extra_paths = list((orca_ctx or {}).get("worktree_paths", []))
@@ -477,10 +532,7 @@ def build_observatory_ir(
                 extra_paths.append(str(pr["repo_root"]))
             if pr.get("worktree_path"):
                 extra_paths.append(str(pr["worktree_path"]))
-        default_roots = [
-            Path.home() / dname
-            for dname in ("projects", "Resonance", "lanes", "code", "dev", "src", "work", "repos", "GitHub")
-        ]
+        default_roots = _config_scan_roots()
         if extra_scan_roots:
             default_roots.extend(extra_scan_roots)
         all_repos = discover_local_git_repos(all_repos, scan_roots=default_roots, extra_paths=extra_paths)
@@ -570,11 +622,15 @@ def build_observatory_ir(
         if s.canonical_repo_root:
             sessions_by_repo.setdefault(s.canonical_repo_root, []).append(s)
 
+    receipt_claims: list[tuple[str, float, list[SessionRecord], list[str]]] = []
+    oid_claimants: dict[str, set[str]] = {}
     for pr in provenance_records or []:
         raw_oid = str(pr.get("commit_oid") or "")
         pr_repo = str(pr.get("repo_root") or "").rstrip("/")
         oid_src = str(pr.get("oid_source") or "")
-        if not raw_oid or pr.get("ambiguous") is True or oid_src in ("recency_single", "recency_ambiguous"):
+        # Only receipts that PROVE the OID from the git command's own stdout may be EXACT. Lines
+        # with no `oid_source` (older ledgers) or a recency guess are never exact evidence.
+        if not raw_oid or pr.get("ambiguous") is True or oid_src != "stdout_oid":
             continue
         matched_oids: list[str] = []
         if raw_oid in commits_by_oid:
@@ -592,8 +648,17 @@ def build_observatory_ir(
         targets = list(sessions_by_id.get(sid, [])) if sid else []
         if not targets:
             continue
-
+        receipt_claims.append((pr_repo, pr_epoch, targets, matched_oids))
         for moid in matched_oids:
+            oid_claimants.setdefault(moid, set()).add(sid)
+
+    # Two different sessions both claiming the same commit as EXACT cannot both be right:
+    # demote both (the commit falls back to heuristic stages instead of being double-counted).
+    contested_oids = {o for o, who in oid_claimants.items() if len(who) > 1}
+    for pr_repo, pr_epoch, targets, matched_oids in receipt_claims:
+        for moid in matched_oids:
+            if moid in contested_oids:
+                continue
             c_day = commits_by_oid[moid]["day"]
             day_matches = [t for t in targets if t.day == c_day]
             chosen = day_matches if day_matches else [min(targets, key=lambda t: abs((t.epoch_sec or 0.0) - pr_epoch))]
@@ -646,15 +711,27 @@ def build_observatory_ir(
             verified_tx_oids[id(s)] = matched_tx
 
     # Pass 2: 3-tier causality resolution, midnight-safe time-window join & 4-category classification
+    # Per-commit evidence stage (strongest stage wins across sessions): EXACT > SHA_META > WINDOW.
+    stage_rank = {"EXACT": 3, "SHA_META": 2, "WINDOW": 1}
+    commit_stage: dict[str, str] = {}
+
+    def _note_stage(oid: str, stage: str) -> None:
+        if stage_rank[stage] > stage_rank.get(commit_stage.get(oid, ""), 0):
+            commit_stage[oid] = stage
+
     for s in sessions:
         linked_oids: set[str] = set()
         if s.provenance_oids:
             linked_oids.update(s.provenance_oids)
             s.causality_tier = "EXACT_HOOK_OID"
+            for _o in s.provenance_oids:
+                _note_stage(_o, "EXACT")
 
         tx_list = verified_tx_oids.get(id(s), [])
         if tx_list:
             linked_oids.update(tx_list)
+            for _o in tx_list:
+                _note_stage(_o, "SHA_META")
             if s.causality_tier == "NONE":
                 s.causality_tier = "GIT_SHA_META"
 
@@ -666,8 +743,15 @@ def build_observatory_ir(
                 sha_full = commits_by_repo_prefix[(s.canonical_repo_root, s.git_sha[:8])]
             elif s.git_sha[:8] in commits_by_prefix:
                 sha_full = commits_by_prefix[s.git_sha[:8]]
+            # `session_meta.git.sha` is the HEAD when the session STARTED, i.e. a base commit.
+            # A commit authored before the session began cannot be the session's output.
+            if sha_full and s.epoch_sec > 0:
+                sha_ep = float((commits_by_oid.get(sha_full) or {}).get("epoch_sec") or 0.0)
+                if sha_ep > 0 and sha_ep < s.epoch_sec - 60.0:
+                    sha_full = None
             if sha_full:
                 linked_oids.add(sha_full)
+                _note_stage(sha_full, "SHA_META")
                 if s.causality_tier == "NONE":
                     s.causality_tier = "GIT_SHA_META"
 
@@ -683,6 +767,7 @@ def build_observatory_ir(
                     if cand_oid in exclusively_claimed_oids:
                         continue
                     linked_oids.add(cand_oid)
+                    _note_stage(cand_oid, "WINDOW")
                     added_heuristic = True
                 if added_heuristic:
                     s.causality_tier = "TIME_WINDOW_HEURISTIC"
@@ -704,13 +789,14 @@ def build_observatory_ir(
             s.attribution = "UNEXPOSED"
             continue
 
+        linked_attr = TIER_ATTRIBUTION.get(s.causality_tier, "VERIFIED_OUTCOME")
         if s.bucket_fidelity == "total_only":
-            s.attribution = "VERIFIED_OUTCOME" if (linked_oids or linked_eps) else "REPO_EXPLORATION"
+            s.attribution = linked_attr if (linked_oids or linked_eps) else "REPO_EXPLORATION"
             continue
 
         scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
         if linked_oids or linked_eps:
-            s.attribution = "VERIFIED_OUTCOME"
+            s.attribution = linked_attr
         elif s.canonical_repo_root is None:
             s.attribution = "NON_GIT_WORKSPACE"
         elif s.model != "codex-auto-review" and (s.buckets.generated_output >= 25_000 or scost >= 5.0):
@@ -802,7 +888,7 @@ def build_observatory_ir(
                     continue
                 head_oid = ""
                 try:
-                    hp = subprocess.run(
+                    hp = _git_run(
                         ["git", "--no-optional-locks", "-C", rroot, "rev-parse", "HEAD"],
                         capture_output=True, text=True, timeout=2, check=False,
                     )
@@ -912,7 +998,10 @@ def build_observatory_ir(
 
     attr_cats: dict[str, dict[str, Any]] = {
         cat: {"sessions": 0, "buckets": TokenBuckets(), "cost_usd": 0.0}
-        for cat in ("VERIFIED_OUTCOME", "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT")
+        for cat in (
+            "VERIFIED_OUTCOME", "SHA_META_OUTCOME", "WINDOW_OUTCOME",
+            "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT",
+        )
     }
 
     by_model: dict[str, dict[str, Any]] = {}
@@ -1000,6 +1089,8 @@ def build_observatory_ir(
                 "cost_usd": 0.0,
                 "has_cost": False,
                 "verified_sessions": 0,
+                "sha_meta_sessions": 0,
+                "window_sessions": 0,
                 "explore_sessions": 0,
                 "high_burn_sessions": 0,
                 "non_git_sessions": 0,
@@ -1013,6 +1104,10 @@ def build_observatory_ir(
             m_rec["has_cost"] = True
         if s.attribution == "VERIFIED_OUTCOME":
             m_rec["verified_sessions"] += 1
+        elif s.attribution == "SHA_META_OUTCOME":
+            m_rec["sha_meta_sessions"] += 1
+        elif s.attribution == "WINDOW_OUTCOME":
+            m_rec["window_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             m_rec["high_burn_sessions"] += 1
         elif s.attribution == "NON_GIT_WORKSPACE":
@@ -1056,6 +1151,8 @@ def build_observatory_ir(
             "output_share_pct": round(100.0 * b.generated_output / tot_gen, 2),
             "api_equiv_cost_usd": round(m["cost_usd"], 2) if m["has_cost"] else None,
             "verified_sessions": m["verified_sessions"],
+            "sha_meta_sessions": m["sha_meta_sessions"],
+            "window_sessions": m["window_sessions"],
             "explore_sessions": m["explore_sessions"],
             "high_burn_sessions": m["high_burn_sessions"],
             "non_git_sessions": m["non_git_sessions"],
@@ -1146,6 +1243,7 @@ def build_observatory_ir(
                 "lane": s.lane or "Projects",
                 "sessions": 0,
                 "verified_sessions": 0,
+                "linked_heuristic_sessions": 0,
                 "high_burn_sessions": 0,
                 "generated_output": 0,
                 "verified_cost_usd": 0.0,
@@ -1161,6 +1259,8 @@ def build_observatory_ir(
         if s.attribution == "VERIFIED_OUTCOME":
             rrec["verified_sessions"] += 1
             rrec["verified_cost_usd"] += scost
+        elif s.attribution in ("SHA_META_OUTCOME", "WINDOW_OUTCOME"):
+            rrec["linked_heuristic_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             rrec["high_burn_sessions"] += 1
             rrec["high_burn_cost_usd"] += scost
@@ -1188,6 +1288,7 @@ def build_observatory_ir(
             "lane": rrec["lane"],
             "sessions": rrec["sessions"],
             "verified_sessions": rrec["verified_sessions"],
+            "linked_heuristic_sessions": rrec["linked_heuristic_sessions"],
             "high_burn_sessions": rrec["high_burn_sessions"],
             "commits": commits_per_repo_root.get(rroot, 0),
             "ai_commits": len(ai_oids_r),
@@ -1202,6 +1303,12 @@ def build_observatory_ir(
             "worst_loop": rrec["worst_loop"],
         })
     repo_leaderboard.sort(key=lambda x: (x["generated_output"], x["ai_commits"], x["commits"]), reverse=True)
+
+    # Commit-level evidence stages: how many commits are linked by an exact receipt, by a SHA
+    # seen in session metadata, or only by the time-window heuristic (strongest stage wins).
+    commit_stage_counts = {"EXACT": 0, "SHA_META": 0, "WINDOW": 0, "UNLINKED": 0}
+    for c in all_commits:
+        commit_stage_counts[commit_stage.get(c["oid"], "UNLINKED")] += 1
 
     # Optional Zero-Coupling NoCheat Verdict Summary
     nc_summary: Optional[dict[str, Any]] = None
@@ -1248,6 +1355,7 @@ def build_observatory_ir(
             "codex_sqlite_only_threads": sqlite_only_sessions,
             "codex_sqlite_cumulative_tokens_unbucketed": sqlite_only_cumulative,
             "attribution_breakdown": attribution_summary,
+            "commit_stage_counts": commit_stage_counts,
         },
         "models": model_rows,
         "repo_leaderboard": repo_leaderboard[:25],
