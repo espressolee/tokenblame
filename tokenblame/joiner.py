@@ -45,6 +45,11 @@ TIER_ATTRIBUTION = {
 }
 
 
+def attribution_for_tier(tier: str) -> str:
+    """Attribution name for a causality tier; an unknown tier gets the weakest linked stage."""
+    return TIER_ATTRIBUTION.get(tier, "WINDOW_OUTCOME")
+
+
 def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
     if not ts:
         return ("unknown", 0.0)
@@ -60,13 +65,26 @@ def _to_seoul_day_epoch(ts: str) -> tuple[str, float]:
         return ("unknown", 0.0)
 
 
-def load_workspace_context(orca_dir: Optional[Path]) -> dict[str, Any]:
-    """Read optional workspace-manager worktree history and bot-work metadata (read-only)."""
-    ctx: dict[str, Any] = {"worktree_paths": [], "bot_work_count": 0, "task_ids": []}
-    if not orca_dir or not orca_dir.exists():
+def _config_file_name(var: str) -> Optional[str]:
+    """A bare file name (no directory part) from env var `var`, or None."""
+    raw = os.environ.get(var, "").strip()
+    if not raw or raw != os.path.basename(raw) or raw in (".", ".."):
+        return None
+    return raw
+
+
+def load_workspace_context(workspace_dir: Optional[Path]) -> dict[str, Any]:
+    """Read optional workspace-manager worktree history and task metadata (read-only).
+
+    Off unless `TOKENBLAME_WORKTREE_HISTORY_FILE` / `TOKENBLAME_TASK_DB_FILE` name a file in
+    the workspace directory (see docs/OWNER_CONFIG.md).
+    """
+    ctx: dict[str, Any] = {"worktree_paths": [], "task_count": 0, "task_ids": []}
+    if not workspace_dir or not workspace_dir.exists():
         return ctx
-    wt_file = orca_dir / "orca-usage-worktree-history.json"
-    if wt_file.exists():
+    wt_name = _config_file_name("TOKENBLAME_WORKTREE_HISTORY_FILE")
+    wt_file = workspace_dir / wt_name if wt_name else None
+    if wt_file is not None and wt_file.exists():
         try:
             d = json.loads(wt_file.read_text(encoding="utf-8"))
             for item in d.get("worktrees", []):
@@ -76,13 +94,14 @@ def load_workspace_context(orca_dir: Optional[Path]) -> dict[str, Any]:
                         ctx["worktree_paths"].append(wpath.rstrip("/"))
         except Exception:
             pass
-    bw_db = orca_dir / "bot-work.sqlite"
-    if bw_db.exists():
+    db_name = _config_file_name("TOKENBLAME_TASK_DB_FILE")
+    bw_db = workspace_dir / db_name if db_name else None
+    if bw_db is not None and bw_db.exists():
         try:
             conn = sqlite3.connect(f"file:{bw_db}?mode=ro", uri=True)
             rows = conn.execute("SELECT task_id FROM bot_work").fetchall()
             conn.close()
-            ctx["bot_work_count"] = len(rows)
+            ctx["task_count"] = len(rows)
             ctx["task_ids"] = [r[0] for r in rows if r[0]]
         except sqlite3.Error:
             pass
@@ -331,6 +350,12 @@ def _fetch_repo_commits_cached(
     # branch / linked worktree.
     wt_heads = _worktree_heads(repo_root)
     head_oid = _repo_cache_key(repo_root, head_oid, wt_heads)
+    # The result also depends on the `--since` bound and on the day boundary (timezone).
+    tz_tag = hashlib.sha256(
+        f"{since}|{os.environ.get('TOKENBLAME_TZ', '')}|{resolve_local_tz()}".encode("utf-8")
+    ).hexdigest()[:8]
+    head_oid = f"{head_oid}:{tz_tag}"
+    fetch_ok = False
 
     if cache is not None:
         cached = cache.get_repo_commits(repo_root, head_oid)
@@ -345,6 +370,7 @@ def _fetch_repo_commits_cached(
             capture_output=True, text=True, timeout=8, check=False,
         )
         if proc.returncode == 0:
+            fetch_ok = True
             for line in proc.stdout.splitlines():
                 parts = line.split("\x1f", 3)
                 if len(parts) != 4:
@@ -371,9 +397,9 @@ def _fetch_repo_commits_cached(
                     "subject": subj or "(empty subject)",
                 })
     except Exception:
-        pass
+        fetch_ok = False  # timeout / spawn failure: never cache the partial or empty result
 
-    if cache is not None:
+    if cache is not None and fetch_ok:
         cache.put_repo_commits(repo_root, head_oid, commits)
     return commits
 
@@ -513,7 +539,7 @@ def build_observatory_ir(
     repo_map: dict[str, tuple[str, str]],
     harvest_stats: dict[str, Any],
     cache_db: Optional[Path] = None,
-    orca_ctx: Optional[dict[str, Any]] = None,
+    workspace_ctx: Optional[dict[str, Any]] = None,
     handoffs: Optional[list[dict[str, Any]]] = None,
     provenance_records: Optional[list[dict[str, Any]]] = None,
     extra_scan_roots: Optional[list[Path]] = None,
@@ -526,7 +552,7 @@ def build_observatory_ir(
     # Merge optional workspace-manager worktree paths + provenance repo paths into full repo_map if enabled
     all_repos = dict(repo_map)
     if discover_repos:
-        extra_paths = list((orca_ctx or {}).get("worktree_paths", []))
+        extra_paths = list((workspace_ctx or {}).get("worktree_paths", []))
         for pr in provenance_records or []:
             if pr.get("repo_root"):
                 extra_paths.append(str(pr["repo_root"]))
@@ -646,11 +672,14 @@ def build_observatory_ir(
         sid = str(pr.get("session_id") or "")
         pr_epoch = float(pr.get("epoch_sec") or 0.0)
         targets = list(sessions_by_id.get(sid, [])) if sid else []
+        # A claim by a session we did not harvest still contests the OID (two claimants cannot
+        # both be exact), so it is registered before the "no collected session" skip.
+        if sid:
+            for moid in matched_oids:
+                oid_claimants.setdefault(moid, set()).add(sid)
         if not targets:
             continue
         receipt_claims.append((pr_repo, pr_epoch, targets, matched_oids))
-        for moid in matched_oids:
-            oid_claimants.setdefault(moid, set()).add(sid)
 
     # Two different sessions both claiming the same commit as EXACT cannot both be right:
     # demote both (the commit falls back to heuristic stages instead of being double-counted).
@@ -721,6 +750,7 @@ def build_observatory_ir(
 
     for s in sessions:
         linked_oids: set[str] = set()
+        blocked_base_oids: set[str] = set()
         if s.provenance_oids:
             linked_oids.update(s.provenance_oids)
             s.causality_tier = "EXACT_HOOK_OID"
@@ -744,10 +774,14 @@ def build_observatory_ir(
             elif s.git_sha[:8] in commits_by_prefix:
                 sha_full = commits_by_prefix[s.git_sha[:8]]
             # `session_meta.git.sha` is the HEAD when the session STARTED, i.e. a base commit.
-            # A commit authored before the session began cannot be the session's output.
-            if sha_full and s.epoch_sec > 0:
+            # Only a commit authored AFTER the session start can be its output. `epoch_sec` is the
+            # last turn (session end), so the start is read from `timestamp`; with no usable start
+            # or commit time the SHA cannot be validated and is treated as a base (fail closed).
+            if sha_full:
+                start_ep = _to_seoul_day_epoch(s.timestamp)[1] or 0.0
                 sha_ep = float((commits_by_oid.get(sha_full) or {}).get("epoch_sec") or 0.0)
-                if sha_ep > 0 and sha_ep < s.epoch_sec - 60.0:
+                if start_ep <= 0 or sha_ep <= 0 or sha_ep <= start_ep:
+                    blocked_base_oids.add(sha_full)
                     sha_full = None
             if sha_full:
                 linked_oids.add(sha_full)
@@ -764,7 +798,7 @@ def build_observatory_ir(
                 added_heuristic = False
                 for idx in range(lo, min(hi, lo + 10)):
                     cand_oid = oids_list[idx]
-                    if cand_oid in exclusively_claimed_oids:
+                    if cand_oid in exclusively_claimed_oids or cand_oid in blocked_base_oids:
                         continue
                     linked_oids.add(cand_oid)
                     _note_stage(cand_oid, "WINDOW")
@@ -789,7 +823,7 @@ def build_observatory_ir(
             s.attribution = "UNEXPOSED"
             continue
 
-        linked_attr = TIER_ATTRIBUTION.get(s.causality_tier, "VERIFIED_OUTCOME")
+        linked_attr = attribution_for_tier(s.causality_tier)
         if s.bucket_fidelity == "total_only":
             s.attribution = linked_attr if (linked_oids or linked_eps) else "REPO_EXPLORATION"
             continue
@@ -902,7 +936,9 @@ def build_observatory_ir(
                 all_ai_repo = ai_commits_all_by_repo.get(rroot, [])
                 oids_sig_src = "|".join(sorted(recent_ai)) + "||" + "|".join(sorted(str(x.get("oid") or "") for x in all_ai_repo))
                 oids_digest = hashlib.sha256(oids_sig_src.encode("utf-8")).hexdigest()[:12]
-                surv_cache_key = f"{head_oid}|asof:{as_of_day}|oids:{oids_digest}"
+                # reverts may land on any ref or linked worktree, not only on this checkout's HEAD
+                ref_key = _repo_cache_key(rroot, head_oid, _worktree_heads(rroot))
+                surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
                 if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v2":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
@@ -1243,7 +1279,8 @@ def build_observatory_ir(
                 "lane": s.lane or "Projects",
                 "sessions": 0,
                 "verified_sessions": 0,
-                "linked_heuristic_sessions": 0,
+                "sha_meta_sessions": 0,
+                "window_sessions": 0,
                 "high_burn_sessions": 0,
                 "generated_output": 0,
                 "verified_cost_usd": 0.0,
@@ -1259,8 +1296,10 @@ def build_observatory_ir(
         if s.attribution == "VERIFIED_OUTCOME":
             rrec["verified_sessions"] += 1
             rrec["verified_cost_usd"] += scost
-        elif s.attribution in ("SHA_META_OUTCOME", "WINDOW_OUTCOME"):
-            rrec["linked_heuristic_sessions"] += 1
+        elif s.attribution == "SHA_META_OUTCOME":
+            rrec["sha_meta_sessions"] += 1
+        elif s.attribution == "WINDOW_OUTCOME":
+            rrec["window_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             rrec["high_burn_sessions"] += 1
             rrec["high_burn_cost_usd"] += scost
@@ -1288,7 +1327,8 @@ def build_observatory_ir(
             "lane": rrec["lane"],
             "sessions": rrec["sessions"],
             "verified_sessions": rrec["verified_sessions"],
-            "linked_heuristic_sessions": rrec["linked_heuristic_sessions"],
+            "sha_meta_sessions": rrec["sha_meta_sessions"],
+            "window_sessions": rrec["window_sessions"],
             "high_burn_sessions": rrec["high_burn_sessions"],
             "commits": commits_per_repo_root.get(rroot, 0),
             "ai_commits": len(ai_oids_r),
@@ -1334,7 +1374,7 @@ def build_observatory_ir(
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "harvest_stats": harvest_stats,
         "discovered_repos_count": len(all_repos),
-        "orca_bot_work_count": (orca_ctx or {}).get("bot_work_count", 0),
+        "workspace_task_count": (workspace_ctx or {}).get("task_count", 0),
         "totals": {
             "measured_buckets": total_buckets.to_dict(),
             "api_equiv_cost_usd": round(total_cost_usd, 2),

@@ -15,39 +15,63 @@ SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 
 _MCP_PUBLIC_NAME = "mcp"
+_CUSTOM_PUBLIC_NAME = "custom"
+
+# Tool names that may appear verbatim in a shareable report: the agents' standard built-in
+# shell / file / search / web tools. Everything else (MCP servers, plugins, user tools) can name
+# a customer, vendor or internal system, so it is folded into `mcp` or `custom`.
+_STANDARD_TOOLS = frozenset(n.lower() for n in (
+    "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS",
+    "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ExitPlanMode", "BashOutput", "KillShell",
+    "Skill", "SlashCommand",
+    "shell", "shell_command", "exec_command", "container.exec", "terminal", "run_command",
+    "run_shell_command", "apply_patch", "update_plan", "view_image",
+    "read_file", "write_file", "replace", "list_directory", "glob", "search_file_content",
+    "read_many_files", "web_fetch", "google_web_search", "save_memory",
+))
 
 
 def _public_tool_name(name: Any) -> Optional[str]:
-    """Shareable tool label: generic tool/command names pass; third-party MCP names do not.
+    """Shareable tool label (allowlist): standard tools pass, `mcp*` -> `mcp`, the rest -> `custom`.
 
-    An MCP tool name embeds the server and tool (`mcp__<server>__<tool>`), which can name a
-    customer, vendor or internal system, so the public IR keeps only the family `mcp`.
+    `Bash:<verb>` / `shell:<verb>` labels pass only when <verb> is one of the harvester's
+    fixed command verbs (or `cmd`).
     """
     text = str(name)
     if not SAFE_TOOL_RE.fullmatch(text):
         return None
-    if text.lower().startswith("mcp__") or text.lower() == "mcp":
+    low = text.lower()
+    if low in _STANDARD_TOOLS:
+        return text
+    head, sep, verb = text.partition(":")
+    if sep and head.lower() in _STANDARD_TOOLS:
+        from tokenblame.harvesters import _SAFE_CMD_VERBS
+
+        if verb in _SAFE_CMD_VERBS or verb == "cmd":
+            return text
+    if low.startswith("mcp"):
         return _MCP_PUBLIC_NAME
-    return text
+    return _CUSTOM_PUBLIC_NAME
 
 
 _LOOP_LBL = r"[A-Za-z0-9_.:-]+"
 _LOOP_RES = {
-    "RETRY_LOOP": re.compile(rf"RETRY_LOOP\({_LOOP_LBL} x\d+\)"),
-    "FAILURE_LOOP": re.compile(rf"FAILURE_LOOP\({_LOOP_LBL} x\d+, err=\d+/\d+\)"),
-    "ITERATION_LOOP": re.compile(rf"ITERATION_LOOP\({_LOOP_LBL} x\d+, ok=\d+/\d+\)"),
+    "RETRY_LOOP": re.compile(rf"RETRY_LOOP\(({_LOOP_LBL})( x\d+)\)"),
+    "FAILURE_LOOP": re.compile(rf"FAILURE_LOOP\(({_LOOP_LBL})( x\d+, err=\d+/\d+)\)"),
+    "ITERATION_LOOP": re.compile(rf"ITERATION_LOOP\(({_LOOP_LBL})( x\d+, ok=\d+/\d+)\)"),
 }
 
 
 def _safe_loop_warning(lw: Any) -> Optional[str]:
-    """Keep a well-formed loop label (kind preserved); redact anything else to its kind."""
+    """Keep a well-formed loop label (kind preserved, tool name allowlisted); else redact to its kind."""
     if lw is None:
         return None
     text = str(lw)
     for kind, rx in _LOOP_RES.items():
-        if rx.fullmatch(text):
-            # A loop label may carry an MCP tool name: keep the kind, drop the server/tool.
-            return re.sub(r"\((mcp__[A-Za-z0-9_.:-]*)( x\d+)", rf"({_MCP_PUBLIC_NAME}\2", text, flags=re.IGNORECASE)
+        m = rx.fullmatch(text)
+        if m:
+            label = _public_tool_name(m.group(1)) or _CUSTOM_PUBLIC_NAME
+            return f"{kind}({label}{m.group(2)})"
     for kind in ("FAILURE_LOOP", "ITERATION_LOOP"):
         if text.startswith(kind + "("):
             return f"{kind}(redacted)"

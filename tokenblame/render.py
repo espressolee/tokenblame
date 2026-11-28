@@ -7,6 +7,8 @@ import hashlib
 import html
 from typing import Any
 
+from tokenblame import __version__
+
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 SCALE = ["#182335", "#123d52", "#126578", "#18a09e", "#75e0c2"]
@@ -347,13 +349,16 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
 
     # 4-Category Attribution Cards
     ab = totals.get("attribution_breakdown") or {}
+    day_episode_n = int((totals.get("causality_breakdown") or {}).get("EPISODE_DAY_MATCH") or 0)
     verified_desc = (
         "Linked to Git commits via an exact 1:1 hook receipt"
+        if is_public and day_episode_n == 0
+        else "Exact hook receipt or same-day outcome record (see linkage tiers)"
         if is_public
         else "Exact hook receipt or same-day episodes/handoffs (link != causal proof)"
     )
     attr_cards_meta = [
-        ("VERIFIED_OUTCOME", "Commit-Linked" if is_public else "Artifact-Linked", "ok", verified_desc),
+        ("VERIFIED_OUTCOME", ("Commit-Linked" if day_episode_n == 0 else "Verified") if is_public else "Artifact-Linked", "ok", verified_desc),
         ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in session transcript/metadata (no hook receipt)"),
         ("WINDOW_OUTCOME", "Window-Linked", "", "Commit landed near the session in time (heuristic, not proof)"),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
@@ -425,7 +430,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
         repo_cards.append(
             '<div class="mini-card">'
             f'<div class="mini-top"><code>{_esc(rrow["repo_name"])}</code><span>{surv_badge}{wl_badge}</span></div>'
-            f'<div class="mini-meta">{_esc(rrow.get("lane") or "Projects")} · {int(rrow.get("sessions") or 0)} sessions ({int(rrow.get("verified_sessions") or 0)} linked / {int(rrow.get("high_burn_sessions") or 0)} high-burn) · {int(rrow.get("commits") or 0)} commits</div>'
+            f'<div class="mini-meta">{_esc(rrow.get("lane") or "Projects")} · {int(rrow.get("sessions") or 0)} sessions ({int(rrow.get("verified_sessions") or 0)} verified / {int(rrow.get("sha_meta_sessions") or 0)} sha / {int(rrow.get("window_sessions") or 0)} window / {int(rrow.get("high_burn_sessions") or 0)} high-burn) · {int(rrow.get("commits") or 0)} commits</div>'
             f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified ${float(rrow.get("verified_cost_usd") or 0.0):,.2f} / Burn ${float(rrow.get("high_burn_cost_usd") or 0.0):,.2f}</div>'
             '</div>'
         )
@@ -635,7 +640,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{csp}">
-<title>TokenBlame v2.0 — AI Token &amp; Patch Survival Observatory</title>
+<title>TokenBlame v{__version__} — AI Token &amp; Patch Survival Observatory</title>
 <style>
 :root{{color-scheme:dark;--bg:#070b13;--panel:rgba(16,24,39,.88);--line:#24344d;--muted:#8fa3bf;--text:#eef4ff;--accent:#75e0c2;--accent2:#77a7ff;--warn:#ffb86c;--ok:#50fa7b}}
 *{{box-sizing:border-box}}
@@ -731,7 +736,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     <div class="panel-head">
       <div>
         <h2>Model Breakdown (4-Bucket Normalized)</h2>
-        <div class="sub">Sessions legend: <b>V</b>=Commit-Linked · <b>E</b>=Explore · <b>H</b>=High-Burn No-Commit · <b>N</b>=Non-Git</div>
+        <div class="sub">Sessions legend: <b>V</b>=Verified · <b>S</b>=SHA-Linked · <b>W</b>=Window-Linked · <b>E</b>=Explore · <b>H</b>=High-Burn No-Commit · <b>N</b>=Non-Git</div>
       </div>
       <div class="btn-group">
         <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
@@ -744,7 +749,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     <div style="overflow-x:auto">
       <table>
         <thead>
-          <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / Explore / High-Burn / Non-Git">Sessions (V/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
+          <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / SHA-linked / Window-linked / Explore / High-Burn / Non-Git">Sessions (V/S/W/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
         </thead>
         <tbody id="model-tbody">{"".join(model_rows_html)}</tbody>
       </table>

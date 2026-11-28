@@ -16,6 +16,7 @@ import sys
 import time
 from typing import Any, Mapping, Optional
 
+from tokenblame.fsutil import open_private_file, same_file_as_name
 from tokenblame.gitenv import clean_git_env
 
 PROVENANCE_SCHEMA = "gwl-commit-provenance/1.0"
@@ -27,9 +28,6 @@ def resolve_default_observatory_dir() -> Path:
     if env_dir:
         return Path(env_dir).expanduser()
     home = Path.home()
-    mac_gwl = home / "Library" / "Application Support" / "git-worklog"
-    if mac_gwl.exists():
-        return mac_gwl / "observatory"
     if sys.platform == "darwin":
         return home / "Library" / "Application Support" / "tokenblame"
     xdg = os.environ.get("XDG_DATA_HOME")
@@ -274,24 +272,10 @@ def _keys_from_ledger_bytes(data: bytes) -> set[tuple[str, str, str]]:
 
 def _open_ledger_fd(path: Path) -> Optional[int]:
     """Open the ledger for locked append, refusing symlinks, hardlinks and non-regular files."""
-    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(path), flags, 0o600)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            return None
-        return None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            os.close(fd)
-            return None
-        os.fchmod(fd, 0o600)
+        return open_private_file(path, os.O_RDWR | os.O_APPEND)
     except OSError:
-        os.close(fd)
         return None
-    return fd
 
 
 def _write_all(fd: int, payload: bytes) -> None:
@@ -430,19 +414,15 @@ def record_hook_invocation(
     ts_iso = dt.datetime.fromtimestamp(now, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     out_path = spool_path or DEFAULT_PROVENANCE_FILE
-    out_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        os.chmod(out_path.parent, 0o700)
-    except OSError:
-        pass
-
     fd = _open_ledger_fd(out_path)
     if fd is None:
-        return []  # symlink / hardlink / non-regular ledger path: never write through it
+        return []  # symlinked parent / symlink / hardlink / non-regular ledger: never write through it
     written: list[dict[str, Any]] = []
 
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        if not same_file_as_name(fd, out_path):
+            return []  # replaced or hard-linked between open() and flock()
         existing = _read_all(fd)
         recent = _keys_from_ledger_bytes(existing)
         records = _build_receipts(

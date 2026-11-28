@@ -42,12 +42,20 @@ DEFAULT_WORKSPACE_DIR = env_path("TOKENBLAME_WORKSPACE_DIR")
 DEFAULT_OUT_DIR = resolve_default_observatory_dir()
 
 
+def nocheat_verdicts_for(out_dir: Path) -> list:
+    """Optional NoCheat verdict summary: read `nocheat_verdicts.jsonl` only when
+    TOKENBLAME_NOCHEAT is set to 1/true/yes/on (off by default)."""
+    if os.environ.get("TOKENBLAME_NOCHEAT", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return []
+    return load_nocheat_verdicts(out_dir / "nocheat_verdicts.jsonl")
+
+
 def build_command(
     gwl_dir: Optional[Path] = DEFAULT_GWL_CURRENT,
     wl_root: Optional[Path] = DEFAULT_WL_ROOT,
     out_dir: Path = DEFAULT_OUT_DIR,
     wb_root: Optional[Path] = DEFAULT_WB_ROOT,
-    orca_dir: Optional[Path] = DEFAULT_WORKSPACE_DIR,
+    workspace_dir: Optional[Path] = DEFAULT_WORKSPACE_DIR,
     shareable: bool = False,
     extra_scan_roots: list[Path] | None = None,
     view_mode: str = "auto",
@@ -60,9 +68,9 @@ def build_command(
     commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
     episodes = load_episodes(wl_root if wl_root and wl_root.exists() else None)
     handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
-    orca_ctx = load_workspace_context(orca_dir if orca_dir and orca_dir.exists() else None)
+    workspace_ctx = load_workspace_context(workspace_dir if workspace_dir and workspace_dir.exists() else None)
     provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
-    nocheat_verdicts = load_nocheat_verdicts(out_dir / "nocheat_verdicts.jsonl")
+    nocheat_verdicts = nocheat_verdicts_for(out_dir)
 
     ir = build_observatory_ir(
         sessions=sessions,
@@ -71,7 +79,7 @@ def build_command(
         repo_map=repo_map,
         harvest_stats=harvest_stats,
         cache_db=cache_db,
-        orca_ctx=orca_ctx,
+        workspace_ctx=workspace_ctx,
         handoffs=handoffs,
         provenance_records=provenance_records,
         extra_scan_roots=extra_scan_roots,
@@ -247,7 +255,7 @@ def summary_command(
     else:
         t = payload["totals"]
         mb = t.get("measured_buckets", t)
-        print(f"# AI Worklog Observatory ({payload['window']})")
+        print(f"# TokenBlame Observatory ({payload['window']})")
         print(f"- Generated: {payload['generated_at']}")
         print(f"- Output: {mb['generated_output']:,} | Fresh Input: {mb['fresh_input']:,} | Cache Read: {mb['cached_read']:,} | Est. Cost: ${t.get('api_equiv_cost_usd', 0):,.2f}")
         print("\n## Top Models")
@@ -538,7 +546,7 @@ def main(argv=None) -> int:
     b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
     b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
     b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT, help=argparse.SUPPRESS)
-    b.add_argument("--orca-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
+    b.add_argument("--workspace-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
     b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
     b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")
@@ -620,7 +628,7 @@ def main(argv=None) -> int:
             args.wl_root,
             args.out_dir,
             args.wb_root,
-            args.orca_dir,
+            args.workspace_dir,
             shareable=args.shareable,
             extra_scan_roots=args.scan_roots,
             view_mode=args.view,

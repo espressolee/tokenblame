@@ -1195,7 +1195,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
                 tb_main(["build", "--help"])
         self.assertEqual(cm.exception.code, 0)
         help_txt = buf.getvalue()
-        for internal_flag in ("--gwl-dir", "--wl-root", "--wb-root", "--orca-dir"):
+        for internal_flag in ("--gwl-dir", "--wl-root", "--wb-root", "--workspace-dir"):
             self.assertNotIn(internal_flag, help_txt)
         self.assertIn("--shareable", help_txt)
         self.assertIn("--view", help_txt)

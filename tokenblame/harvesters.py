@@ -13,6 +13,7 @@ from typing import Any, Optional
 from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
+from tokenblame.fsutil import open_private_file
 from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
@@ -37,7 +38,7 @@ _SAFE_CMD_VERBS = frozenset({
     "npm", "npx", "pnpm", "yarn", "bun", "node", "deno", "tsc", "vitest", "jest", "eslint",
     "cargo", "rustc", "go", "make", "cmake", "ninja", "ruff", "mypy", "flake8", "black",
     "rg", "grep", "find", "ls", "cat", "head", "tail", "sed", "awk", "jq", "wc", "diff",
-    "curl", "gh", "docker", "kubectl", "orca", "swift", "xcodebuild", "gradle", "mvn",
+    "curl", "gh", "docker", "kubectl", "swift", "xcodebuild", "gradle", "mvn",
     "dotnet", "ruby", "bundle", "php", "composer", "bash", "sh", "zsh",
 })
 _WRAPPER_VERBS = frozenset({"env", "time", "nohup", "timeout", "nice", "command"})
@@ -329,14 +330,11 @@ class IncrementalCache:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
-        db_path.parent.mkdir(parents=True, exist_ok=True)
         # README promises owner-only (0600) artifacts: create the file 0600 before sqlite
         # opens it and tighten a pre-existing one (the cache holds session paths/records).
-        try:
-            os.close(os.open(str(db_path), os.O_CREAT | os.O_RDWR, 0o600))
-            os.chmod(str(db_path), 0o600)
-        except OSError:
-            pass
+        # A symlinked parent/file, a hardlink or a special file is refused (OSError), never
+        # followed: sqlite would otherwise overwrite the link target.
+        os.close(open_private_file(db_path, os.O_RDWR))
         self.conn = sqlite3.connect(str(db_path))
         self._init_schema()
 

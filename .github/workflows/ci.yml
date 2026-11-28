@@ -27,25 +27,8 @@ jobs:
           PYTHONPATH: .
         run: python -B -m unittest discover -s tests -v
 
-      - name: Verify zero hardcoded personal paths or internal labels
-        shell: bash
-        run: |
-          if grep -rn "/Users/" tokenblame/ README.md pyproject.toml; then
-            echo "Found hardcoded macOS user path!"
-            exit 1
-          fi
-          if grep -rn "Research OS" tokenblame/ README.md; then
-            echo "Found internal label!"
-            exit 1
-          fi
-
-      - name: Verify no owner-only names in package defaults
-        shell: bash
-        run: |
-          if grep -rnE 'warmlogic|research-workbench|Resonance|Orca|ORCA_|"lanes", *"code"' tokenblame/; then
-            echo "Found owner-only name in package source (move it to env config; see docs/OWNER_CONFIG.md)"
-            exit 1
-          fi
+      - name: Verify no personal paths or owner-only names in any tracked file (case-insensitive)
+        run: python tests/owner_scan.py
 
       - name: Clean-HOME package install & zero-config E2E smoke test
         shell: bash

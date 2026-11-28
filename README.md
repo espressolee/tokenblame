@@ -21,7 +21,6 @@ Token accounting, commit attribution, and code survival each have strong existin
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
-> - **Pre-Indexed Query Latency (`3.5ms`):** Refers specifically to filtered `tokenblame summary` reads against an already-built `observatory.sqlite`, not cold full-history harvesting or `git blame` scans.
 > - **Diagnostic Signals ≠ Causal Proof:** `FAILURE_LOOP` (nonzero exit/error streaks), `ITERATION_LOOP` (zero-error verification repeats), uncommitted high-burn sessions, and line retention are investigative signals — not automatic proofs of wasted effort, code correctness, or causal ROI.
 
 ---
@@ -55,7 +54,7 @@ tokenblame build --shareable
 tokenblame open
 tokenblame open --shareable
 
-# Sub-10ms filtered queries powered by indexed observatory.sqlite:
+# Filtered queries read the indexed observatory.sqlite (no re-harvest):
 tokenblame summary --days 7
 tokenblame summary --days 30 --lane my-repo --json
 
@@ -133,6 +132,12 @@ To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2
 ## Closing the Loop: Pre-Merge Verification
 
 TokenBlame measures **post-hoc** token burn, retry loops, and 30-day patch survival. To **prevent** AI test shortcuts, tautological assertions, and surviving mutants *before* code merges on GitHub PRs, check out **[NoCheat Merge Gate](https://github.com/espressolee/nocheat-action)** — a deterministic, zero-LLM CI verification gate (`Apache-2.0`).
+
+---
+
+### Optional plugin: NoCheat verdict summary (off by default)
+
+If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.jsonl` in the TokenBlame data directory, set `TOKENBLAME_NOCHEAT=1` before `tokenblame build` to add a read-only PASS/BLOCK/ABSTAIN summary to the report. Without that variable the file is never read and no NoCheat section is shown. See `docs/OWNER_CONFIG.md`.
 
 ---
 

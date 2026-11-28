@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 
+from tokenblame.fsutil import open_private_file
 from tokenblame.schema import SessionRecord
 
 
@@ -18,7 +19,8 @@ def write_observatory_store(
     outcomes: list[dict[str, Any]],
 ) -> None:
     """Persist normalized indexed fact tables in a single fast SQLite transaction."""
-    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Create/verify the file 0600 BEFORE sqlite touches it; a symlink/hardlink is refused.
+    os.close(open_private_file(db_path, os.O_RDWR))
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA journal_mode=WAL")

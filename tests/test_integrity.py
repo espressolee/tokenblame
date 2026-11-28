@@ -135,8 +135,10 @@ class TestNoOwnerOnlyDefaults(unittest.TestCase):
         hits = []
         for p in sorted(PKG.glob("*.py")):
             for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                if p.name == "provenance.py" and "orca_pane_key" in line:
+                    continue  # read-only legacy ledger field; same allowlist as tests/owner_scan.py
                 for pat in self.BANNED:
-                    if re.search(pat, line):
+                    if re.search(pat, line, re.IGNORECASE):
                         hits.append(f"{p.name}:{n}: {pat}")
         self.assertEqual(hits, [])
 

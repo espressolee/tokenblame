@@ -1,0 +1,53 @@
+"""Owner-only file helpers: refuse symlinked parents/files, hardlinks and special files."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import stat
+
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create `path` (0700) if needed; raise OSError if it is a symlink or not a directory."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"refusing symlinked or non-directory parent: {path}")
+    dfd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC)
+    try:
+        os.fchmod(dfd, 0o700)
+    finally:
+        os.close(dfd)
+
+
+def open_private_file(path: Path, flags: int = os.O_RDWR) -> int:
+    """Open/create a regular 0600 file (single link, no symlink at any level of the last two
+    components) and return the fd. Raises OSError on anything else."""
+    path = Path(path)
+    ensure_private_dir(path.parent)
+    fd = os.open(str(path), flags | os.O_CREAT | _NOFOLLOW | _NONBLOCK | _CLOEXEC, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise OSError(f"refusing non-regular or multiply-linked file: {path}")
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def same_file_as_name(fd: int, path: Path) -> bool:
+    """True if `path` still names the file open as `fd` (and it has exactly one link)."""
+    try:
+        a = os.fstat(fd)
+        b = os.lstat(str(path))
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(b.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) and a.st_nlink == 1
+    )
