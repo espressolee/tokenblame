@@ -59,7 +59,12 @@ MODEL_RATE_CARD_PER_1M: dict[str, tuple[float, float, float, float, str]] = {
     "gemini-3-pro-preview": (2.00, 2.00, 0.20, 12.00, "official_snapshot"),
     "gemini-3.1-pro": (2.00, 2.00, 0.20, 12.00, "official_snapshot"),
     "gemini-3-flash-preview": (0.50, 0.50, 0.05, 3.00, "official_snapshot"),
-    "gemini-2.5-flash": (0.15, 0.15, 0.015, 0.60, "official_snapshot"),
+    # v2.2.4 (audit B1): Standard paid *text* tier from the staged Google AI Studio pricing capture
+    # (https://aistudio.google.com/docs/pricing#gemini-2.5-flash, captured 2026-12-01): $0.30 in /
+    # $2.50 out / $0.03 cached read per 1M. Audio ($1.00 in, $0.10 cached) is not modelled, Batch and
+    # Free tiers were not opened, and there is no per-request date/route, so this is an explicit
+    # assumption, not an `official_snapshot`.
+    "gemini-2.5-flash": (0.30, 0.30, 0.03, 2.50, "standard_text_assumed"),
 }
 
 _ANTHROPIC_FAST_ELIGIBLE = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"})

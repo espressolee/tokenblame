@@ -1,6 +1,6 @@
 # TokenBlame Roadmap (DRAFT, 2026-11-28)
 
-Package `tokenblame`, version `2.2.2` (matches `pyproject.toml`). Command: `tokenblame`.
+Package `tokenblame`, version per `pyproject.toml` (checked against `__version__` by `tests/test_integrity.py`). Command: `tokenblame`.
 This file is the single canonical roadmap. The private `ai-worklog-observatory` repository is a personal fork and is not a second source of truth.
 
 Status words used below: **verified-here** = a test or script in this repository reproduces it and was run;
@@ -10,13 +10,14 @@ Items 1 (partly), 2, 3 and 5 are verified-here on 2026-11-29 (`python3.14`, temp
 ## What the product is (and is not)
 - Local, offline CLI that joins agent transcripts (Claude Code, Codex CLI, Gemini CLI, Antigravity) with local Git history, without writing into the repositories it reads.
 - It links a **session** to a set of commits. It does not split tokens per commit. "Tokens attributed to a commit" is not defined.
-- Attribution tiers, strongest first: `EXACT_HOOK_OID` (hook receipt with a matching session id) → `GIT_SHA_META` (a SHA found in transcript metadata) → `TIME_WINDOW_HEURISTIC` (a commit within `[-2h, +12h]` of the session start). A heuristic is never reported as verified.
+- Attribution tiers, strongest first: `EXACT_HOOK_OID` (hook receipt whose original full OID is among the scanned commits, with a matching session id; a rewritten commit is not matched) → `GIT_SHA_META` (a SHA found in transcript metadata) → `TIME_WINDOW_HEURISTIC` (a commit within `[-2h, +12h]` of the session start). A time-window or SHA-meta link is not labelled `VERIFIED_OUTCOME`; the one exception is `EPISODE_DAY_MATCH` (see the limits below).
 
 ## Known limits (stated up front)
 - Session → commit by time window can link a commit that a human made hours later. It was labelled `VERIFIED_OUTCOME` (reproduced 2026-11-29: `TestStageSeparation`); it is now `WINDOW_OUTCOME`. The link itself is still a time guess.
 - `EPISODE_DAY_MATCH` (a same-day outcome episode, no commit evidence) still maps to `VERIFIED_OUTCOME` for compatibility with the existing test; owner choice whether to rename it.
 - Receipts written by the old recorder (no `oid_source`) no longer count as `EXACT`, so ledgers written before this change lose their `EXACT` links until rewritten by the new recorder.
-- Line survival is sampled (first 30 commits, 18 most-edited files), ignores renames, and is not a validated measure (claimed).
+- Line survival is sampled (at most 30 repositories, 30 commits per repository per horizon, 18 most-edited paths per historical snapshot), ignores renames, and is not a validated measure (claimed). Since v2.2.4 the cohort and HEAD cards report measured/eligible commits, path coverage, exclusions by reason, unobserved lines/paths and whether the squash text-match fallback contributed (`tests/test_v224_repair.py`).
+- Pricing is a static per-model table without per-request date, service tier or modality. `gemini-2.5-flash` is the Standard text rate (tag `standard_text_assumed`); Batch, Free, audio and the 2026-12-01 routing change are not modelled (audit B2 stays open).
 - Speed and scale numbers from the earlier private roadmap have no script in this repository; they were removed and are not repeated here.
 
 ## Order of work (each line starts only after the previous one is finished)

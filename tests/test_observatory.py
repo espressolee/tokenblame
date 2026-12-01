@@ -411,7 +411,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
         self.assertEqual(s_b.linked_oids, [])
         self.assertEqual(ir["totals"]["causality_breakdown"]["EXACT_HOOK_OID"], 1)
 
-    def test_rebase_preserves_1to1_hook_attribution(self):
+    def test_rebase_does_not_promote_rewritten_oid_to_exact(self):
         repo_root = "/Users/me/projects/rebase-repo"
         author_ep = 1795665000.0
         old_oid = "1" * 40
@@ -445,9 +445,10 @@ class TestObservatoryAdversarial(unittest.TestCase):
             repo_map={repo_root: ("Projects", "rebase-repo")},
             harvest_stats={}, provenance_records=prov, discover_repos=False,
         )
-        self.assertEqual(s.causality_tier, "EXACT_HOOK_OID")
-        self.assertEqual(s.linked_oids, [new_oid])
-        self.assertEqual(s.attribution, "VERIFIED_OUTCOME")
+        # v2.2.4 (audit A2): the receipt's original OID is absent, so a rewritten commit with equal
+        # author epoch + subject is never EXACT. The independent time-window tier may still link it.
+        self.assertNotEqual(s.causality_tier, "EXACT_HOOK_OID")
+        self.assertEqual(s.causality_tier, "TIME_WINDOW_HEURISTIC")
 
     def test_failed_git_commit_does_not_claim_stale_head(self):
         import os

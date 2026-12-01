@@ -289,6 +289,30 @@ def scan_repo_reverts(
     return reverted_map
 
 
+_COVERAGE_INT_KEYS = (
+    "eligible_commits", "selected_commits", "measured_commits",
+    "changed_paths", "eligible_paths", "selected_paths", "measured_paths", "unobserved_paths",
+    "fallback_commits",
+)
+_EXCLUSION_KEYS = ("extension", "size", "cap")
+
+
+def _empty_coverage() -> dict[str, Any]:
+    """Coverage counters shared by the HEAD-instance and per-horizon cohort results."""
+    cov: dict[str, Any] = {k: 0 for k in _COVERAGE_INT_KEYS}
+    cov["excluded_paths"] = {k: 0 for k in _EXCLUSION_KEYS}
+    return cov
+
+
+def _merge_coverage(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    """Add `src` coverage counters into `dst` (missing keys in legacy dicts count as 0)."""
+    for k in _COVERAGE_INT_KEYS:
+        dst[k] = int(dst.get(k) or 0) + int(src.get(k) or 0)
+    ex = dst.setdefault("excluded_paths", {k: 0 for k in _EXCLUSION_KEYS})
+    for k in _EXCLUSION_KEYS:
+        ex[k] = int(ex.get(k) or 0) + int((src.get("excluded_paths") or {}).get(k) or 0)
+
+
 def measure_30d_line_survival(
     repo_root: str,
     candidate_oids: list[str],
@@ -311,12 +335,16 @@ def measure_30d_line_survival(
         "denominator_unknown": False,
         "per_oid": {},
         "squash_fallback_oids": [],
+        **_empty_coverage(),
     }
     if not candidate_oids or not os.path.isdir(repo_root):
         return empty
 
-    sampled_oids = list(dict.fromkeys(candidate_oids))[:max_commits]
+    unique_oids = list(dict.fromkeys(candidate_oids))
+    sampled_oids = unique_oids[:max_commits]
     oid_set = set(sampled_oids)
+    empty["eligible_commits"] = len(unique_oids)
+    empty["selected_commits"] = len(sampled_oids)
 
     resolved_snap = _resolve_ref_oid(repo_root, snapshot_oid)
     if not resolved_snap:
@@ -355,6 +383,7 @@ def measure_30d_line_survival(
 
     # Map file -> {oid: added_lines}
     file_oid_added: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    ext_excluded: set[str] = set()
     cur_oid = ""
     for line in ns.stdout.splitlines():
         if line.startswith("COMMIT:"):
@@ -372,10 +401,16 @@ def measure_30d_line_survival(
         if added_n <= 0:
             continue
         rel_path = parts[2].strip()
-        if not rel_path or Path(rel_path).suffix.lower() in _SKIP_SURVIVAL_EXTS:
+        if not rel_path:
+            continue
+        if Path(rel_path).suffix.lower() in _SKIP_SURVIVAL_EXTS:
+            ext_excluded.add(rel_path)
             continue
         file_oid_added[rel_path][cur_oid] += added_n
 
+    empty["excluded_paths"] = {"extension": len(ext_excluded), "size": 0, "cap": 0}
+    # every path that gained lines in the sampled commits (before any exclusion)
+    empty["changed_paths"] = len(file_oid_added) + len(ext_excluded)
     if not file_oid_added:
         empty["snapshot_oid"] = resolved_snap
         return empty
@@ -390,9 +425,11 @@ def measure_30d_line_survival(
         return empty
 
     eligible_files: list[tuple[int, int, str, bool]] = []
+    size_excluded = 0
     for rel_p, oid_counts in file_oid_added.items():
         if rel_p in blob_sizes:
             if blob_sizes[rel_p] > 262_144:
+                size_excluded += 1
                 continue
             eligible_files.append((len(oid_counts), sum(oid_counts.values()), rel_p, True))
         else:
@@ -401,6 +438,8 @@ def measure_30d_line_survival(
 
     eligible_files.sort(key=lambda x: (x[0], x[1]), reverse=True)
     selected = eligible_files[:max_files]
+    empty["excluded_paths"]["size"] = size_excluded
+    empty["excluded_paths"]["cap"] = max(0, len(eligible_files) - len(selected))
 
     per_oid: dict[str, dict[str, int]] = defaultdict(lambda: {"added": 0, "surviving": 0})
     ancestor_cache: dict[str, bool] = {}
@@ -494,6 +533,17 @@ def measure_30d_line_survival(
     tot_added = sum(v["added"] for v in per_oid.values())
     tot_surv = sum(v["surviving"] for v in per_oid.values())
     return {
+        "eligible_commits": len(unique_oids),
+        "selected_commits": len(sampled_oids),
+        # a measured commit has >=1 observed added line in the sampled denominator
+        "measured_commits": sum(1 for v in per_oid.values() if v["added"] > 0),
+        "changed_paths": empty["changed_paths"],
+        "eligible_paths": len(eligible_files),
+        "selected_paths": len(selected),
+        "measured_paths": len(selected) - len(unobserved_files),
+        "unobserved_paths": len(unobserved_files),
+        "excluded_paths": dict(empty["excluded_paths"]),
+        "fallback_commits": len(squash_fallback_oids),
         "snapshot_oid": resolved_snap,
         "added_lines": tot_added,
         "surviving_lines": tot_surv,
@@ -541,6 +591,9 @@ def measure_cohort_line_survival(
                 "unobserved_commits": 0,
                 "snapshots_evaluated": [],
                 "retention_pct": None,
+                **_empty_coverage(),
+                "fallback_used": False,
+                "coverage_schema": "v2",
             }
         return out
 
@@ -562,6 +615,9 @@ def measure_cohort_line_survival(
         unobs_lines = 0
         unobs_commits = 0
         by_snapshot: dict[str, list[str]] = defaultdict(list)
+        cov = _empty_coverage()
+        cov["eligible_commits"] = len(matured_pairs)
+        cov["selected_commits"] = len(matured_pairs[:max_commits])
 
         for oid, ep in matured_pairs[:max_commits]:
             target_ep = int(ep + min_age)
@@ -583,8 +639,17 @@ def measure_cohort_line_survival(
             surv_n += int(res.get("surviving_lines") or 0)
             unobs_lines += int(res.get("unobserved_lines") or 0)
             unobs_commits += int(res.get("unobserved_commits") or 0)
+            # path totals are path-snapshot observations (one per path per evaluated snapshot)
+            for k in ("measured_commits", "changed_paths", "eligible_paths", "selected_paths", "measured_paths",
+                      "unobserved_paths", "fallback_commits"):
+                cov[k] += int(res.get(k) or 0)
+            for k in _EXCLUSION_KEYS:
+                cov["excluded_paths"][k] += int((res.get("excluded_paths") or {}).get(k) or 0)
 
         out[f"t{h}d"] = {
+            **cov,
+            "fallback_used": cov["fallback_commits"] > 0,
+            "coverage_schema": "v2",
             "horizon_days": h,
             "ref": ref,
             "tip_oid": tip_oid,

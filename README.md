@@ -1,7 +1,7 @@
-# TokenBlame (`v2.2.3`)
+# TokenBlame (`v2.2.4`)
 
 **Don't just count AI coding tokens — blame them.**  
-*Zero-config, 100% offline multi-agent token ledger with out-of-repo Git commit provenance, fixed-horizon (`t+30/60/90d`) & Squash-Merge-resilient line retention, and exit-code-aware burn forensics.*
+*Zero-config, 100% offline multi-agent token ledger with out-of-repo Git commit provenance, sampled fixed-horizon (`t+30/60/90d`) line retention with disclosed coverage, and exit-code-aware burn forensics.*
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
 
@@ -17,10 +17,11 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v2.2.3`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, HEAD retention & matured cohorts (`notYet` separated)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v2.2.4`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
+> - **Sampled, with disclosed coverage:** retention is computed on a sample, not on every matured commit. At most 30 repositories, 30 commits per repository per horizon and 18 paths per historical snapshot are measured; binary/no-added-line files, some extensions and files over 262,144 bytes are excluded. Each cohort carries `eligible_commits`, `selected_commits`, `measured_commits`, `changed_paths` / `eligible_paths` / `selected_paths` / `measured_paths`, exclusions by reason, `unobserved_lines` / `unobserved_paths` and `fallback_used` (squash text-match fallback). The card prints measured/eligible commits and the line numerator/denominator; a rate with no observed lines is shown as unavailable, never as a percentage.
 > - **Diagnostic Signals ≠ Causal Proof:** `FAILURE_LOOP` (nonzero exit/error streaks), `ITERATION_LOOP` (zero-error verification repeats), uncommitted high-burn sessions, and line retention are investigative signals — not automatic proofs of wasted effort, code correctness, or causal ROI.
 
 ---
@@ -61,7 +62,8 @@ tokenblame summary --days 30 --lane my-repo --json
 # Check environment, detected agent logs, timezone, and hook status:
 tokenblame doctor
 
-# One-click 1:1 provenance hook setup (with automatic backup & --uninstall):
+# One-click provenance hook setup for Claude Code and Gemini CLI only (Codex and Antigravity are not auto-installed;
+# automatic backup & --uninstall):
 tokenblame init
 tokenblame init --dry-run
 tokenblame init --uninstall
@@ -79,7 +81,7 @@ By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `
 
 ## Optional 1:1 Commit Provenance Hook (`record-hook`)
 
-To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2h, +12h]`) to deterministic **1:1 `EXACT_HOOK_OID`** attribution without adding files, trailers, or git notes to your repositories:
+To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2h, +12h]`) to **`EXACT_HOOK_OID`** attribution without adding files, trailers, or git notes to your repositories. A receipt counts as exact only when its original full commit OID is present among the scanned commits and its session ID matches a harvested session; a commit that was rewritten after the receipt (rebase, amend) is **not** matched by author time or subject and falls back to the lower tiers. Exactness is per session (one cost row per session), not per commit:
 
 ### Claude Code (`~/.claude/settings.json`)
 ```json
@@ -124,8 +126,8 @@ To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2
 ## Epistemic Integrity Guarantees
 
 - **Strict Fidelity Separation:** Unexposed IDE transcripts or legacy unbucketed SQLite threads are never blended into exact 4-bucket totals; estimated byte-volume side ledgers (`ESTIMATED_TRANSCRIPT`) are reported separately.
-- **Honest API-Equivalent Pricing:** Uses pinned official token rates (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals.
-- **Transparent Causality Tiers:** Separately badges `1:1 HOOK`, `SHA_META`, `WINDOW_HEURISTIC`, and `DAY_EPISODE` links so attribution strength is never overstated.
+- **Honest API-Equivalent Pricing:** Uses a pinned rate table (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals. Rates are a static per-model snapshot with no per-request date, service-tier or modality. `gemini-2.5-flash` uses the Standard *text* rates from the 2026-12-01 Google AI Studio capture and is tagged `standard_text_assumed`, not `official`; audio, Batch and Free-tier usage, and Google's 2026-12-01 automatic routing to another model, are not modelled.
+- **Transparent Causality Tiers:** Separately badges `1:1 HOOK` (receipt OID matched an existing commit and session ID), `SHA_META`, `WINDOW_HEURISTIC`, and `DAY_EPISODE` links. `DAY_EPISODE` has no commit evidence and still maps to the `VERIFIED_OUTCOME` attribution label for compatibility.
 
 ---
 

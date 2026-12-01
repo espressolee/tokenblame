@@ -21,6 +21,8 @@ from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_fr
 from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
 from tokenblame.survival import (
     REVERT_SUBJ_RE,
+    _empty_coverage,
+    _merge_coverage,
     measure_30d_line_survival,
     measure_cohort_line_survival,
     scan_repo_reverts,
@@ -605,7 +607,6 @@ def build_observatory_ir(
     # Index commits by OID prefix, repo-scoped prefix, rebase signature, and sorted epoch
     commits_by_prefix: dict[str, str] = {}
     commits_by_repo_prefix: dict[tuple[str, str], str] = {}
-    commits_by_rebase_sig: dict[tuple[str, int, str], list[str]] = {}
     repo_epoch_index: dict[str, tuple[list[float], list[str]]] = {}
     tmp_by_repo: dict[str, list[tuple[float, str]]] = {}
 
@@ -620,8 +621,6 @@ def build_observatory_ir(
                 commits_by_repo_prefix[(rroot, pref)] = oid
         if rroot and ep_sec > 0:
             tmp_by_repo.setdefault(rroot, []).append((ep_sec, oid))
-            subj_sha = hashlib.sha256(str(c.get("subject") or "").encode("utf-8", errors="replace")).hexdigest()
-            commits_by_rebase_sig.setdefault((rroot, int(ep_sec), subj_sha), []).append(oid)
 
     for rroot, pairs in tmp_by_repo.items():
         pairs.sort(key=lambda x: x[0])
@@ -658,14 +657,12 @@ def build_observatory_ir(
         # with no `oid_source` (older ledgers) or a recency guess are never exact evidence.
         if not raw_oid or pr.get("ambiguous") is True or oid_src != "stdout_oid":
             continue
-        matched_oids: list[str] = []
-        if raw_oid in commits_by_oid:
-            matched_oids = [raw_oid]
-        elif pr_repo and pr.get("author_epoch") and pr.get("subject_sha256"):
-            sig = (pr_repo, int(pr["author_epoch"]), str(pr["subject_sha256"]))
-            matched_oids = list(commits_by_rebase_sig.get(sig, []))
-        if not matched_oids:
+        # v2.2.4: only the ORIGINAL full OID present among collected commits is exact. A rewritten
+        # commit (rebase/amend) that merely shares author epoch + subject is NOT evidence of the same
+        # change (audit A2-A4), so it is left to the lower, independent tiers.
+        if raw_oid not in commits_by_oid:
             continue
+        matched_oids: list[str] = [raw_oid]
 
         # Exact hook attribution requires a direct session_id match; unmatched receipts
         # fall through to TIME_WINDOW_HEURISTIC rather than claiming EXACT_HOOK_OID.
@@ -899,10 +896,15 @@ def build_observatory_ir(
             "added_lines": 0,
             "surviving_lines": 0,
             "unobserved_lines": 0,
+            "unobserved_commits": 0,
             "retention_pct": None,
+            **_empty_coverage(),
+            "fallback_used": False,
+            "repos_measured": 0,
         }
         for h in (30, 60, 90)
     }
+    head_cov: dict[str, Any] = _empty_coverage()
 
     if eff_survival and all_repos:
         commits_grouped_by_repo: dict[str, list[dict[str, Any]]] = {}
@@ -940,7 +942,8 @@ def build_observatory_ir(
                 ref_key = _repo_cache_key(rroot, head_oid, _worktree_heads(rroot))
                 surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
-                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v2":
+                # historical_v3 adds coverage counters; older cached entries are recomputed, not guessed
+                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v3":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
                     lsurv = (
                         measure_30d_line_survival(rroot, recent_ai, snapshot_oid=head_oid)
@@ -950,7 +953,7 @@ def build_observatory_ir(
                     cohorts_r = measure_cohort_line_survival(
                         rroot, all_ai_repo, as_of_epoch=eff_as_of_ep, ref=head_oid
                     )
-                    cached_surv = {"cohort_schema": "historical_v2", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
+                    cached_surv = {"cohort_schema": "historical_v3", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
                         scache.put_repo_survival(rroot, surv_cache_key, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
@@ -963,8 +966,13 @@ def build_observatory_ir(
                 sampled_30d_added += r_add
                 sampled_30d_surviving += r_surv
                 sampled_30d_unobserved += r_unobs
+                _merge_coverage(head_cov, ls)
                 for ck, cv in (cached_surv.get("cohorts") or {}).items():
                     if ck in cohort_agg and isinstance(cv, dict):
+                        _merge_coverage(cohort_agg[ck], cv)
+                        cohort_agg[ck]["unobserved_commits"] += int(cv.get("unobserved_commits") or 0)
+                        if int(cv.get("added_lines") or 0) > 0:
+                            cohort_agg[ck]["repos_measured"] += 1
                         cohort_agg[ck]["matured_commits"] += int(cv.get("matured_commits") or 0)
                         cohort_agg[ck]["not_yet_commits"] += int(cv.get("not_yet_commits") or 0)
                         cohort_agg[ck]["added_lines"] += int(cv.get("added_lines") or 0)
@@ -991,6 +999,7 @@ def build_observatory_ir(
             s.outcome_durability = "ACTIVE"
 
     for ck, cv in cohort_agg.items():
+        cv["fallback_used"] = cv["fallback_commits"] > 0
         if cv["added_lines"] > 0:
             cv["retention_pct"] = round(100.0 * cv["surviving_lines"] / cv["added_lines"], 2)
 
@@ -1005,6 +1014,7 @@ def build_observatory_ir(
         "sampled_30d_surviving_lines": sampled_30d_surviving,
         "sampled_30d_unobserved_lines": sampled_30d_unobserved,
         "line_survival_30d_pct": round(100.0 * sampled_30d_surviving / sampled_30d_added, 2) if sampled_30d_added > 0 else None,
+        "sampled_30d_coverage": {**head_cov, "fallback_used": head_cov["fallback_commits"] > 0},
         "line_retention_metric_scope": "current_head_retention_of_recent_30d_commits",
         "cohorts": cohort_agg,
     }

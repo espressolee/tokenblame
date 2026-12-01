@@ -249,6 +249,7 @@ def _pricing_badge(src: str) -> str:
     cls_map = {
         "official_snapshot": ("ok", "official"),
         "official_fast_mode": ("warn", "fast 2x"),
+        "standard_text_assumed": ("commit", "std-text assumed"),
         "verified_sol_alias": ("commit", "sol-alias"),
         "sol_tier_alias": ("commit", "sol-tier"),
         "astra_tier_alias": ("commit", "astra-tier"),
@@ -550,16 +551,49 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     cohorts = dur.get("cohorts") or {}
     t30 = cohorts.get("t30d") or {}
     line_surv = dur.get("line_survival_30d_pct")
+    def _cov_txt(c: dict[str, Any], unit: str) -> str:
+        """Compact sampled-coverage detail; legacy dicts without counters say so instead of guessing."""
+        if "selected_commits" not in c:
+            return "coverage unknown (legacy cache)"
+        ex = c.get("excluded_paths") or {}
+        parts = [
+            f"{int(c.get('measured_commits') or 0)}/{int(c.get('eligible_commits') or 0)} {unit} measured",
+            f"{int(c.get('measured_paths') or 0)}/{int(c.get('selected_paths') or 0)} selected paths measured "
+            f"(of {int(c.get('changed_paths') or 0)} changed)",
+        ]
+        ex_n = sum(int(ex.get(k) or 0) for k in ("extension", "size", "cap"))
+        if ex_n:
+            parts.append(
+                f"{ex_n} paths excluded (ext {int(ex.get('extension') or 0)}, size {int(ex.get('size') or 0)}, cap {int(ex.get('cap') or 0)})"
+            )
+        if int(c.get("unobserved_lines") or 0):
+            parts.append(f"{int(c['unobserved_lines'])} lines unobserved")
+        if int(c.get("unobserved_paths") or 0):
+            parts.append(f"{int(c['unobserved_paths'])} paths unobserved")
+        if c.get("fallback_used"):
+            parts.append(f"squash-fallback used ({int(c.get('fallback_commits') or 0)} commits)")
+        return ", ".join(parts)
+
+    head_cov_d = {**(dur.get("sampled_30d_coverage") or {}), "unobserved_lines": dur.get("sampled_30d_unobserved_lines") or 0}
     if t30.get("retention_pct") is not None:
-        unobs_c = int(t30.get("unobserved_lines") or 0)
-        unobs_s = f", {unobs_c} unobserved" if unobs_c else ""
         line_surv_txt = (
-            f"t+30d snapshot: {t30['retention_pct']}% ({t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet{unobs_s})"
+            f"t+30d snapshot: {t30['retention_pct']}% "
+            f"({int(t30.get('surviving_lines') or 0)}/{int(t30.get('added_lines') or 0)} sampled lines; "
+            f"{t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet; "
+            f"{_cov_txt({**t30}, 'matured commits')})"
         )
     elif line_surv is not None:
         ny = int(t30.get("not_yet_commits") or 0)
         ny_s = f" · {ny} notYet" if ny else ""
-        line_surv_txt = f"{line_surv}% HEAD line retention (recent 30d commits{ny_s})"
+        line_surv_txt = (
+            f"{line_surv}% HEAD line retention ({int(dur.get('sampled_30d_surviving_lines') or 0)}/"
+            f"{int(dur.get('sampled_30d_added_lines') or 0)} sampled lines; recent 30d commits{ny_s}; "
+            f"{_cov_txt(head_cov_d, 'recent commits')})"
+        )
+    elif int(t30.get("unobserved_lines") or 0) or int(dur.get("sampled_30d_unobserved_lines") or 0):
+        line_surv_txt = (
+            f"line retention unavailable (0 observed lines; {_cov_txt(t30 if int(t30.get('unobserved_lines') or 0) else head_cov_d, 'commits')})"
+        )
     else:
         line_surv_txt = "HEAD revert check"
     eyebrow_txt = (
