@@ -8,6 +8,8 @@ recorded in the lane's REPORT_CODEX.md; tests that already passed there are reco
 from __future__ import annotations
 
 import datetime as dt
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
 from unittest import mock
 
@@ -464,9 +467,19 @@ class TestOneNameOneVersion(unittest.TestCase):
         import tokenblame
 
         root = Path(__file__).resolve().parent.parent
-        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', (root / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertIsNotNone(m)
-        self.assertEqual(tokenblame.__version__, m.group(1))
+        with (root / "pyproject.toml").open("rb") as config:
+            version = tomllib.load(config)["project"]["version"]
+        self.assertEqual(tokenblame.__version__, version)
+
+    def test_cli_version_matches_package(self):
+        import tokenblame
+        from tokenblame.cli import main
+
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exit_info:
+            main(["--version"])
+        self.assertEqual(exit_info.exception.code, 0)
+        self.assertEqual(output.getvalue(), f"{tokenblame.__version__}\n")
 
 
 class TestStageCounts(unittest.TestCase):

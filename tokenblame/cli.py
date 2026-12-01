@@ -13,6 +13,7 @@ import sys
 from typing import Optional
 from urllib.parse import quote
 
+from tokenblame import __version__
 from tokenblame.config import env_path
 from tokenblame.harvesters import harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
@@ -539,6 +540,7 @@ def record_hook_command(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tokenblame")
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
     sub = parser.add_subparsers(dest="cmd", required=False)
 
