@@ -79,7 +79,7 @@ def load_workspace_context(workspace_dir: Optional[Path]) -> dict[str, Any]:
     """Read optional workspace-manager worktree history and task metadata (read-only).
 
     Off unless `TOKENBLAME_WORKTREE_HISTORY_FILE` / `TOKENBLAME_TASK_DB_FILE` name a file in
-    the workspace directory (see docs/OWNER_CONFIG.md).
+    the workspace directory.
     """
     ctx: dict[str, Any] = {"worktree_paths": [], "task_count": 0, "task_ids": []}
     if not workspace_dir or not workspace_dir.exists():

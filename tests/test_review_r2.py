@@ -610,8 +610,8 @@ class TestOwnerDecisions(unittest.TestCase):
                 self.assertEqual(cli.nocheat_verdicts_for(out), [])
             with mock.patch.dict(os.environ, {"TOKENBLAME_NOCHEAT": "1"}):
                 self.assertEqual(len(cli.nocheat_verdicts_for(out)), 1)
-        for name in ("README.md", "docs/OWNER_CONFIG.md"):
-            self.assertIn("TOKENBLAME_NOCHEAT", (self.ROOT / name).read_text(encoding="utf-8"), name)
+        readme = (self.ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("TOKENBLAME_NOCHEAT", readme)
 
 
 if __name__ == "__main__":

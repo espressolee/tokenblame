@@ -139,7 +139,7 @@ TokenBlame measures **post-hoc** token burn, retry loops, and 30-day patch survi
 
 ### Optional plugin: NoCheat verdict summary (off by default)
 
-If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.jsonl` in the TokenBlame data directory, set `TOKENBLAME_NOCHEAT=1` before `tokenblame build` to add a read-only PASS/BLOCK/ABSTAIN summary to the report. Without that variable the file is never read and no NoCheat section is shown. See `docs/OWNER_CONFIG.md`.
+If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.jsonl` in the TokenBlame data directory, set `TOKENBLAME_NOCHEAT=1` before `tokenblame build` to add a read-only PASS/BLOCK/ABSTAIN summary to the report. Without that variable the file is never read and no NoCheat section is shown.
 
 ---
 
