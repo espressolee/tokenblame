@@ -1,13 +1,15 @@
 # TokenBlame (`v2.2.5`)
 
-**Don't just count AI coding tokens — blame them.**  
-*Zero-config, 100% offline multi-agent token ledger with out-of-repo Git commit provenance, sampled fixed-horizon (`t+30/60/90d`) line retention with disclosed coverage, and exit-code-aware burn forensics.*
+**What's the estimated cost of your AI coding, and how much code is still there 30, 60, and 90 days after it's committed?**\
+*TokenBlame estimates cost at API rates and samples commits to show how many added lines remain at each interval. It also shows how many commits it measured out of those eligible.*
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
 
 **TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
 
 ### How TokenBlame Fits Alongside Existing Tools
+
+*Zero-config, 100% offline multi-agent token ledger with out-of-repo Git commit provenance, sampled fixed-horizon (`t+30/60/90d`) line retention with disclosed coverage, and exit-code-aware burn forensics.*
 
 Token accounting, commit attribution, and code survival each have strong existing tools (`ccusage`, `Tokscale`, `Git AI`, `Entire`, `survived`). TokenBlame's design choice is combining **zero repo mutation**, **zero third-party runtime dependencies (Python 3.11+ stdlib)**, **local SQLite retention archiving**, and **strict fidelity separation** in one offline personal workflow:
 
