@@ -1,7 +1,7 @@
 # TokenBlame Roadmap (DRAFT, 2026-11-28)
 
 Package `tokenblame`, version per `pyproject.toml` (checked against `__version__` by `tests/test_integrity.py`). Command: `tokenblame`.
-This file is the single canonical roadmap. The private `ai-worklog-observatory` repository is a personal fork and is not a second source of truth.
+This file is the single canonical roadmap. The private observability repository is a personal fork.
 
 Status words used below: **verified-here** = a test or script in this repository reproduces it and was run;
 **claimed** = stated by an earlier document, not reproduced in this repository; **open** = not started.

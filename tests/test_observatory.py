@@ -150,7 +150,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
     def test_trap5_linked_worktree_and_deleted_orca_worktree_resolution(self):
         repo_map = {
             "/Users/me/projects/nocheat-merge-gate": ("nocheat", "nocheat-merge-gate"),
-            "/Users/me/projects/research-workbench": ("Programme", "research-workbench"),
+            "/Users/me/projects/sample-service": ("Programme", "sample-service"),
         }
         # Deleted Claude linked worktree path
         r1, l1, n1 = resolve_cwd_to_repo(
@@ -162,11 +162,11 @@ class TestObservatoryAdversarial(unittest.TestCase):
 
         # Deleted Orca workspace path
         r2, l2, n2 = resolve_cwd_to_repo(
-            "/Users/me/projects/orca-trial/home/orca/workspaces/research-workbench/amphipod",
+            "/Users/me/projects/sample-workspace/home/orca/workspaces/sample-service/amphipod",
             None,
             repo_map,
         )
-        self.assertEqual((r2, n2), ("/Users/me/projects/research-workbench", "research-workbench"))
+        self.assertEqual((r2, n2), ("/Users/me/projects/sample-service", "sample-service"))
 
         # Non-git coursework folder
         r3, l3, n3 = resolve_cwd_to_repo("/Users/me/Desktop/4학년 2학기", None, repo_map)
@@ -686,7 +686,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
             self.assertNotIn(oid1, [w["commit_oid"] for w in written])
 
     def test_episode_day_match_tier_pricing_coverage_and_cross_session_review(self):
-        repo_root = "/Users/me/projects/trajectory-wiki"
+        repo_root = "/Users/me/projects/sample-notes"
         now_ep = dt.datetime.fromisoformat("2026-11-15T12:00:00+09:00").timestamp()
         s_unpriced = SessionRecord(
             session_id="sess-ep-only", provider="claude", model="claude-fable-5-2",
@@ -696,7 +696,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
         )
         ep = {
             "episode_id": "ep-codex-rev", "day": "2026-11-15", "created_at": "2026-11-15T03:00:00Z",
-            "epoch_sec": now_ep, "line": "trajectory-wiki", "handoff_item": "H1",
+            "epoch_sec": now_ep, "line": "sample-notes", "handoff_item": "H1",
             "task": "Codex hostile review check", "model": "claude-opus-5-5",
             "oracle": "outside_review", "oracle_scope": "cross_session_review",
             "d3_burden": {}, "d3_reexplain": 0.0, "d3_corrections": 1.0,
@@ -704,7 +704,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
         }
         ir = build_observatory_ir(
             sessions=[s_unpriced], commits=[], episodes=[ep],
-            repo_map={repo_root: ("Projects", "trajectory-wiki")},
+            repo_map={repo_root: ("Projects", "sample-notes")},
             harvest_stats={}, discover_repos=False,
         )
         self.assertEqual(s_unpriced.attribution, "VERIFIED_OUTCOME")
