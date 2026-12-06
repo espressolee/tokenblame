@@ -77,6 +77,26 @@ By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `
 - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/tokenblame/`
 - **Override:** `TOKENBLAME_DIR=/path/to/dir`
 
+## Environment variables
+
+| Variable | Effect | Default when unset |
+| --- | --- | --- |
+| `TOKENBLAME_DIR` | Sets the data directory for the dashboard, ledger and cache. | Uses the platform data directory listed above. |
+| `TOKENBLAME_TZ` | Sets the IANA timezone used for reporting. `--tz` takes precedence. | Uses the system timezone, with UTC as a fallback if it is unavailable. |
+| `TOKENBLAME_OPEN_COMMAND` | Sets the command and arguments used to open the dashboard. TokenBlame appends the dashboard URL. | Uses the system browser. |
+| `TOKENBLAME_SCAN_ROOTS` | Adds Git discovery roots, separated by the platform's path-list separator. | Scans the default roots listed above. |
+| `TOKENBLAME_LANE_LABELS` | Adds or overrides discovery labels using a JSON object that maps scan-root directory names to labels. | Labels `projects` as `Projects` and uses the directory name for other scan roots. |
+| `TOKENBLAME_GWL_DIR` | Imports commit records and repository mappings from a Git worklog export directory. | Skips the worklog import. |
+| `TOKENBLAME_WL_ROOT` | Reads optional outcome episode records from a configured directory. | Skips episode loading. |
+| `TOKENBLAME_WB_ROOT` | Reads optional task handoff records from a configured directory. | Skips handoff loading. |
+| `TOKENBLAME_WORKSPACE_DIR` | Sets the directory used for optional worktree history and task metadata. Configure the corresponding filenames below to enable either input. | Skips workspace metadata loading. |
+| `TOKENBLAME_WORKTREE_HISTORY_FILE` | Reads worktree history from a JSON file named by its basename within the configured workspace directory. | Skips worktree history loading. |
+| `TOKENBLAME_TASK_DB_FILE` | Reads task IDs from a SQLite database named by its basename within the configured workspace directory. | Skips task database loading. |
+| `TOKENBLAME_PANE_ENV_KEYS` | Sets the comma-separated names of environment variables that can supply a pane ID to `record-hook`. The first nonempty value wins. | Records no pane ID. |
+| `TOKENBLAME_TERMINAL_ENV_KEYS` | Sets the comma-separated names of environment variables that can supply a terminal ID to `record-hook`. The first nonempty value wins. | Records no terminal ID. |
+| `TOKENBLAME_WORKTREE_ENV_KEYS` | Sets the comma-separated names of environment variables that can supply a worktree ID to `record-hook`. The first nonempty value wins. | Records no worktree ID. |
+| `TOKENBLAME_NOCHEAT` | Enables the read-only NoCheat verdict summary when set to `1`, `true`, `yes` or `on`. | Leaves the summary off and skips reading verdict receipts. |
+
 ---
 
 ## Optional 1:1 Commit Provenance Hook (`record-hook`)
@@ -139,7 +159,7 @@ TokenBlame measures **post-hoc** token burn, retry loops, and 30-day patch survi
 
 ### Optional plugin: NoCheat verdict summary (off by default)
 
-If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.jsonl` in the TokenBlame data directory, set `TOKENBLAME_NOCHEAT=1` before `tokenblame build` to add a read-only PASS/BLOCK/ABSTAIN summary to the report. Without that variable the file is never read and no NoCheat section is shown. See `docs/OWNER_CONFIG.md`.
+If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.jsonl` in the TokenBlame data directory, set `TOKENBLAME_NOCHEAT=1` before `tokenblame build` to add a read-only PASS/BLOCK/ABSTAIN summary to the report. Without that variable the file is never read and no NoCheat section is shown.
 
 ---
 

@@ -1,8 +1,4 @@
-"""Optional, environment-driven settings. Every integration is OFF unless its variable is set.
-
-The package ships no personal directory or tool names. See `docs/OWNER_CONFIG.md` for an
-example of wiring a private setup through these variables.
-"""
+"""Optional, environment-driven settings. Every integration is OFF unless its variable is set."""
 from __future__ import annotations
 
 import json

@@ -1,8 +1,7 @@
 """One definition of "owner-only text must not ship", used by the unit tests and by CI.
 
-Scans every tracked text file (not only the package) for the owner's absolute paths and
-tool/lane names, case-insensitively. `docs/OWNER_CONFIG.md` is the one documented place where
-an owner's setup may be shown, so it is the single allowlisted file.
+Scans tracked text files for the owner's absolute paths and tool/lane names,
+case-insensitively.
 
 Run directly (`python tests/owner_scan.py`) it prints each hit and exits 1 on any.
 """
@@ -16,8 +15,6 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Files that may name an owner's setup, on purpose.
-ALLOW_FILES = frozenset({"docs/OWNER_CONFIG.md"})
 # (file, substring): one narrowly allowed line, e.g. the read-only legacy ledger field name.
 ALLOW_LINES = (("tokenblame/provenance.py", "orca_pane_key"),)
 
@@ -58,7 +55,7 @@ def tracked_files() -> list[str]:
 def scan() -> list[str]:
     hits: list[str] = []
     for rel in tracked_files():
-        if rel in ALLOW_FILES or rel in SELF:
+        if rel in SELF:
             continue
         path = ROOT / rel
         if not path.is_file():
@@ -83,5 +80,5 @@ if __name__ == "__main__":
     for h in found:
         print(h)
     if found:
-        print(f"{len(found)} owner-only hit(s): move them to env config (docs/OWNER_CONFIG.md)", file=sys.stderr)
+        print(f"{len(found)} owner-only hit(s): configure these values through environment settings", file=sys.stderr)
     sys.exit(1 if found else 0)
