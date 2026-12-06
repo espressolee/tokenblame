@@ -1,6 +1,6 @@
 # TokenBlame (`v2.2.5`)
 
-**What's the estimated cost of your AI coding, and how much code is still there 30, 60, and 90 days after it's committed?**\
+**What's the estimated cost of your AI coding, and how much of that AI-assisted code is still there 30, 60, and 90 days after it's committed?**\
 *TokenBlame estimates cost at API rates and samples commits to show how many added lines remain at each interval. It also shows how many commits it measured out of those eligible.*
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
