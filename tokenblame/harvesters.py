@@ -14,7 +14,7 @@ from urllib.parse import unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from tokenblame.fsutil import open_private_file
-from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
+from tokenblame.schema import SessionRecord, TokenBuckets, is_placeholder_model, resolve_local_tz
 
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
@@ -1416,6 +1416,8 @@ def parse_antigravity_transcript(
                         continue
                     seen_tok_steps.add(step_sig)
                     mod = str(d.get("model") or "antigravity-ide")
+                    if is_placeholder_model(mod):
+                        mod = "antigravity-ide"
                     day, iso_ts, epoch_sec = _to_seoul_time(d.get("created_at") or first_ts)
                     key = (mod, day)
                     rec = grouped.get(key)

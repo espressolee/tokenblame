@@ -5,7 +5,7 @@ import base64
 import datetime as dt
 import hashlib
 import html
-from typing import Any
+from typing import Any, Optional
 
 from tokenblame import __version__
 from tokenblame.telemetry import telemetry_lines, telemetry_tiers
@@ -13,6 +13,13 @@ from tokenblame.telemetry import telemetry_lines, telemetry_tiers
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 SCALE = ["#182335", "#123d52", "#126578", "#18a09e", "#75e0c2"]
+# The HTML day feed covers this many calendar days ending at the newest active day; the IR,
+# the SQLite store and `summary --days` keep every day. `build --full-feed` renders all of them.
+DEFAULT_FEED_DAYS = 30
+# Within that window a day lists its top sessions by generated output; the rest are counted, not listed.
+DEFAULT_FEED_SESSIONS_PER_DAY = 25
+# ...and its most recent commits.
+DEFAULT_FEED_COMMITS_PER_DAY = 25
 
 INTERACTION_SCRIPT = r'''(() => {
   "use strict";
@@ -57,7 +64,9 @@ INTERACTION_SCRIPT = r'''(() => {
         else idx = 4;
       }
       c.style.background = SCALE[idx];
-      const lbl = activeGrain === "cost" ? `$${v.toFixed(2)}` : fmtNum(v);
+      const lbl = activeGrain === "cost"
+        ? (c.dataset.cost === "" ? "UNMEASURED" : `$${v.toFixed(2)}`)
+        : fmtNum(v);
       c.title = `${c.dataset.day}: ${lbl} (${activeGrain})`;
       c.classList.toggle("selected", Boolean(selectedDay) && c.dataset.day === selectedDay);
     }
@@ -255,6 +264,7 @@ def _pricing_badge(src: str) -> str:
         "sol_tier_alias": ("commit", "sol-tier"),
         "astra_tier_alias": ("commit", "astra-tier"),
         "tier_alias": ("commit", "tier-alias"),
+        "user_pricing_file": ("commit", "user file"),
         "unpriced": ("warn", "unpriced"),
     }
     cls, lbl = cls_map.get(src, ("", src))
@@ -322,8 +332,27 @@ def _forensics_line(fx: Any) -> str:
     return f'<div class="fx-line">{" | ".join(parts)}</div>'
 
 
-def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> str:
-    """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view."""
+def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[dict[str, Any]]:
+    """Feed days within `feed_days` calendar days of the newest feed day (None or <= 0: all days)."""
+    if not feed_days or feed_days <= 0 or not feed:
+        return list(feed)
+    try:
+        newest = max(dt.date.fromisoformat(str(fd["day"])) for fd in feed)
+    except (KeyError, ValueError):
+        return list(feed)
+    cutoff = (newest - dt.timedelta(days=feed_days - 1)).isoformat()
+    return [fd for fd in feed if str(fd.get("day") or "") >= cutoff]
+
+
+def render_observatory_html(
+    ir: dict[str, Any], *, view_mode: str = "auto", feed_days: Optional[int] = DEFAULT_FEED_DAYS,
+) -> str:
+    """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view.
+
+    The day feed is limited to the last `feed_days` calendar days, each listing its top
+    DEFAULT_FEED_SESSIONS_PER_DAY sessions (feed_days=None: every day and every session)."""
+    per_day_cap = DEFAULT_FEED_SESSIONS_PER_DAY if feed_days else None
+    commit_cap = DEFAULT_FEED_COMMITS_PER_DAY if feed_days else None
     script_b64 = _script_sha256_b64()
     csp = (
         "default-src 'none'; style-src 'unsafe-inline'; "
@@ -452,7 +481,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             '<div class="mini-card">'
             f'<div class="mini-top"><code>{_esc(rrow["repo_name"])}</code><span>{surv_badge}{wl_badge}</span></div>'
             f'<div class="mini-meta">{_esc(rrow.get("lane") or "Projects")} · {int(rrow.get("sessions") or 0)} sessions ({int(rrow.get("verified_sessions") or 0)} verified / {int(rrow.get("sha_meta_sessions") or 0)} sha / {int(rrow.get("window_sessions") or 0)} window / {int(rrow.get("high_burn_sessions") or 0)} high-burn) · {int(rrow.get("commits") or 0)} commits</div>'
-            f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified ${float(rrow.get("verified_cost_usd") or 0.0):,.2f} / Burn ${float(rrow.get("high_burn_cost_usd") or 0.0):,.2f}</div>'
+            f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified {_cost_text(rrow.get("verified_cost_usd"))} / Burn {_cost_text(rrow.get("high_burn_cost_usd"))}</div>'
             '</div>'
         )
 
@@ -470,9 +499,22 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             '</div>'
         )
 
-    # Hierarchical Day Accordions Feed (recent 14 days open by default, zero truncation)
+    # Hierarchical Day Accordions Feed (recent 14 days open by default; recent window unless full feed)
+    all_feed = ir["feed"]
+    shown_feed = _feed_window(all_feed, feed_days)
     feed_html = []
-    for idx, fd in enumerate(ir["feed"]):
+    if len(shown_feed) < len(all_feed):
+        oldest = shown_feed[-1]["day"] if shown_feed else "-"
+        feed_html.append(
+            f'<p class="notice" id="feed-window">Day feed: last {int(feed_days or 0)} calendar days '
+            f'({len(shown_feed)} of {len(all_feed)} active days, back to {_esc(oldest)}), '
+            f'each listing its top {DEFAULT_FEED_SESSIONS_PER_DAY} sessions by output and '
+            f'{DEFAULT_FEED_COMMITS_PER_DAY} latest commits. '
+            'Totals, models, heatmap and leaderboard above cover every day. '
+            'Rebuild with <code>tokenblame build --full-feed</code> to list every day here, '
+            'or use <code>tokenblame summary --days N</code>.</p>'
+        )
+    for idx, fd in enumerate(shown_feed):
         open_attr = " open" if idx < 14 else ""
         def_open = "1" if idx < 14 else "0"
         sections = []
@@ -499,7 +541,8 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
 
         if fd["session_list"]:
             sess_items = []
-            for s in fd["session_list"]:
+            listed = fd["session_list"][:per_day_cap] if per_day_cap else fd["session_list"]
+            for s in listed:
                 bk = s["buckets"]
                 cost_s = f"${s['api_equiv_cost_usd']:.2f}" if s.get("api_equiv_cost_usd") is not None else "unpriced"
                 loc = s.get("repo_name") or s.get("lane") or "Unmapped"
@@ -524,13 +567,21 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
                     f'{fx_markup}'
                     '</article>'
                 )
+            rest = fd["session_list"][len(listed):]
+            if rest:
+                rest_out = sum(int((r.get("buckets") or {}).get("generated_output") or 0) for r in rest)
+                sess_items.append(
+                    f'<p class="sub muted" style="padding:6px 14px;margin:0">{len(rest):,} smaller sessions not listed '
+                    f'(Out {_fmt_tok(rest_out)} together); <code>tokenblame build --full-feed</code> lists every session.</p>'
+                )
             sections.append(
-                f'<div class="sub-group"><div class="sub-title">Agent Sessions ({len(sess_items)})</div>{"".join(sess_items)}</div>'
+                f'<div class="sub-group"><div class="sub-title">Agent Sessions ({len(fd["session_list"]):,})</div>{"".join(sess_items)}</div>'
             )
 
         if fd["commit_list"]:
             commit_items = []
-            for c in fd["commit_list"]:
+            c_listed = fd["commit_list"][:commit_cap] if commit_cap else fd["commit_list"]
+            for c in c_listed:
                 lanes = ", ".join(c["lanes"])
                 rev_badge = '<span class="badge warn">REVERTED</span>' if c.get("reverted_by") else ""
                 commit_items.append(
@@ -542,8 +593,14 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
                     f'<div class="item-subj">{_esc(c["subject"])}</div>'
                     '</article>'
                 )
+            c_rest = len(fd["commit_list"]) - len(c_listed)
+            if c_rest > 0:
+                commit_items.append(
+                    f'<p class="sub muted" style="padding:6px 14px;margin:0">{c_rest:,} earlier commits not listed; '
+                    '<code>tokenblame build --full-feed</code> lists every commit.</p>'
+                )
             sections.append(
-                f'<div class="sub-group"><div class="sub-title">Commits ({len(commit_items)})</div>{"".join(commit_items)}</div>'
+                f'<div class="sub-group"><div class="sub-title">Commits ({len(fd["commit_list"]):,})</div>{"".join(commit_items)}</div>'
             )
 
         if not sections:
@@ -656,9 +713,11 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     if int(cb.get("RESULT_FILE") or 0) > 0:
         link_parts.append(f'<b>{cb.get("RESULT_FILE", 0)}</b> Result File')
     pc = totals.get("pricing_coverage") or {}
+    user_file_n = int(pc.get("user_file_sessions") or 0)
+    user_file_txt = f" · <b>{user_file_n:,}</b> user pricing file" if user_file_n else ""
     notice_sentences = [
         f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
-        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
+        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
     ]
     if int(totals.get("unexposed_sessions") or 0) > 0:
         est = totals.get("estimated_transcript") or {}

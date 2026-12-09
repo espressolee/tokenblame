@@ -152,7 +152,7 @@ def control_plane_cost_share(rows: Iterable[dict[str, Any]], patterns: Optional[
     if not pats:
         return dict(base, missing_denominator="TOKENBLAME_CONTROL_PLANE_PATHS is not set")
     fleet = plane = 0.0
-    unpriced = plane_unpriced = 0
+    unpriced = plane_unpriced = fleet_priced = plane_priced = 0
     for r in _measured(rows):
         is_plane = (matches_path_pattern(r.get("canonical_repo_root"), pats)
                     or matches_path_pattern(r.get("cwd"), pats))
@@ -162,12 +162,16 @@ def control_plane_cost_share(rows: Iterable[dict[str, Any]], patterns: Optional[
             plane_unpriced += is_plane
             continue
         fleet += float(c)
+        fleet_priced += 1
         if is_plane:
             plane += float(c)
+            plane_priced += 1
     share = plane / fleet if fleet > 0 else None
+    # Honest null: a USD sum with no priced session behind it is unmeasured, not $0.00.
     out = dict(base, control_plane_cost_share=share,
                red_flag_above_15pct=share is not None and share > CONTROL_PLANE_RED,
-               control_plane_usd=round(plane, 2), fleet_usd=round(fleet, 2), unpriced_rows=unpriced,
+               control_plane_usd=round(plane, 2) if plane_priced else None,
+               fleet_usd=round(fleet, 2) if fleet_priced else None, unpriced_rows=unpriced,
                control_plane_unpriced_rows=plane_unpriced)
     if share is None:
         out["missing_denominator"] = "priced sessions in the window"
@@ -239,7 +243,7 @@ def _is_flagship(model: str) -> bool:
 
 def flagship_tier2_share(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
     fleet = flag = 0.0
-    unpriced_flag = unpriced = 0
+    unpriced_flag = unpriced = fleet_priced = 0
     by_model: dict[str, float] = {}
     for r in _measured(rows):
         fm = _is_flagship(str(r.get("model") or ""))
@@ -249,12 +253,15 @@ def flagship_tier2_share(rows: Iterable[dict[str, Any]]) -> dict[str, Any]:
             unpriced_flag += fm
             continue
         fleet += float(c)
+        fleet_priced += 1
         if fm:
             flag += float(c)
             by_model[str(r.get("model"))] = by_model.get(str(r.get("model")), 0.0) + float(c)
     share = flag / fleet if fleet > 0 else None
+    # Honest null: a USD sum with no priced session behind it is unmeasured, not $0.00.
     out = {"flagship_tier2_share": share, "warn_above_25pct": share is not None and share > FLAGSHIP_WARN,
-           "flagship_usd": round(flag, 2), "fleet_usd": round(fleet, 2), "unpriced_rows": unpriced,
+           "flagship_usd": round(flag, 2) if by_model else None,
+           "fleet_usd": round(fleet, 2) if fleet_priced else None, "unpriced_rows": unpriced,
            "unpriced_flagship_rows": unpriced_flag,
            "by_model_usd": {k: round(v, 2) for k, v in sorted(by_model.items(), key=lambda kv: -kv[1])},
            "definition": "(Opus + Astra + Pro model tokens) API-equivalent USD / all priced USD"}

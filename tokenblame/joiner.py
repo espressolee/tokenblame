@@ -26,7 +26,15 @@ from tokenblame.config import scan_roots as _config_scan_roots
 from tokenblame.gitenv import clean_git_env
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
-from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
+from tokenblame.schema import (
+    SCHEMA_VERSION,
+    USER_PRICING_SOURCE,
+    SessionRecord,
+    TokenBuckets,
+    is_placeholder_model,
+    resolve_local_tz,
+    unknown_model_for,
+)
 from tokenblame.survival import (
     REVERT_SUBJ_RE,
     _empty_coverage,
@@ -737,6 +745,11 @@ def build_observatory_ir(
     as_of_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
+    # A provider placeholder id (MODEL_PLACEHOLDER_M<n>) is not a model: count its tokens under the
+    # provider's unknown-model name. Records from a harvest cache written before the parser fix still carry it.
+    for s in sessions:
+        if is_placeholder_model(s.model):
+            s.model = unknown_model_for(s.provider)
     # Merge optional workspace-manager worktree paths + provenance repo paths into full repo_map if enabled
     all_repos = dict(repo_map)
     if discover_repos:
@@ -1411,12 +1424,14 @@ def build_observatory_ir(
     alias_or_fast_sess = sum(
         m["sessions"]
         for m in by_model.values()
-        if m["pricing_source"] not in ("official_snapshot", "unpriced")
+        if m["pricing_source"] not in ("official_snapshot", "unpriced", USER_PRICING_SOURCE)
     )
     official_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == "official_snapshot")
+    user_file_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == USER_PRICING_SOURCE)
     pricing_coverage = {
         "official_sessions": official_sess,
         "alias_or_fast_sessions": alias_or_fast_sess,
+        "user_file_sessions": user_file_sess,
         "unpriced_sessions": unpriced_sess,
         "unpriced_generated_output": unpriced_out,
         "unpriced_output_pct": round(100.0 * unpriced_out / tot_gen, 2),
@@ -1539,7 +1554,9 @@ def build_observatory_ir(
                 "protective_sessions": 0,
                 "generated_output": 0,
                 "verified_cost_usd": 0.0,
+                "verified_has_cost": False,
                 "high_burn_cost_usd": 0.0,
+                "high_burn_has_cost": False,
                 "ai_oids": set(),
                 "worst_loop": None,
                 "worst_loop_out": -1,
@@ -1547,10 +1564,13 @@ def build_observatory_ir(
         )
         rrec["sessions"] += 1
         rrec["generated_output"] += s.buckets.generated_output
-        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
+        # Honest null: a spend with no priced session behind it stays unmeasured (None), never $0.00.
+        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
         if s.attribution == "VERIFIED_OUTCOME":
             rrec["verified_sessions"] += 1
-            rrec["verified_cost_usd"] += scost
+            if scost is not None:
+                rrec["verified_cost_usd"] += scost
+                rrec["verified_has_cost"] = True
         elif s.attribution == "SHA_META_OUTCOME":
             rrec["sha_meta_sessions"] += 1
         elif s.attribution == "WINDOW_OUTCOME":
@@ -1561,7 +1581,9 @@ def build_observatory_ir(
             rrec["protective_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             rrec["high_burn_sessions"] += 1
-            rrec["high_burn_cost_usd"] += scost
+            if scost is not None:
+                rrec["high_burn_cost_usd"] += scost
+                rrec["high_burn_has_cost"] = True
         rrec["ai_oids"].update(s.linked_oids)
         lw = (s.forensics or {}).get("loop_warning")
         if lw and s.buckets.generated_output > rrec["worst_loop_out"]:
@@ -1599,8 +1621,8 @@ def build_observatory_ir(
             "surviving_lines_30d": surv_30d,
             "line_survival_30d_pct": lsurv_r,
             "generated_output": rrec["generated_output"],
-            "verified_cost_usd": round(rrec["verified_cost_usd"], 2),
-            "high_burn_cost_usd": round(rrec["high_burn_cost_usd"], 2),
+            "verified_cost_usd": round(rrec["verified_cost_usd"], 2) if rrec["verified_has_cost"] else None,
+            "high_burn_cost_usd": round(rrec["high_burn_cost_usd"], 2) if rrec["high_burn_has_cost"] else None,
             "worst_loop": rrec["worst_loop"],
         })
     repo_leaderboard.sort(key=lambda x: (x["generated_output"], x["ai_commits"], x["commits"]), reverse=True)

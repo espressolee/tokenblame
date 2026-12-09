@@ -31,8 +31,15 @@ from tokenblame.provenance import (
     resolve_default_observatory_dir,
 )
 from tokenblame.redact import build_shareable_ir
-from tokenblame.render import render_observatory_html
-from tokenblame.schema import resolve_local_tz
+from tokenblame.render import DEFAULT_FEED_DAYS, render_observatory_html
+from tokenblame.schema import (
+    SessionRecord,
+    load_pricing_file,
+    normalize_model_id,
+    resolve_local_tz,
+    resolve_model_pricing,
+    user_pricing,
+)
 from tokenblame.store import (
     query_commit_columns,
     query_summary_from_store,
@@ -58,6 +65,37 @@ def nocheat_verdicts_for(out_dir: Path) -> list:
     return load_nocheat_verdicts(out_dir / "nocheat_verdicts.jsonl")
 
 
+def pricing_file_report(
+    path: Path, rates: dict[str, tuple[float, float, float, float]], sessions: list[SessionRecord],
+) -> dict:
+    """Which measured sessions a pricing file priced, and what their price source was without it."""
+    by_model: dict[str, dict] = {}
+    used: set[str] = set()
+    still_unpriced = 0
+    for s in sessions:
+        if s.status != "MEASURED" or s.bucket_fidelity != "4_bucket":
+            continue
+        key = normalize_model_id(s.model)
+        was = resolve_model_pricing(s.model, speed_tier=s.speed_tier)[1]  # built-in card only (outside the scope)
+        if key not in rates:
+            still_unpriced += was == "unpriced"
+            continue
+        used.add(key)
+        rec = by_model.setdefault(s.model, {"sessions": 0, "was": was, "generated_output": 0, "session_ids": []})
+        rec["sessions"] += 1
+        rec["generated_output"] += s.buckets.generated_output
+        if len(rec["session_ids"]) < 50:
+            rec["session_ids"].append(s.session_id)
+    return {
+        "path": str(path),
+        "models_in_file": len(rates),
+        "priced_sessions": sum(r["sessions"] for r in by_model.values()),
+        "by_model": dict(sorted(by_model.items(), key=lambda kv: -kv[1]["sessions"])),
+        "unused_models": sorted(set(rates) - used),
+        "still_unpriced_sessions": still_unpriced,
+    }
+
+
 def build_command(
     gwl_dir: Optional[Path] = DEFAULT_GWL_CURRENT,
     wl_root: Optional[Path] = DEFAULT_WL_ROOT,
@@ -67,7 +105,31 @@ def build_command(
     shareable: bool = False,
     extra_scan_roots: list[Path] | None = None,
     view_mode: str = "auto",
+    full_feed: bool = False,
+    pricing_file: Optional[Path] = None,
 ) -> dict:
+    """Harvest, join and render. A `pricing_file` (no default) prices models for this build only;
+    it raises ValueError before anything is written when the file is malformed."""
+    rates = load_pricing_file(pricing_file) if pricing_file else None
+    with user_pricing(rates):
+        result, sessions = _build_once(gwl_dir, wl_root, out_dir, wb_root, workspace_dir, shareable,
+                                       extra_scan_roots, view_mode, full_feed)
+    if rates is not None and pricing_file is not None:
+        result["pricing_file"] = pricing_file_report(pricing_file, rates, sessions)
+    return result
+
+
+def _build_once(
+    gwl_dir: Optional[Path],
+    wl_root: Optional[Path],
+    out_dir: Path,
+    wb_root: Optional[Path],
+    workspace_dir: Optional[Path],
+    shareable: bool,
+    extra_scan_roots: list[Path] | None,
+    view_mode: str,
+    full_feed: bool,
+) -> tuple[dict, list[SessionRecord]]:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
     cache_db = harvest_cache_path(out_dir)
@@ -94,7 +156,8 @@ def build_command(
         discover_repos=True,
         nocheat_verdicts=nocheat_verdicts,
     )
-    html_out = render_observatory_html(ir, view_mode=view_mode)
+    feed_days = None if full_feed else DEFAULT_FEED_DAYS
+    html_out = render_observatory_html(ir, view_mode=view_mode, feed_days=feed_days)
 
     ir_path = out_dir / "observatory-ir.json"
     html_path = out_dir / "observatory.html"
@@ -120,7 +183,8 @@ def build_command(
     }
     if shareable:
         s_ir = build_shareable_ir(ir)
-        s_html = render_observatory_html(s_ir, view_mode="public" if view_mode == "auto" else view_mode)
+        s_html = render_observatory_html(
+            s_ir, view_mode="public" if view_mode == "auto" else view_mode, feed_days=feed_days)
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
         s_ir_path.write_text(json.dumps(s_ir, indent=2), encoding="utf-8")
@@ -129,7 +193,7 @@ def build_command(
         os.chmod(s_html_path, 0o600)
         result["shareable_ir_path"] = str(s_ir_path)
         result["shareable_html_path"] = str(s_html_path)
-    return result
+    return result, sessions
 
 
 def _load_or_build_ir(out_dir: Path, gwl_dir: Path, wl_root: Path) -> dict:
@@ -595,6 +659,11 @@ def main(argv=None) -> int:
     b.add_argument("--scan-root", type=Path, action="append", dest="scan_roots", default=None, help="Additional parent directory to scan for Git repos")
     b.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
     b.add_argument("--json", action="store_true", dest="as_json", help="Emit raw JSON build summary")
+    b.add_argument("--pricing-file", type=Path, default=None, metavar="JSON",
+                   help='Per-model USD/1M rates for this build: {"models": {"<id>": {"input", "cache_write", '
+                        '"cache_read", "output"}}}; overrides or adds to the built-in card (no default file)')
+    b.add_argument("--full-feed", action="store_true",
+                   help=f"List every day in the HTML day feed (default: last {DEFAULT_FEED_DAYS} days; IR/SQLite keep all)")
 
     s = sub.add_parser("summary", help="Print sub-10ms summary from observatory.sqlite / observatory-ir.json")
     s.add_argument("--days", type=int, default=None, help="Limit summary to last N days")
@@ -665,16 +734,24 @@ def main(argv=None) -> int:
         summary_command(DEFAULT_OUT_DIR, DEFAULT_GWL_CURRENT, DEFAULT_WL_ROOT, days=30)
         return 0
     if args.cmd == "build":
-        res = build_command(
-            args.gwl_dir,
-            args.wl_root,
-            args.out_dir,
-            args.wb_root,
-            args.workspace_dir,
-            shareable=args.shareable,
-            extra_scan_roots=args.scan_roots,
-            view_mode=args.view,
-        )
+        try:
+            res = build_command(
+                args.gwl_dir,
+                args.wl_root,
+                args.out_dir,
+                args.wb_root,
+                args.workspace_dir,
+                shareable=args.shareable,
+                extra_scan_roots=args.scan_roots,
+                view_mode=args.view,
+                full_feed=args.full_feed,
+                pricing_file=args.pricing_file,
+            )
+        except ValueError as exc:
+            if args.pricing_file is None:
+                raise
+            print(f"tokenblame: {exc}", file=sys.stderr)
+            return 2
         if args.as_json:
             print(json.dumps(res, indent=2))
         else:
@@ -688,6 +765,11 @@ def main(argv=None) -> int:
             est_s = f"${est_v:,.2f}" if est_v is not None else "UNMEASURED"
             print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. {est_s}")
             print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")
+            pf = res.get("pricing_file")
+            if pf:
+                print(f"- Pricing file: priced {pf['priced_sessions']:,} sessions across {len(pf['by_model'])} models "
+                      f"({pf['still_unpriced_sessions']:,} still unpriced; unused file models: "
+                      f"{', '.join(pf['unused_models']) or 'none'})")
             print(f"- Dashboard: file://{quote(res['html_path'])}")
             if res.get("shareable_html_path"):
                 print(f"- Shareable: file://{quote(res['shareable_html_path'])}")

@@ -70,6 +70,22 @@ MODEL_RATE_CARD_PER_1M: dict[str, tuple[float, float, float, float, str]] = {
 _ANTHROPIC_FAST_ELIGIBLE = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"})
 
 
+# Antigravity writes its internal enum (e.g. MODEL_PLACEHOLDER_M<n>) as `model` when a step's model
+# has no public name; it is not a model id, so it never gets its own per-model row.
+_PLACEHOLDER_MODEL = re.compile(r"model_placeholder(?:_[a-z0-9]+)*", re.IGNORECASE)
+_UNKNOWN_MODEL_BY_PROVIDER = {"antigravity": "antigravity-ide", "codex": "codex-unknown"}
+
+
+def is_placeholder_model(model_name: Any) -> bool:
+    """True for a provider placeholder model id such as MODEL_PLACEHOLDER_M318."""
+    return isinstance(model_name, str) and bool(_PLACEHOLDER_MODEL.fullmatch(model_name.strip()))
+
+
+def unknown_model_for(provider: str) -> str:
+    """The model name a provider's records use when the real model is not known."""
+    return _UNKNOWN_MODEL_BY_PROVIDER.get(provider, f"{provider or 'unknown'}-unknown")
+
+
 def normalize_model_id(model_name: str) -> str:
     """Normalize provider prefixes, dotted Anthropic versions, and effort/fast suffixes."""
     if not model_name:
@@ -84,6 +100,65 @@ def normalize_model_id(model_name: str) -> str:
     return m
 
 
+USER_PRICING_SOURCE = "user_pricing_file"
+_PRICING_FIELDS = ("input", "cache_write", "cache_read", "output")
+# Rates from `build --pricing-file`, active only inside `user_pricing(...)`. There is no default file.
+_USER_RATES: dict[str, tuple[float, float, float, float]] = {}
+
+
+def load_pricing_file(path: "os.PathLike[str] | str") -> dict[str, tuple[float, float, float, float]]:
+    """Read a user pricing file: {"models": {"<model id>": {"input", "cache_write", "cache_read", "output"}}}.
+
+    Rates are USD per 1M tokens and all four are required, so no price is ever filled in for the user.
+    Raises ValueError with the reason when the file is not that shape."""
+    import json
+
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"cannot read pricing file {path}: {exc}") from exc
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict) or not models:
+        raise ValueError('pricing file must be a JSON object with a non-empty "models" object')
+    rates: dict[str, tuple[float, float, float, float]] = {}
+    for model, row in models.items():
+        key = normalize_model_id(str(model))
+        if not key or not isinstance(row, dict):
+            raise ValueError(f"pricing file entry {model!r} must map a model id to an object of rates")
+        extra = sorted(set(row) - set(_PRICING_FIELDS))
+        missing = [k for k in _PRICING_FIELDS if k not in row]
+        if extra or missing:
+            raise ValueError(f"pricing file entry {model!r}: missing {missing}, unknown {extra}; "
+                             f"each entry needs exactly {list(_PRICING_FIELDS)} (USD per 1M tokens)")
+        vals = []
+        for k in _PRICING_FIELDS:
+            v = row[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v >= 0 or v == float("inf"):
+                raise ValueError(f"pricing file entry {model!r}: {k} must be a finite number >= 0")
+            vals.append(float(v))
+        rates[key] = (vals[0], vals[1], vals[2], vals[3])
+    return rates
+
+
+class user_pricing:
+    """Context manager that makes a loaded pricing file's rates win over the built-in card."""
+
+    def __init__(self, rates: Optional[dict[str, tuple[float, float, float, float]]]):
+        self.rates = dict(rates or {})
+        self._saved: dict[str, tuple[float, float, float, float]] = {}
+
+    def __enter__(self) -> "user_pricing":
+        self._saved = dict(_USER_RATES)
+        _USER_RATES.clear()
+        _USER_RATES.update(self.rates)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        _USER_RATES.clear()
+        _USER_RATES.update(self._saved)
+
+
 def resolve_model_pricing(
     model_name: str, speed_tier: str = "standard"
 ) -> tuple[Optional[tuple[float, float, float, float]], str]:
@@ -93,6 +168,10 @@ def resolve_model_pricing(
     raw = model_name.lower().strip()
     norm = normalize_model_id(raw)
     is_fast = (speed_tier == "fast") or raw.endswith("-fast")
+
+    user = _USER_RATES.get(norm) if _USER_RATES else None
+    if user is not None:
+        return (user, USER_PRICING_SOURCE)
 
     row = MODEL_RATE_CARD_PER_1M.get(norm)
     if row is None:
