@@ -1,9 +1,11 @@
 """Optional, environment-driven settings. Every integration is OFF unless its variable is set."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 from pathlib import Path
+import shlex
 from typing import Optional
 
 # Generic scan directories under $HOME (documented in README).
@@ -32,6 +34,67 @@ def scan_roots() -> list[Path]:
         if part:
             roots.append(Path(part).expanduser())
     return roots
+
+
+def path_patterns(name: str) -> list[str]:
+    """Shell-style path patterns from env var `name` (os.pathsep-separated, `~` expanded); [] when unset."""
+    out: list[str] = []
+    for part in os.environ.get(name, "").split(os.pathsep):
+        part = part.strip()
+        if part:
+            out.append(os.path.normpath(os.path.expanduser(part)))
+    return out
+
+
+def matches_path_pattern(path: Optional[str], patterns: list[str], strictly_below: bool = False) -> bool:
+    """True when `path` (or one of its ancestors) matches one of `patterns` (fnmatch; `*` may span `/`).
+
+    With `strictly_below`, only proper ancestors count, so the matching directory itself is excluded.
+    """
+    if not path or not patterns or not str(path).startswith("/"):
+        return False
+    p = Path(os.path.normpath(str(path)))
+    cands = list(p.parents) if strictly_below else [p, *p.parents]
+    for anc in cands:
+        a = str(anc)
+        if a == "/":
+            break
+        if any(fnmatch.fnmatchcase(a, pat) for pat in patterns):
+            return True
+    return False
+
+
+# Opt-in settings with no default value. Each is read at call time, so a change applies to the next build.
+def protective_paths() -> list[str]:
+    """`TOKENBLAME_PROTECTIVE_PATHS`: high-burn sessions under these paths are PROTECTIVE_VERDICT."""
+    return path_patterns("TOKENBLAME_PROTECTIVE_PATHS")
+
+
+def protective_tokens() -> list[str]:
+    """`TOKENBLAME_PROTECTIVE_TOKENS`: comma-separated path-component words (for example `audit,review`)."""
+    return [t.lower() for t in env_list("TOKENBLAME_PROTECTIVE_TOKENS")]
+
+
+def control_plane_paths() -> list[str]:
+    """`TOKENBLAME_CONTROL_PLANE_PATHS`: sessions under these paths count as control-plane spend."""
+    return path_patterns("TOKENBLAME_CONTROL_PLANE_PATHS")
+
+
+def result_roots() -> list[str]:
+    """`TOKENBLAME_RESULT_ROOTS`: directories (patterns) whose deliverable files count as linked work."""
+    return path_patterns("TOKENBLAME_RESULT_ROOTS")
+
+
+def report_command() -> list[str]:
+    """`TOKENBLAME_REPORT_COMMAND`: shell words of a command that names a session's own report with
+    `--report-path`, for example `mytool send --type done`; [] when unset or unparsable."""
+    raw = os.environ.get("TOKENBLAME_REPORT_COMMAND", "").strip()
+    if not raw:
+        return []
+    try:
+        return shlex.split(raw)
+    except ValueError:
+        return []
 
 
 def lane_labels() -> dict[str, str]:

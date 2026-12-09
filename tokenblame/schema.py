@@ -182,18 +182,26 @@ class SessionRecord:
     canonical_repo_root: Optional[str] = None
     lane: Optional[str] = None
     repo_name: Optional[str] = None
-    attribution: str = "UNATTRIBUTED"  # VERIFIED_OUTCOME | HIGH_BURN_NO_COMMIT | REPO_EXPLORATION | NON_GIT_WORKSPACE | UNEXPOSED
+    # VERIFIED_OUTCOME | SHA_META_OUTCOME | WINDOW_OUTCOME | RESULT_FILE_OUTCOME | PROTECTIVE_VERDICT
+    # | HIGH_BURN_NO_COMMIT | REPO_EXPLORATION | NON_GIT_WORKSPACE | UNEXPOSED
+    attribution: str = "UNATTRIBUTED"
     linked_oids: list[str] = field(default_factory=list)
     linked_episodes: list[str] = field(default_factory=list)
     estimated_input_tokens: int = 0
     estimated_output_tokens: int = 0
     parent_session_id: Optional[str] = None
     transcript_oids: list[str] = field(default_factory=list)
+    # Harvest-side deliverable evidence ({"path", "via", ...}); filtered by the joiner, never in to_dict().
+    result_candidates: list[dict[str, Any]] = field(default_factory=list)
+    # Deliverables under a configured TOKENBLAME_RESULT_ROOTS directory (set by the joiner).
+    result_files: list[str] = field(default_factory=list)
     provenance_oids: list[str] = field(default_factory=list)
-    causality_tier: str = "NONE"  # EXACT_HOOK_OID | GIT_SHA_META | TIME_WINDOW_HEURISTIC | NONE
+    # EXACT_HOOK_OID | GIT_SHA_META | TIME_WINDOW_HEURISTIC | EPISODE_DAY_MATCH | RESULT_FILE | NONE
+    causality_tier: str = "NONE"
     reverted_oids: list[str] = field(default_factory=list)
     outcome_durability: str = "N/A"  # ACTIVE | PARTIAL_REVERT | REVERTED | N/A
     forensics: Optional[dict[str, Any]] = None
+    protective_basis: Optional[str] = None  # CONFIGURED_PATH | AUDIT_PATH when attribution == PROTECTIVE_VERDICT
 
     def to_dict(self) -> dict[str, Any]:
         _, pricing_source = resolve_model_pricing(self.model, speed_tier=self.speed_tier)
@@ -243,5 +251,7 @@ class SessionRecord:
             "linked_oids": self.linked_oids,
             "reverted_oids": self.reverted_oids,
             "linked_episodes": self.linked_episodes,
+            "result_files": self.result_files,
             "forensics": self.forensics,
+            "protective_basis": self.protective_basis,
         }

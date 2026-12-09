@@ -33,7 +33,14 @@ from tokenblame.provenance import (
 from tokenblame.redact import build_shareable_ir
 from tokenblame.render import render_observatory_html
 from tokenblame.schema import resolve_local_tz
-from tokenblame.store import query_summary_from_store, write_observatory_store
+from tokenblame.store import (
+    query_commit_columns,
+    query_summary_from_store,
+    query_window_rows,
+    write_observatory_store,
+)
+from tokenblame.columns import column_report, columns_headline
+from tokenblame.telemetry import telemetry_markdown, telemetry_tiers
 
 # Optional integrations: unset (None) unless the matching TOKENBLAME_* variable is exported.
 DEFAULT_GWL_CURRENT = env_path("TOKENBLAME_GWL_DIR")
@@ -109,6 +116,7 @@ def build_command(
         "models_count": len(ir["models"]),
         "discovered_repos_count": ir["discovered_repos_count"],
         "harvest_stats": harvest_stats,
+        "columns_headline": columns_headline([r for fd in ir.get("feed", []) for r in fd.get("session_list", [])]),
     }
     if shareable:
         s_ir = build_shareable_ir(ir)
@@ -139,8 +147,10 @@ def summary_command(
     lane: str | None = None,
     model_filter: str | None = None,
     as_json: bool = False,
+    wb_root: Optional[Path] = DEFAULT_WB_ROOT,
 ) -> dict:
     cutoff_day = None
+    ir: Optional[dict] = None
     if days is not None and days > 0:
         cutoff = dt.datetime.now(resolve_local_tz()).date() - dt.timedelta(days=days - 1)
         cutoff_day = cutoff.isoformat()
@@ -182,6 +192,7 @@ def summary_command(
             mod_agg: dict[tuple[str, str], dict] = {}
             tot_out = tot_fresh = tot_cache = tot_sess = tot_comm = tot_ep = 0
             tot_cost = 0.0
+            tot_has_cost = False
             burns = []
             for fd in ir.get("feed", []):
                 if cutoff_day and fd["day"] < cutoff_day:
@@ -209,18 +220,19 @@ def summary_command(
                     tot_cache += bk["cached_read"]
                     if s.get("api_equiv_cost_usd") is not None:
                         tot_cost += float(s["api_equiv_cost_usd"])
+                        tot_has_cost = True
                     key = (s["provider"], s["model"])
                     mr = mod_agg.setdefault(key, {
                         "provider": s["provider"], "model": s["model"],
                         "sessions": 0, "generated_output": 0, "fresh_input": 0,
-                        "cached_read": 0, "api_equiv_cost_usd": 0.0,
+                        "cached_read": 0, "api_equiv_cost_usd": None,
                     })
                     mr["sessions"] += 1
                     mr["generated_output"] += bk["generated_output"]
                     mr["fresh_input"] += bk["fresh_input"]
                     mr["cached_read"] += bk["cached_read"]
                     if s.get("api_equiv_cost_usd") is not None:
-                        mr["api_equiv_cost_usd"] += float(s["api_equiv_cost_usd"])
+                        mr["api_equiv_cost_usd"] = (mr["api_equiv_cost_usd"] or 0.0) + float(s["api_equiv_cost_usd"])
                     if s.get("attribution") == "HIGH_BURN_NO_COMMIT":
                         burns.append({
                             "day": s["day"], "model": s["model"],
@@ -231,7 +243,8 @@ def summary_command(
                         })
             top_models = sorted(mod_agg.values(), key=lambda x: x["generated_output"], reverse=True)[:8]
             for m in top_models:
-                m["api_equiv_cost_usd"] = round(m["api_equiv_cost_usd"], 2)
+                if m["api_equiv_cost_usd"] is not None:
+                    m["api_equiv_cost_usd"] = round(m["api_equiv_cost_usd"], 2)
             burns.sort(key=lambda x: x["generated_output"], reverse=True)
             payload = {
                 "generated_at": ir["generated_at"],
@@ -244,21 +257,48 @@ def summary_command(
                     "generated_output": tot_out,
                     "fresh_input": tot_fresh,
                     "cached_read": tot_cache,
-                    "api_equiv_cost_usd": round(tot_cost, 2),
+                    "api_equiv_cost_usd": round(tot_cost, 2) if tot_has_cost else None,
                 },
                 "top_models": top_models,
                 "top_high_burn_no_commit": burns[:5],
                 "html_path": str(out_dir / "observatory.html"),
             }
 
+    # Telemetry tiers and blind-spot / non-token columns over the same window
+    if sqlite_payload is not None:
+        window_rows = query_window_rows(out_dir / "observatory.sqlite", cutoff_day, lane, model_filter)
+        diff_map, all_commits = query_commit_columns(out_dir / "observatory.sqlite") or ({}, [])
+    else:
+        ir = ir if ir is not None else _load_or_build_ir(out_dir, gwl_dir, wl_root)
+        window_rows = [
+            s for fd in ir.get("feed", []) if not cutoff_day or fd["day"] >= cutoff_day
+            for s in fd.get("session_list", [])
+            if (not lane or lane.lower() in f"{s.get('lane') or ''} {s.get('repo_name') or ''} {s.get('cwd') or ''}".lower())
+            and (not model_filter or model_filter.lower() in (s.get("model") or "").lower())
+        ]
+        all_commits = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
+        diff_map = {c["oid"]: c["diff_bytes"] for c in all_commits if c.get("diff_bytes") is not None}
+    if window_rows is not None:
+        payload.update(telemetry_tiers(window_rows))
+        since = (dt.datetime.fromisoformat(cutoff_day).replace(tzinfo=resolve_local_tz()).timestamp()
+                 if cutoff_day else None)
+        payload.update(column_report(window_rows, diff_map, all_commits, wb_root, since))
+    else:
+        missing = "session rows (observatory.sqlite was built before v2.3; rebuild)"
+        payload["prefix_health"] = {"status": "UNMEASURED", "missing_denominator": missing}
+        payload["loop_inflation"] = {"status": "UNMEASURED", "missing_denominator": missing}
+
     if as_json:
         print(json.dumps(payload, indent=2))
     else:
         t = payload["totals"]
         mb = t.get("measured_buckets", t)
+        cost_v = t.get("api_equiv_cost_usd")
+        cost_s = f"${cost_v:,.2f}" if cost_v is not None else "UNMEASURED"
         print(f"# TokenBlame Observatory ({payload['window']})")
         print(f"- Generated: {payload['generated_at']}")
-        print(f"- Output: {mb['generated_output']:,} | Fresh Input: {mb['fresh_input']:,} | Cache Read: {mb['cached_read']:,} | Est. Cost: ${t.get('api_equiv_cost_usd', 0):,.2f}")
+        print(f"- Output: {mb['generated_output']:,} | Fresh Input: {mb['fresh_input']:,} | Cache Read: {mb['cached_read']:,} | Est. Cost: {cost_s}")
+        print(telemetry_markdown(payload))
         print("\n## Top Models")
         for m in payload["top_models"]:
             c_str = f"${m['api_equiv_cost_usd']:,.2f}" if m.get("api_equiv_cost_usd") is not None else "Unpriced"
@@ -644,7 +684,9 @@ def main(argv=None) -> int:
             ls = dur.get("line_survival_30d_pct")
             surv_s = f"{ls}% HEAD line retention (recent 30d commits)" if ls is not None else f"{dur.get('commit_survival_pct', 100.0)}% commit survival"
             print(f"# TokenBlame Build Complete ({res['discovered_repos_count']} repos · {t['commits']:,} commits)")
-            print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. ${t['api_equiv_cost_usd']:,.2f}")
+            est_v = t.get("api_equiv_cost_usd")
+            est_s = f"${est_v:,.2f}" if est_v is not None else "UNMEASURED"
+            print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. {est_s}")
             print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")
             print(f"- Dashboard: file://{quote(res['html_path'])}")
             if res.get("shareable_html_path"):

@@ -8,6 +8,7 @@ import html
 from typing import Any
 
 from tokenblame import __version__
+from tokenblame.telemetry import telemetry_lines, telemetry_tiers
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -232,7 +233,7 @@ def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
             f'data-generated_output="{int(d.get("generated_output", 0))}" '
             f'data-fresh_input="{int(d.get("fresh_input", 0))}" '
             f'data-commits="{int(d.get("commits", 0))}" '
-            f'data-cost="{float(d.get("cost_usd", 0.0)):.2f}" '
+            f'data-cost="{"" if d.get("cost_usd") is None else format(float(d["cost_usd"]), ".2f")}" '
             f'title="{ds}"></button>'
         )
         cur += dt.timedelta(days=1)
@@ -265,11 +266,18 @@ def _attr_badge(attr: str) -> str:
         "VERIFIED_OUTCOME": "ok",
         "SHA_META_OUTCOME": "commit",
         "WINDOW_OUTCOME": "",
+        "RESULT_FILE_OUTCOME": "commit",
         "REPO_EXPLORATION": "commit",
         "NON_GIT_WORKSPACE": "",
         "HIGH_BURN_NO_COMMIT": "warn",
+        "PROTECTIVE_VERDICT": "ok",
     }
     return f'<span class="badge {cls_map.get(attr, "")}">{_esc(attr)}</span>'
+
+
+def _cost_text(v: Any) -> str:
+    """A spend figure, or UNMEASURED when no priced session stands behind it (never a fabricated $0.00)."""
+    return "UNMEASURED" if v is None else f"${float(v):,.2f}"
 
 
 def _causality_badge(tier: str) -> str:
@@ -280,6 +288,7 @@ def _causality_badge(tier: str) -> str:
         "GIT_SHA_META": ("commit", "SHA_META"),
         "TIME_WINDOW_HEURISTIC": ("", "WINDOW_HEURISTIC"),
         "EPISODE_DAY_MATCH": ("", "DAY_EPISODE"),
+        "RESULT_FILE": ("", "RESULT_FILE"),
     }
     cls, lbl = cls_map.get(tier, ("", tier))
     return f'<span class="badge {cls}">{_esc(lbl)}</span>'
@@ -362,17 +371,23 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
         ("VERIFIED_OUTCOME", ("Commit-Linked" if day_episode_n == 0 else "Verified") if is_public else "Artifact-Linked", "ok", verified_desc),
         ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in session transcript/metadata (no hook receipt)"),
         ("WINDOW_OUTCOME", "Window-Linked", "", "Commit landed near the session in time (heuristic, not proof)"),
+        ("RESULT_FILE_OUTCOME", "Result-File-Linked", "commit", "Wrote or named a deliverable under a configured results root (no commit link)"),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
-        ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit (triage queue, not waste label)"),
+        ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit or result file (triage queue, not waste label)"),
+        ("PROTECTIVE_VERDICT", "Protective", "ok", "High-burn session on a configured protective or audit/review path (path-declared, not a verified citation)"),
         ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Home, scratch, or non-repo directories"),
     ]
+    # The two opt-in categories only appear when a configured setting put a session in them.
+    optional_cards = {"RESULT_FILE_OUTCOME", "PROTECTIVE_VERDICT"}
     attr_cards_html = []
     for key, title, cls, desc in attr_cards_meta:
-        row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": 0.0}
+        row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": None}
+        if key in optional_cards and not int(row.get("sessions") or 0):
+            continue
         attr_cards_html.append(
             f'<div class="attr-card {cls}">'
             f'<div class="attr-top"><strong>{_esc(title)}</strong><span>{row["output_share_pct"]}% out</span></div>'
-            f'<div class="attr-val">{_fmt_tok(row["generated_output"])} out · ${row["api_equiv_cost_usd"]:,.2f}</div>'
+            f'<div class="attr-val">{_fmt_tok(row["generated_output"])} out · {_cost_text(row.get("api_equiv_cost_usd"))}</div>'
             f'<div class="attr-sub">{row["sessions"]:,} sessions · {_esc(desc)}</div>'
             '</div>'
         )
@@ -383,12 +398,17 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
         cost_str = f"${r['api_equiv_cost_usd']:,.2f}" if r["api_equiv_cost_usd"] is not None else "Unpriced"
         share_w = max(2, min(100, r["output_share_pct"]))
         fast_tag = ' <span class="badge warn">fast</span>' if r.get("speed_tier") == "fast" else ""
+        opt_counts = "".join(
+            f' / {int(r.get(k) or 0)}{tag}'
+            for k, tag in (("result_file_sessions", "r"), ("protective_sessions", "p"))
+            if int(r.get(k) or 0)
+        )
         model_rows_html.append(
             f'<tr data-provider="{_esc(r["provider"])}">'
             f'<td><code>{_esc(r["model"])}</code>{fast_tag}</td>'
             f'<td><span class="badge prov-{_esc(r["provider"])}">{_esc(r["provider"])}</span></td>'
             f'<td>{_pricing_badge(r.get("pricing_source", "unpriced"))}</td>'
-            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r.get("sha_meta_sessions", 0)}s / {r.get("window_sessions", 0)}w / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n)</span></td>'
+            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r.get("sha_meta_sessions", 0)}s / {r.get("window_sessions", 0)}w / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n{opt_counts})</span></td>'
             f'<td class="num">{_fmt_tok(r["fresh_input"])}</td>'
             f'<td class="num muted">{_fmt_tok(r["cached_read"])}</td>'
             f'<td class="num"><strong>{_fmt_tok(r["generated_output"])}</strong></td>'
@@ -540,7 +560,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'<span>{len(fd["session_list"])} sessions</span>'
             f'<span>Out <b>{_fmt_tok(fd["generated_output"])}</b></span>'
             f'<span>Fresh {_fmt_tok(fd["fresh_input"])}</span>'
-            f'<span>Est ${fd["cost_usd"]:,.2f}</span>'
+            f'<span>Est {_cost_text(fd.get("cost_usd"))}</span>'
             f'</div></summary>'
             f'<div class="day-items">{"".join(sections)}</div>'
             '</details>'
@@ -572,6 +592,11 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             parts.append(f"{int(c['unobserved_paths'])} paths unobserved")
         if c.get("fallback_used"):
             parts.append(f"squash-fallback used ({int(c.get('fallback_commits') or 0)} commits)")
+        if int(c.get("pending_unmerged_commits") or 0):
+            parts.append(
+                f"{int(c['pending_unmerged_commits'])} PENDING_UNMERGED commits "
+                f"({int(c.get('pending_unmerged_lines') or 0):,} lines excluded)"
+            )
         return ", ".join(parts)
 
     head_cov_d = {**(dur.get("sampled_30d_coverage") or {}), "unobserved_lines": dur.get("sampled_30d_unobserved_lines") or 0}
@@ -628,6 +653,8 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     ]
     if not is_public or int(cb.get("EPISODE_DAY_MATCH") or 0) > 0:
         link_parts.append(f'<b>{cb.get("EPISODE_DAY_MATCH", 0)}</b> Day Episode')
+    if int(cb.get("RESULT_FILE") or 0) > 0:
+        link_parts.append(f'<b>{cb.get("RESULT_FILE", 0)}</b> Result File')
     pc = totals.get("pricing_coverage") or {}
     notice_sentences = [
         f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
@@ -649,6 +676,16 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'NoCheat Pre-Merge Gate: <b>{nc["total"]}</b> receipts (<b>{ncv.get("PASS", 0)}</b> PASS · <b>{ncv.get("BLOCK", 0)}</b> BLOCK · <b>{ncv.get("ABSTAIN", 0)}</b> ABSTAIN · {int(nc.get("survived_mutants_flagged") or 0)} surviving mutants caught).'
         )
     notice_html = " ".join(notice_sentences)
+
+    # Two-tier telemetry (IR keys from the joiner; recomputed from the feed for an IR built before v2.3)
+    tiers = {k: ir[k] for k in ("prefix_health", "loop_inflation") if k in ir}
+    if not tiers:
+        tiers = telemetry_tiers([s for fd in ir.get("feed", []) for s in fd.get("session_list", [])])
+    telemetry_html = (
+        '<section class="panel"><h2>Tier-1 Prefix Health / Tier-2 Loop Inflation</h2><pre class="muted">'
+        + _esc("\n".join(telemetry_lines(tiers)))
+        + '</pre></section>'
+    )
 
     right_panel_html = (
         '<div class="panel">'
@@ -758,7 +795,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
       <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
       <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
       <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
-      <div class="kpi"><strong>${totals["api_equiv_cost_usd"]:,.2f}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
+      <div class="kpi"><strong>{_cost_text(totals.get("api_equiv_cost_usd"))}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
       <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
       {kpi6_html}
     </div>
@@ -810,6 +847,8 @@ summary.day-head::-webkit-details-marker{{display:none}}
     </div>
     {right_panel_html}
   </section>
+
+  {telemetry_html}
 
   <section class="panel controls">
     <div class="toolbar">

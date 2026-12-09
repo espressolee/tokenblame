@@ -98,6 +98,27 @@ By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `
 | `TOKENBLAME_TERMINAL_ENV_KEYS` | Sets the comma-separated names of environment variables that can supply a terminal ID to `record-hook`. The first nonempty value wins. | Records no terminal ID. |
 | `TOKENBLAME_WORKTREE_ENV_KEYS` | Sets the comma-separated names of environment variables that can supply a worktree ID to `record-hook`. The first nonempty value wins. | Records no worktree ID. |
 | `TOKENBLAME_NOCHEAT` | Enables the read-only NoCheat verdict summary when set to `1`, `true`, `yes` or `on`. | Leaves the summary off and skips reading verdict receipts. |
+| `TOKENBLAME_RESULT_ROOTS` | Turns on the `RESULT_FILE` linkage tier. Lists results directories as shell-style patterns (for example `~/work/deliverables-*`), separated by the platform's path-list separator. A session with no commit or episode link that wrote `REPORT.md`, `*_REPORT.md`, `READOUT*.json`, `AUTOPSY.md` or `REVIEW_*.md` strictly below one of them is `RESULT_FILE_OUTCOME`. | No session is linked through a result file. |
+| `TOKENBLAME_REPORT_COMMAND` | Sets the command (for example `mytool send --type done`) whose `--report-path <file>` names a session's own report. A claim counts when its leading words and every listed `--flag value` match, and the file lies under `TOKENBLAME_RESULT_ROOTS`. | Only written files count as result files. |
+| `TOKENBLAME_PROTECTIVE_PATHS` | Lists path patterns. A high-burn session with no commit link whose working directory or repository is under one of them is `PROTECTIVE_VERDICT` (basis `CONFIGURED_PATH`) instead of `HIGH_BURN_NO_COMMIT`. | No session is protective. |
+| `TOKENBLAME_PROTECTIVE_TOKENS` | Sets comma-separated words (for example `audit,review`). A high-burn session whose working-directory path component contains one of them, split on `-`, `_` and `.`, is `PROTECTIVE_VERDICT` (basis `AUDIT_PATH`). | No path word makes a session protective. |
+| `TOKENBLAME_CONTROL_PLANE_PATHS` | Lists path patterns whose sessions count as control-plane spend in the `control_plane` summary column. | The column reports which setting is missing instead of a share. |
+
+### Summary telemetry and extra columns
+
+`tokenblame summary --json` also reports, over the same window:
+
+- **Tier-1 prefix health:** cache hit rate on turns 1–2 of each session segment and on short sessions (≤ 5 turns), per model.
+- **Tier-2 loop inflation:** cache reads per `VERIFIED_OUTCOME` session, and `RETRY_LOOP` flags when one tool repeats in more than 19 consecutive turns or more than 30 times in a session. Both thresholds are unvalidated defaults.
+- **Blind-spot columns:**
+  - `ttl_cliff`: Claude cache writes after gaps longer than 5 minutes.
+  - `claude_reasoning`: includes `CHAR_FALLBACK`, which estimates thinking tokens as characters ÷ 4 when a request has thinking text but reports no `thinking_tokens`.
+  - `output_per_diff_byte`, `compaction`, `rounds_to_merge` and `flagship_tier2`.
+  - `control_plane` and `gate_dwell`: available only when their settings are set.
+
+A value with no denominator is `null`, and the column names the input it is missing.
+
+Survival keeps AI commits that are not reachable from the measured snapshot, and have no squash-merge line match, out of the line denominator as `PENDING_UNMERGED`. It counts them separately.
 
 ---
 
@@ -148,7 +169,7 @@ To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2
 ## Epistemic Integrity Guarantees
 
 - **Strict Fidelity Separation:** Unexposed IDE transcripts or legacy unbucketed SQLite threads are never blended into exact 4-bucket totals; estimated byte-volume side ledgers (`ESTIMATED_TRANSCRIPT`) are reported separately.
-- **Honest API-Equivalent Pricing:** Uses a pinned rate table (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals. Rates are a static per-model snapshot with no per-request date, service-tier or modality. `gemini-2.5-flash` uses the Standard *text* rates from the 2026-12-01 Google AI Studio capture and is tagged `standard_text_assumed`, not `official`; audio, Batch and Free-tier usage, and Google's 2026-12-01 automatic routing to another model, are not modelled.
+- **Honest API-Equivalent Pricing:** Uses a pinned rate table (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals. A total, day, category or model row with no priced session behind it is `null` in JSON and `UNMEASURED` in text and HTML, never `$0.00`. Rates are a static per-model snapshot with no per-request date, service-tier or modality. `gemini-2.5-flash` uses the Standard *text* rates from the 2026-12-01 Google AI Studio capture and is tagged `standard_text_assumed`, not `official`; audio, Batch and Free-tier usage, and Google's 2026-12-01 automatic routing to another model, are not modelled.
 - **Transparent Causality Tiers:** Separately badges `1:1 HOOK` (receipt OID matched an existing commit and session ID), `SHA_META`, `WINDOW_HEURISTIC`, and `DAY_EPISODE` links. `DAY_EPISODE` has no commit evidence and still maps to the `VERIFIED_OUTCOME` attribution label for compatibility.
 
 ---

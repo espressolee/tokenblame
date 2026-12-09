@@ -193,6 +193,8 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         s["linked_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("linked_oids") or [])]
         s["reverted_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("reverted_oids") or [])]
         s["linked_episodes"] = [_hash_token("ep", str(e), eff_salt, 6) for e in (s.get("linked_episodes") or [])]
+        s["result_files"] = [_hash_token("rf", str(p), eff_salt, 8) for p in (s.get("result_files") or [])]
+        s.pop("result_candidates", None)
         s["forensics"] = _sanitize_forensics(s.get("forensics"))
 
     def scrub_episode(ep: dict[str, Any]) -> None:
@@ -231,5 +233,10 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
             scrub_episode(ep)
         for s in fd.get("session_list", []):
             scrub_session(s)
+
+    # The Tier-2 RETRY_LOOP list names sessions and repositories
+    for f in ((out.get("loop_inflation") or {}).get("retry_loop") or {}).get("top") or []:
+        f["session_id"] = _hash_token("sess", str(f.get("session_id") or ""), eff_salt, 8)
+        f["repo"] = map_repo(f.get("repo"))
 
     return out

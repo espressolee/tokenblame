@@ -18,7 +18,9 @@ from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
-PARSER_REVISION = "v2.2"
+# v2.3: new parsed fields (result_candidates, forensics turns/early_turns/max_streak/max_repeat, Claude
+# thinking/ttl/compactions, thinking char fallback, Antigravity per-step-day split); v2.2 rows must re-parse.
+PARSER_REVISION = "v2.3"
 COMMIT_STDOUT_RE = re.compile(
     r"\[(?:[\w./-]+(?:\s+\(root-commit\))?|detached HEAD)\s+([0-9a-f]{7,40})\]\s+\S"
 )
@@ -117,6 +119,160 @@ def _safe_tool_label(raw_name: Any, raw_input: Any = None) -> Optional[str]:
     verb = _extract_safe_cmd_verb(cmd_str)
     prefix = "Bash" if clean_name.lower() == "bash" else clean_name
     return f"{prefix}:{verb}" if verb else prefix
+
+
+# Deliverable files a session can be linked to (RESULT_FILE tier). The harvest keeps only these file
+# names; which directories count is the opt-in TOKENBLAME_RESULT_ROOTS setting, applied by the joiner,
+# so a settings change needs no re-parse.
+_DELIVERABLE_NAME_RE = re.compile(
+    r"^(?:REPORT\.md|[^/]+_REPORT\.md|READOUT[^/]*\.json|AUTOPSY\.md|REVIEW_[^/]+\.md)$"
+)
+_DELIVERABLE_WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
+_PATCH_TARGET_RE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+?)\s*$", re.M)
+_CODEX_CALL_FAILED_RE = re.compile(r"exit(?:_code|ed with code)\W{0,4}[1-9]|verification failed", re.I)
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", ";;"})
+_SIMPLE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
+REPORT_PATH_FLAG = "--report-path"
+
+
+def deliverable_target(path: Any, cwd: Optional[str] = None) -> Optional[str]:
+    """Normalized absolute path when `path` names a deliverable file (REPORT.md, *_REPORT.md, READOUT*.json,
+    AUTOPSY.md, REVIEW_*.md), else None. A relative path resolves against an absolute cwd; `~` is rejected."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    p = path.strip()
+    if p.startswith("~"):
+        return None
+    if not p.startswith("/"):
+        if not cwd or not str(cwd).startswith("/"):
+            return None
+        p = os.path.join(str(cwd), p)
+    p = os.path.normpath(p)
+    return p if _DELIVERABLE_NAME_RE.match(os.path.basename(p)) else None
+
+
+def _shell_command_text(raw_input: Any) -> str:
+    inp = raw_input
+    if isinstance(inp, str):
+        s = inp.strip()
+        if not s.startswith("{"):
+            return s
+        try:
+            inp = json.loads(s)
+        except ValueError:
+            return s
+    if not isinstance(inp, dict):
+        return ""
+    for k in ("command", "cmd", "CommandLine", "script"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+        if isinstance(v, list) and v:
+            parts = [str(x) for x in v]
+            return parts[-1] if len(parts) >= 3 and parts[-2] in ("-c", "-lc") else shlex.join(parts)
+    return ""
+
+
+def _report_claim_from_segment(seg: list[str]) -> Optional[dict[str, Any]]:
+    i = 0
+    while i < len(seg) and "=" in seg[i] and not seg[i].startswith("-"):
+        i += 1  # leading VAR=value assignments
+    words: list[str] = []
+    while i < len(seg) and not seg[i].startswith("-") and len(words) < 4:
+        w = os.path.basename(seg[i]) if not words else seg[i]
+        if not _SIMPLE_WORD_RE.match(w):
+            break
+        words.append(w)
+        i += 1
+    if not words:
+        return None
+    report: Optional[str] = None
+    opts: dict[str, str] = {}
+    j = i
+    while j < len(seg):
+        t = seg[j]
+        nxt = seg[j + 1] if j + 1 < len(seg) else None
+        if t == REPORT_PATH_FLAG:
+            report = nxt
+            j += 2
+            continue
+        if t.startswith(REPORT_PATH_FLAG + "="):
+            report = t.split("=", 1)[1]
+        elif t.startswith("--") and "=" in t:
+            k, v = t.split("=", 1)
+            if _SIMPLE_WORD_RE.match(v):
+                opts[k] = v
+        elif t.startswith("--") and nxt is not None and not nxt.startswith("-"):
+            if _SIMPLE_WORD_RE.match(nxt):
+                opts[t] = nxt  # free text (bodies, subjects with spaces) is never kept
+            j += 2
+            continue
+        j += 1
+    if not report:
+        return None
+    return {"path": report, "via": "report", "words": words, "opts": opts}
+
+
+def report_path_claims(command: str) -> list[dict[str, Any]]:
+    """`--report-path <file>` claims in a shell command, one per command segment, with the segment's leading
+    command words and its simple `--flag value` options (free-text values are dropped). The joiner keeps a
+    claim only when it matches the opt-in TOKENBLAME_REPORT_COMMAND. Unbalanced quotes give no claim."""
+    if not command or REPORT_PATH_FLAG not in command:
+        return []
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return []
+    out: list[dict[str, Any]] = []
+    seg: list[str] = []
+    for t in toks + [";"]:
+        if t in _SHELL_SEPARATORS:
+            claim = _report_claim_from_segment(seg)
+            if claim:
+                out.append(claim)
+            seg = []
+        else:
+            seg.append(t)
+    return out
+
+
+def _result_candidates_from_tool(raw_name: Any, raw_input: Any, cwd: Optional[str]) -> list[dict[str, Any]]:
+    """Deliverables a tool call writes (Write/Edit/MultiEdit/NotebookEdit target, apply_patch Add/Update
+    header) or names as the session's own report (`--report-path`). Reads, listings and mentions give []."""
+    name = str(raw_name or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    if name in _DELIVERABLE_WRITE_TOOLS and isinstance(raw_input, dict):
+        t = deliverable_target(raw_input.get("file_path") or raw_input.get("notebook_path"), cwd)
+        if t:
+            out.append({"path": t, "via": "write"})
+    elif name == "apply_patch":
+        if isinstance(raw_input, str):
+            text = raw_input
+        elif isinstance(raw_input, dict):
+            text = str(raw_input.get("input") or raw_input.get("patch") or "")
+        else:
+            text = ""
+        for c in _PATCH_TARGET_RE.findall(text):
+            t = deliverable_target(c, cwd)
+            if t:
+                out.append({"path": t, "via": "write"})
+    elif name in _SHELL_TOOL_NAMES:
+        for claim in report_path_claims(_shell_command_text(raw_input)):
+            t = deliverable_target(claim["path"], cwd)
+            if t:
+                out.append({**claim, "path": t})
+    uniq: list[dict[str, Any]] = []
+    for c in out:
+        if c not in uniq:
+            uniq.append(c)
+    return uniq
+
+
+def _add_result_candidate(rec: SessionRecord, cand: dict[str, Any]) -> None:
+    if cand not in rec.result_candidates:
+        rec.result_candidates.append(cand)
 
 
 _EXIT_CODE_RE = re.compile(r"(?:exit(?:ed with)? code|exit_code|returncode)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
@@ -271,10 +427,20 @@ def _build_forensics(
     ]
     top_tools = dict(tool_counter.most_common(6))
     err_summary = {k: int(v) for k, v in (tool_errors or Counter()).most_common(6) if v > 0}
+    early = turns[:2]
     out_fx: dict[str, Any] = {
         "top_spikes": top_spikes,
         "tool_counts": top_tools,
         "loop_warning": loop_warning,
+        # Telemetry inputs: turn count, turns 1-2 prefix buckets, loop counters T (streak) and x (repeat)
+        "turns": len(turns),
+        "early_turns": {
+            "n": len(early),
+            "fresh_input": int(sum(t[1] for t in early)),
+            "cached_read": int(sum(t[2] for t in early)),
+        },
+        "max_streak": int(max(max_streak.values(), default=0)),
+        "max_repeat": int(max(tool_counter.values(), default=0)),
     }
     if loop_kind is not None:
         out_fx["loop_kind"] = loop_kind
@@ -545,6 +711,7 @@ def _record_to_cache_dict(r: SessionRecord) -> dict[str, Any]:
         "estimated_output_tokens": r.estimated_output_tokens,
         "parent_session_id": r.parent_session_id,
         "transcript_oids": r.transcript_oids,
+        "result_candidates": r.result_candidates,
         "forensics": r.forensics,
     }
 
@@ -578,6 +745,7 @@ def _cache_dict_to_record(d: dict[str, Any]) -> SessionRecord:
         estimated_output_tokens=int(d.get("estimated_output_tokens", 0)),
         parent_session_id=d.get("parent_session_id"),
         transcript_oids=list(d.get("transcript_oids") or []),
+        result_candidates=[c for c in (d.get("result_candidates") or []) if isinstance(c, dict)],
         forensics=d.get("forensics"),
     )
 
@@ -590,6 +758,13 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
     tool_id_to_label: dict[str, str] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
+    # Per-request first line / first time / thinking text, and compact boundaries (line indexes)
+    extra: dict[str, dict[str, Any]] = {}
+    boundaries: list[int] = []
+    # (requestId, tool_use id, candidate); kept only when that tool_use got a tool_result that is not an error
+    rf_cands: list[tuple[str, str, dict[str, Any]]] = []
+    result_ids: set[str] = set()
+    error_ids: set[str] = set()
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -600,6 +775,14 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                             transcript_oids.append(oid)
                 has_usage = '"usage"' in line
                 has_tool_res = '"tool_result"' in line
+                if '"compact_boundary"' in line and not has_usage:
+                    try:
+                        cb = json.loads(line)
+                    except ValueError:
+                        cb = None
+                    if isinstance(cb, dict) and cb.get("subtype") == "compact_boundary":
+                        boundaries.append(idx)
+                        continue
                 if not has_usage and not has_tool_res:
                     continue
                 try:
@@ -615,6 +798,10 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                         for blk in content:
                             if isinstance(blk, dict) and blk.get("type") == "tool_result":
                                 tid = str(blk.get("tool_use_id") or "")
+                                if tid:
+                                    result_ids.add(tid)
+                                    if blk.get("is_error") is True or blk.get("isError") is True:
+                                        error_ids.add(tid)
                                 lbl = tool_id_to_label.get(tid) if tid else None
                                 if not tid or not lbl:
                                     continue
@@ -648,6 +835,19 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                                     tool_id_to_label[tid] = lbl
                                 if lbl not in cur_tools:
                                     cur_tools.append(lbl)
+                            rf_tid = str(blk.get("id") or "")
+                            if rf_tid:
+                                for cand in _result_candidates_from_tool(blk.get("name"), blk.get("input"), d.get("cwd")):
+                                    rf_cands.append((req_id, rf_tid, cand))
+                ex = extra.setdefault(req_id, {"first_idx": idx, "first_ts": d.get("timestamp") or "",
+                                               "think_chars": 0, "think_blocks": 0, "lines": set()})
+                line_id = d.get("uuid") or f"line-{idx}"
+                if line_id not in ex["lines"] and isinstance(content, list):
+                    ex["lines"].add(line_id)
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "thinking":
+                            ex["think_blocks"] += 1
+                            ex["think_chars"] += len(blk.get("thinking") or "")
                 dedup[req_id] = (
                     model,
                     speed_tier,
@@ -666,9 +866,14 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
-    for model, speed_tier, usage, ts, cwd, branch, is_side, req_tools in dedup.values():
+    # Per-key thinking counters and per-request timing rows for the TTL cliff / compaction windows
+    think_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
+    req_rows: list[dict[str, Any]] = []
+    req_key: dict[str, tuple[str, str, str]] = {}
+    for req_id, (model, speed_tier, usage, ts, cwd, branch, is_side, req_tools) in dedup.items():
         day, iso_ts, epoch_sec = _to_seoul_time(ts)
         key = (model, day, speed_tier)
+        req_key[req_id] = key
         rec = grouped.get(key)
         if rec is None:
             rec = SessionRecord(
@@ -700,10 +905,30 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
         rec.buckets.uncached_input += u_in
         rec.buckets.cache_write += c_wr
         rec.buckets.cached_read += c_rd
+        # thinking_tokens stays the only reasoning source when reported. Only when a request carries
+        # thinking text but no thinking_tokens is ~chars/4 (capped at output_tokens) moved from visible to
+        # reasoning, and the request is counted as CHAR_FALLBACK; generated_output is unchanged.
+        ex = extra.get(req_id) or {}
+        th = think_by_key.setdefault(key, {"blocks": 0, "token_count_requests": 0, "char_fallback_requests": 0,
+                                           "char_fallback_chars": 0, "char_fallback_est_tokens": 0})
+        th["blocks"] += int(ex.get("think_blocks") or 0)
+        if reas > 0:
+            th["token_count_requests"] += 1
+        elif ex.get("think_chars"):
+            est = min(outp, -(-int(ex["think_chars"]) // 4))
+            reas = est
+            th["char_fallback_requests"] += 1
+            th["char_fallback_chars"] += int(ex["think_chars"])
+            th["char_fallback_est_tokens"] += est
         # Anthropic usage.output_tokens already includes thinking_tokens; avoid double-counting.
         rec.buckets.visible_output += max(0, outp - reas)
         rec.buckets.reasoning_output += reas
         turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, max(outp, reas), req_tools))
+        cc = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+        req_rows.append({"key": key, "idx": int(ex.get("first_idx", 0)),
+                         "start": _to_seoul_time(ex.get("first_ts") or ts)[2], "end": epoch_sec, "cw": c_wr,
+                         "cw5": int(cc.get("ephemeral_5m_input_tokens") or 0),
+                         "cw1h": int(cc.get("ephemeral_1h_input_tokens") or 0), "read": "Read" in req_tools})
         if cwd and not rec.cwd:
             rec.cwd = cwd
         if branch and not rec.git_branch:
@@ -717,6 +942,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
         elif outcome == "success":
             tool_successes[lbl] += 1
 
+    req_rows.sort(key=lambda r: r["idx"])
+    ttl_by_key = _claude_ttl_gaps(req_rows)
+    comp_by_key = _claude_compactions(req_rows, boundaries)
     for key, rec in grouped.items():
         rec.forensics = _build_forensics(
             turns_by_key[key],
@@ -725,10 +953,71 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
             tool_successes=tool_successes,
             observed_results=observed_results,
         )
+        if rec.forensics is not None:
+            rec.forensics["thinking"] = think_by_key.get(key)
+            rec.forensics["ttl"] = ttl_by_key.get(key)
+            rec.forensics["compactions"] = comp_by_key.get(
+                key, {"boundaries": 0, "reads_before": 0, "reads_after": 0, "read_spike": 0})
+    for req_id, tool_id, cand in rf_cands:
+        rec = grouped.get(req_key.get(req_id))  # type: ignore[arg-type]
+        if rec is not None and tool_id in result_ids and tool_id not in error_ids:
+            _add_result_candidate(rec, cand)
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
     return out_recs
+
+
+TTL_GAP_SEC = 300.0  # Anthropic 5-minute cache TTL
+TTL_1H_SEC = 3600.0
+COMPACTION_WINDOW = 10
+
+
+def _claude_ttl_gaps(req_rows: list[dict[str, Any]]) -> dict[Any, dict[str, int]]:
+    """Per (model, day, speed) key: inter-request gaps > 300 s (5m TTL) and the cache_write of the request
+    that follows each gap (the cliff re-write estimate), split at 3600 s (1h TTL)."""
+    out: dict[Any, dict[str, int]] = {}
+    last: dict[Any, dict[str, Any]] = {}
+    for r in req_rows:
+        k = r["key"]
+        t = out.setdefault(k, {"cache_write_total": 0, "cache_write_5m": 0, "cache_write_1h": 0, "gaps_gt_300s": 0,
+                               "gaps_300_3600s": 0, "gaps_gt_3600s": 0, "spike_cache_write_after_gap": 0,
+                               "spike_cache_write_300_3600s": 0})
+        t["cache_write_total"] += r["cw"]
+        t["cache_write_5m"] += r["cw5"]
+        t["cache_write_1h"] += r["cw1h"]
+        prev = last.get(k)
+        if prev is not None and prev["end"] > 0 and r["start"] > 0:
+            gap = r["start"] - prev["end"]
+            if gap > TTL_GAP_SEC:
+                t["gaps_gt_300s"] += 1
+                t["spike_cache_write_after_gap"] += r["cw"]
+                if gap <= TTL_1H_SEC:
+                    t["gaps_300_3600s"] += 1
+                    t["spike_cache_write_300_3600s"] += r["cw"]
+                else:
+                    t["gaps_gt_3600s"] += 1
+        last[k] = r
+    return out
+
+
+def _claude_compactions(req_rows: list[dict[str, Any]], boundaries: list[int]) -> dict[Any, dict[str, int]]:
+    """Read calls in the 10 requests before vs after each compact_boundary line (attributed to the key of
+    the first request after the boundary)."""
+    out: dict[Any, dict[str, int]] = {}
+    for b in boundaries:
+        pos = next((i for i, r in enumerate(req_rows) if r["idx"] > b), None)
+        if pos is None:
+            continue
+        before = sum(1 for r in req_rows[max(0, pos - COMPACTION_WINDOW):pos] if r["read"])
+        after = sum(1 for r in req_rows[pos:pos + COMPACTION_WINDOW] if r["read"])
+        c = out.setdefault(req_rows[pos]["key"], {"boundaries": 0, "reads_before": 0, "reads_after": 0,
+                                                  "read_spike": 0})
+        c["boundaries"] += 1
+        c["reads_before"] += before
+        c["reads_after"] += after
+        c["read_spike"] += after - before
+    return out
 
 
 def parse_codex_rollout(path: Path) -> list[SessionRecord]:
@@ -748,6 +1037,12 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
+    # [call_id, candidate, (model, day) key or None until the next token_count]; kept only when the call has
+    # an output that does not report a failure
+    rf_cands: list[list[Any]] = []
+    rf_pending: list[list[Any]] = []
+    call_ok: dict[str, bool] = {}
+    last_key: Optional[tuple[str, str]] = None
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -783,8 +1078,27 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                         cid = str(payload.get("call_id") or payload.get("id") or "")
                         if cid:
                             call_id_to_label[cid] = lbl
+                    rf_cid = str(payload.get("call_id") or "")
+                    if rf_cid:
+                        raw_in = payload.get("input") if payload.get("type") == "custom_tool_call" else payload.get("arguments")
+                        if isinstance(raw_in, str) and raw_in.lstrip().startswith("{"):
+                            try:
+                                raw_in = json.loads(raw_in)
+                            except ValueError:
+                                pass
+                        for cand in _result_candidates_from_tool(payload.get("name"), raw_in, cwd):
+                            entry: list[Any] = [rf_cid, cand, None]
+                            rf_cands.append(entry)
+                            rf_pending.append(entry)
                 elif ev_type == "response_item" and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
                     cid = str(payload.get("call_id") or "")
+                    if cid:
+                        out_val = payload.get("output")
+                        out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val)
+                        call_ok[cid] = (
+                            _classify_tool_outcome(payload, explicit_result_present=True) != "error"
+                            and not _CODEX_CALL_FAILED_RE.search(out_txt or "")
+                        )
                     lbl = call_id_to_label.get(cid) if cid else None
                     if cid and lbl:
                         outcome = _classify_tool_outcome(payload, explicit_result_present=True)
@@ -852,6 +1166,10 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                     rec.buckets.reasoning_output += reas
                     turns_by_key[key].append((rec.request_count, u_in + cwrite, cached, max(outp, reas), list(pending_tools)))
                     pending_tools.clear()
+                    for entry in rf_pending:
+                        entry[2] = key
+                    rf_pending.clear()
+                    last_key = key
     except OSError:
         return []
 
@@ -871,6 +1189,10 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
             tool_successes=tool_successes,
             observed_results=observed_results,
         )
+    for call_id, cand, cand_key in rf_cands:
+        rec = grouped.get(cand_key or last_key)  # type: ignore[arg-type]
+        if rec is not None and call_ok.get(call_id):
+            _add_result_candidate(rec, cand)
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
@@ -1157,6 +1479,11 @@ def parse_antigravity_transcript(
     vol_path = full_path if full_path.exists() else path
     in_bytes = 0
     out_bytes = 0
+    # A token-less transcript used to be stamped as ONE record at its first line's time, so a conversation
+    # spanning several days landed wholly on its first day. Bytes are grouped by each step's own created_at
+    # day, with the latest step time per day: the same (day, latest step) anchor the token parsers use.
+    per_day: dict[str, list[Any]] = {}  # day -> [in_bytes, out_bytes, latest_epoch, iso_ts, lines]
+    cur_ts = first_ts
     try:
         with vol_path.open("r", encoding="utf-8", errors="replace") as vf:
             for line in vf:
@@ -1164,25 +1491,70 @@ def parse_antigravity_transcript(
                     d = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(d, dict):
+                    continue
                 if first_ts is None:
                     first_ts = d.get("created_at")
+                if d.get("created_at"):
+                    cur_ts = d.get("created_at")
+                s_day, s_iso, s_ep = _to_seoul_time(cur_ts if cur_ts is not None else first_ts)
+                slot = per_day.setdefault(s_day, [0, 0, 0.0, s_iso, 0])
+                slot[4] += 1
+                if s_ep > slot[2]:
+                    slot[2], slot[3] = s_ep, s_iso
                 ev_type = d.get("type")
                 if ev_type in ("PLANNER_RESPONSE", "CHECKPOINT") or d.get("thinking") or d.get("tool_calls"):
                     for k in ("content", "thinking"):
                         val = d.get(k)
                         if isinstance(val, str) and val:
-                            out_bytes += len(val.encode("utf-8", errors="replace"))
+                            n = len(val.encode("utf-8", errors="replace"))
+                            out_bytes += n
+                            slot[1] += n
                     tc = d.get("tool_calls")
                     if tc:
-                        out_bytes += len(json.dumps(tc, ensure_ascii=False).encode("utf-8", errors="replace"))
+                        n = len(json.dumps(tc, ensure_ascii=False).encode("utf-8", errors="replace"))
+                        out_bytes += n
+                        slot[1] += n
                 else:
                     val = d.get("content")
                     if isinstance(val, str) and val:
-                        in_bytes += len(val.encode("utf-8", errors="replace"))
+                        n = len(val.encode("utf-8", errors="replace"))
+                        in_bytes += n
+                        slot[0] += n
     except OSError:
         pass
 
+    if len(per_day) > 1 and (in_bytes + out_bytes) > 0:
+        day_recs: list[SessionRecord] = []
+        for s_day in sorted(per_day):
+            d_in, d_out, d_ep, d_iso, d_lines = per_day[s_day]
+            if d_in + d_out == 0:
+                continue
+            day_recs.append(SessionRecord(
+                session_id=conv_id,
+                provider="antigravity",
+                model="antigravity-ide",
+                status="UNEXPOSED_LOCALLY",
+                bucket_fidelity="estimated_transcript",
+                day=s_day,
+                timestamp=d_iso,
+                epoch_sec=d_ep,
+                cwd=cwd,
+                is_sidechain=is_sidechain,
+                parent_session_id=parent_id,
+                request_count=d_lines,
+                estimated_input_tokens=max(1, d_in // 4) if d_in else 0,
+                estimated_output_tokens=max(1, d_out // 4) if d_out else 0,
+            ))
+        if day_recs:
+            day_recs[-1].transcript_oids = transcript_oids
+            return day_recs
+
     day, iso_ts, epoch_sec = _to_seoul_time(first_ts)
+    if len(per_day) == 1:
+        ((only_day, only_slot),) = per_day.items()
+        if only_slot[2] > 0:
+            day, iso_ts, epoch_sec = only_day, only_slot[3], only_slot[2]
     if (in_bytes + out_bytes) > 0:
         fidelity = "estimated_transcript"
         est_in = max(1, in_bytes // 4) if in_bytes else 0
@@ -1221,18 +1593,31 @@ def harvest_all(
     agy_root: Optional[Path] = None,
     agy_db: Optional[Path] = None,
     use_default_roots: bool = True,
+    agy_cli_root: Optional[Path] = None,
+    agy_cli_db: Optional[Path] = None,
 ) -> tuple[list[SessionRecord], dict[str, Any]]:
-    """Harvest local agent stores using retention-safe incremental archive."""
+    """Harvest local agent stores using retention-safe incremental archive.
+
+    Antigravity has two independent stores with disjoint conversation ids: the IDE
+    (`~/.gemini/antigravity/brain`) and the CLI (`~/.gemini/antigravity-cli/brain`). Both are read-only
+    (files opened for reading, SQLite in `mode=ro`)."""
     if use_default_roots:
         claude_root = claude_root or Path.home() / ".claude" / "projects"
         codex_root = codex_root or Path.home() / ".codex"
         gemini_root = gemini_root or Path.home() / ".gemini" / "tmp"
         agy_root = agy_root or Path.home() / ".gemini" / "antigravity" / "brain"
         agy_db = agy_db or Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
-    elif agy_root and agy_db is None:
-        cand_db = agy_root.parent / "conversation_summaries.db"
-        if cand_db.exists():
-            agy_db = cand_db
+        agy_cli_root = agy_cli_root or Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        agy_cli_db = agy_cli_db or Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    else:
+        if agy_root and agy_db is None:
+            cand_db = agy_root.parent / "conversation_summaries.db"
+            if cand_db.exists():
+                agy_db = cand_db
+        if agy_cli_root and agy_cli_db is None:
+            cand_db = agy_cli_root.parent / "conversation_summaries.db"
+            if cand_db.exists():
+                agy_cli_db = cand_db
 
     cache = IncrementalCache(cache_db)
     records: list[SessionRecord] = []
@@ -1315,12 +1700,14 @@ def harvest_all(
     if gemini_root and gemini_root.exists():
         _collect("gemini_cli", sorted(gemini_root.glob("*/chats/*.json")), parse_gemini_cli_chat)
 
-    if agy_root and agy_root.exists():
-        agy_meta = load_antigravity_summaries(agy_db)
+    for kind, a_root, a_db in (("antigravity", agy_root, agy_db), ("antigravity_cli", agy_cli_root, agy_cli_db)):
+        if not a_root or not a_root.exists():
+            continue
+        agy_meta = load_antigravity_summaries(a_db)
         agy_recs = _collect(
-            "antigravity",
-            sorted(agy_root.glob("*/.system_generated/logs/transcript.jsonl")),
-            lambda p: parse_antigravity_transcript(p, agy_meta),
+            kind,
+            sorted(a_root.glob("*/.system_generated/logs/transcript.jsonl")),
+            lambda p, _meta=agy_meta: parse_antigravity_transcript(p, _meta),
         )
         if agy_meta:
             for r in agy_recs:
