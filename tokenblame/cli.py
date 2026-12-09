@@ -831,6 +831,9 @@ def main(argv=None) -> int:
             hooks_s = ", ".join(f"{k}={v}" for k, v in rep["hooks_status"].items())
             print(f"- 1:1 Provenance hooks: {hooks_s}")
             print(f"- Store: {rep['out_dir']} (sqlite={'yes' if rep['sqlite_store_exists'] else 'no'}, spool_records={rep['provenance_spool_records']})")
+            vz = rep.get("verified_zero")
+            if vz:
+                print(f"- {vz['why']}" + (f" Fix: {vz['fix']}" if vz.get("fix") else ""))
         return 0 if rep["status"] == "OK" else 1
     return 2
 

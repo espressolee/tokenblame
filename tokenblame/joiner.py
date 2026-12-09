@@ -438,6 +438,37 @@ def _record_linked_diff_bytes(sessions: list[SessionRecord], commits_by_oid: dic
                     commits_by_oid[oid]["diff_bytes"] = n
 
 
+# A Windows drive (`C:\`, `C:/`) or UNC (`\\server\share`) path, as Windows agents write `cwd`.
+_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")
+
+
+def _win_key(p: str) -> str:
+    """Separator- and drive-letter-insensitive form of a Windows path, for prefix comparison only."""
+    s = p.replace("\\", "/").rstrip("/")
+    return s[0].upper() + s[1:] if len(s) > 1 and s[1] == ":" else s
+
+
+def _resolve_windows_cwd(
+    cwd: str, repo_map: dict[str, tuple[str, str]],
+) -> Optional[tuple[str, str, str]]:
+    """Longest repo root that `cwd` equals or lies below, comparing Windows paths with either separator.
+
+    On POSIX a backslash is an ordinary filename character, so only drive/UNC-shaped paths get here."""
+    wc = _win_key(cwd)
+    best: Optional[str] = None
+    best_len = -1
+    for rroot in repo_map:
+        if not _WIN_PATH_RE.match(rroot):
+            continue
+        wr = _win_key(rroot)
+        if (wc == wr or wc.startswith(wr + "/")) and len(wr) > best_len:
+            best, best_len = rroot, len(wr)
+    if best is None:
+        return None
+    lane, rname = repo_map[best]
+    return (best, lane, rname)
+
+
 def resolve_cwd_to_repo(
     cwd: Optional[str],
     git_origin: Optional[str],
@@ -445,6 +476,12 @@ def resolve_cwd_to_repo(
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None)."""
     home_str = str(Path.home())
+
+    # 0. Windows drive/UNC cwd: match roots written with either separator (the returned root is the map key)
+    if cwd and _WIN_PATH_RE.match(cwd):
+        win = _resolve_windows_cwd(cwd, repo_map)
+        if win is not None:
+            return win
 
     # 1. Exact/prefix match (longest prefix wins for nested repos)
     if cwd:

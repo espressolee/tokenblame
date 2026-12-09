@@ -361,6 +361,10 @@ def measure_30d_line_survival(
             [
                 "git",
                 "--no-optional-locks",
+                # print non-ASCII paths verbatim: under git's default (quotepath=true) a unicode path
+                # comes back octal-escaped in quotes and its lines silently leave the denominator
+                "-c",
+                "core.quotepath=false",
                 "-C",
                 repo_root,
                 "show",

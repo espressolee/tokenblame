@@ -1,0 +1,80 @@
+"""P1 docs: README keeps only the core settings and links docs/advanced.md for the rest; the synthetic
+shareable demo is reproducible, small, and carries no real path or model name."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import re
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+CORE = {"TOKENBLAME_DIR", "TOKENBLAME_TZ", "TOKENBLAME_OPEN_COMMAND", "TOKENBLAME_SCAN_ROOTS"}
+
+
+def _table_vars(md: str) -> set[str]:
+    return set(re.findall(r"^\|\s*`(TOKENBLAME_[A-Z_]+)`\s*\|", md, re.M))
+
+
+def _source_vars() -> set[str]:
+    found: set[str] = set()
+    for p in (ROOT / "tokenblame").glob("*.py"):
+        found |= set(re.findall(r"TOKENBLAME_[A-Z_]+", p.read_text(encoding="utf-8")))
+    return found
+
+
+class TestReadmeSettingsSplit(unittest.TestCase):
+    def setUp(self):
+        self.readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.advanced = (ROOT / "docs" / "advanced.md").read_text(encoding="utf-8")
+
+    def test_readme_table_has_only_core_settings(self):
+        self.assertEqual(_table_vars(self.readme), CORE)
+
+    def test_readme_links_the_advanced_page(self):
+        self.assertIn("](docs/advanced.md)", self.readme)
+
+    def test_every_setting_the_code_reads_is_documented_once(self):
+        src = _source_vars()
+        adv = _table_vars(self.advanced)
+        self.assertEqual(src - CORE - adv, set(), "settings read by the code but not documented")
+        self.assertEqual(adv & CORE, set(), "core settings belong in the README table only")
+        self.assertEqual(adv - src, set(), "documented settings the code never reads")
+
+
+class TestSyntheticDemo(unittest.TestCase):
+    DEMO = ROOT / "docs" / "demo" / "shareable-observatory.html"
+
+    def _builder(self):
+        spec = importlib.util.spec_from_file_location("make_demo", ROOT / "docs" / "demo" / "make_demo.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_committed_demo_is_small_and_redacted(self):
+        data = self.DEMO.read_bytes()
+        self.assertLess(len(data), 500_000)
+        html = data.decode("utf-8")
+        from tokenblame.schema import MODEL_RATE_CARD_PER_1M
+        for real in MODEL_RATE_CARD_PER_1M:
+            self.assertNotIn(real, html)
+        for leak in ("/home/", "/Users/", "/tmp/", "/var/folders", "demo-service", "demo-web", "demo-cli",
+                     "dev@example.com", "claude-", "gpt-", "gemini-"):
+            self.assertNotIn(leak, html)
+        self.assertIn("shareable", html)
+        self.assertRegex(html, r"<code>demo-[a-z]+-model</code>")
+
+    def test_demo_regenerates_byte_identical(self):
+        mod = self._builder()
+        with tempfile.TemporaryDirectory() as td:
+            mod.main(["make_demo.py", td])
+            fresh = (Path(td) / mod.OUT_NAME).read_bytes()
+        self.assertEqual(fresh, self.DEMO.read_bytes(),
+                         "docs/demo is stale: run `python docs/demo/make_demo.py` and commit the result")
+
+    def test_readme_links_the_demo(self):
+        self.assertIn("docs/demo/shareable-observatory.html", (ROOT / "README.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

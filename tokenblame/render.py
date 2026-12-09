@@ -736,6 +736,22 @@ def render_observatory_html(
         )
     notice_html = " ".join(notice_sentences)
 
+    # Why VERIFIED is 0: only an exact 1:1 hook receipt verifies a session (an IR without the counter shows nothing)
+    receipts_n = cb.get("provenance_receipts_count")
+    verified_n = int((ab.get("VERIFIED_OUTCOME") or {}).get("sessions") or 0)
+    verified_zero_html = ""
+    if receipts_n is not None and verified_n == 0 and int(totals.get("measured_4bucket_sessions") or 0) > 0:
+        if int(receipts_n) == 0:
+            vz_txt = ('<strong>Why Verified is 0:</strong> 0 provenance receipts were recorded, so no session has an '
+                      'exact 1:1 commit link; SHA-Linked and Window-Linked are weaker evidence. To record exact links '
+                      'for Claude Code and Gemini CLI, run <code>tokenblame init</code>, then rebuild after the next '
+                      'agent commit.')
+        else:
+            vz_txt = (f'<strong>Why Verified is 0:</strong> {int(receipts_n):,} provenance receipt'
+                      f'{" was" if int(receipts_n) == 1 else "s were"} recorded but none matched a scanned commit and a '
+                      'harvested session (a rewritten commit or an unscanned repository falls back to the weaker tiers).')
+        verified_zero_html = f'<div class="notice" id="verified-zero">{vz_txt}</div>'
+
     # Two-tier telemetry (IR keys from the joiner; recomputed from the feed for an IR built before v2.3)
     tiers = {k: ir[k] for k in ("prefix_health", "loop_inflation") if k in ir}
     if not tiers:
@@ -860,6 +876,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     </div>
     <div class="attr-strip">{"".join(attr_cards_html)}</div>
     <div class="notice">{notice_html}</div>
+    {verified_zero_html}
   </header>
 
   <section class="panel">
