@@ -554,35 +554,57 @@ def _repo_cache_key(repo_root: str, head_oid: str, wt_heads: list[str]) -> str:
     return f"{head_oid}:{digest}"
 
 
+_NO_PROBE = object()
+_PROBE_WORKERS = 8
+
+
+def _probe_one_repo(repo_root: str) -> Optional[tuple[str, list[str]]]:
+    """(commit-cache key, worktree HEADs) of one repo, or None when it has no HEAD.
+
+    The commit log spans every ref and every linked worktree's HEAD, so the key must too: keying on this
+    checkout's HEAD alone served a stale list after a commit on another branch / linked worktree."""
+    if not os.path.isdir(repo_root):
+        return None
+    try:
+        hp = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except Exception:
+        return None
+    head_oid = hp.stdout.strip() if hp.returncode == 0 else ""
+    if not head_oid:
+        return None
+    wt_heads = _worktree_heads(repo_root)
+    return (_repo_cache_key(repo_root, head_oid, wt_heads), wt_heads)
+
+
+def _probe_repos(repo_roots: list[str]) -> dict[str, Optional[tuple[str, list[str]]]]:
+    """Probe many repos at once: each probe is three short read-only git children that wait on I/O,
+    so a warm build with dozens of repos no longer pays for them one after another."""
+    if len(repo_roots) <= 1:
+        return {r: _probe_one_repo(r) for r in repo_roots}
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(_PROBE_WORKERS, len(repo_roots))) as pool:
+        return dict(zip(repo_roots, pool.map(_probe_one_repo, repo_roots)))
+
+
 def _fetch_repo_commits_cached(
     repo_root: str,
     lane: str,
     repo_name: str,
     cache: Optional[IncrementalCache],
     since: str = "2025-10-01",
+    probe: Any = _NO_PROBE,
 ) -> list[dict[str, Any]]:
-    """Fetch non-merge commits from repo_root with HEAD-based cache."""
+    """Fetch non-merge commits from repo_root with HEAD-based cache (`probe`: one result of `_probe_repos`)."""
     if not os.path.isdir(repo_root):
         return []
-    head_oid = ""
-    try:
-        hp = _git_run(
-            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
-        if hp.returncode == 0:
-            head_oid = hp.stdout.strip()
-    except Exception:
+    probed = _probe_one_repo(repo_root) if probe is _NO_PROBE else probe
+    if not probed:
         return []
-
-    if not head_oid:
-        return []
-
-    # The log below spans every ref and every linked worktree's HEAD, so the cache key must too:
-    # keying on this checkout's HEAD alone served a stale list after a commit on another
-    # branch / linked worktree.
-    wt_heads = _worktree_heads(repo_root)
-    head_oid = _repo_cache_key(repo_root, head_oid, wt_heads)
+    head_oid, wt_heads = probed
     # The result also depends on the `--since` bound and on the day boundary (timezone).
     tz_tag = hashlib.sha256(
         f"{since}|{os.environ.get('TOKENBLAME_TZ', '')}|{resolve_local_tz()}".encode("utf-8")
@@ -819,9 +841,10 @@ def build_observatory_ir(
     commits_by_oid: dict[str, dict[str, Any]] = {c["oid"]: dict(c) for c in commits}
     if discover_repos and all_repos:
         cache = IncrementalCache(cache_db) if cache_db else None
+        probes = _probe_repos(list(all_repos))
         try:
             for rroot, (lane, rname) in all_repos.items():
-                for rc in _fetch_repo_commits_cached(rroot, lane, rname, cache):
+                for rc in _fetch_repo_commits_cached(rroot, lane, rname, cache, probe=probes.get(rroot)):
                     oid = rc["oid"]
                     if oid in commits_by_oid:
                         # Enrich missing subject / repo_root on existing gwl commit

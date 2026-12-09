@@ -162,7 +162,8 @@ def _build_once(
     ir_path = out_dir / "observatory-ir.json"
     html_path = out_dir / "observatory.html"
     sqlite_path = out_dir / "observatory.sqlite"
-    ir_path.write_text(json.dumps(ir, indent=2), encoding="utf-8")
+    # Compact: `indent` forces json's pure-Python encoder (0.87 s vs 0.12 s on a 64 MB IR) and 1.7x the bytes.
+    ir_path.write_text(json.dumps(ir, separators=(",", ":")), encoding="utf-8")
     html_path.write_text(html_out, encoding="utf-8")
     os.chmod(ir_path, 0o600)
     os.chmod(html_path, 0o600)
@@ -187,7 +188,7 @@ def _build_once(
             s_ir, view_mode="public" if view_mode == "auto" else view_mode, feed_days=feed_days)
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
-        s_ir_path.write_text(json.dumps(s_ir, indent=2), encoding="utf-8")
+        s_ir_path.write_text(json.dumps(s_ir, separators=(",", ":")), encoding="utf-8")
         s_html_path.write_text(s_html, encoding="utf-8")
         os.chmod(s_ir_path, 0o600)
         os.chmod(s_html_path, 0o600)
