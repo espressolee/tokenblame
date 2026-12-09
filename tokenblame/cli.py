@@ -507,8 +507,12 @@ def precheck_burn_command(
     min_output: int = 100_000,
     no_refresh: bool = False,
     defer_ack: bool = False,
+    out_format: str = "json",
 ) -> int:
     """Zero-LLM precheck for new HIGH_BURN_NO_COMMIT sessions.
+
+    stdout is the alert JSON (unchanged contract); `out_format="ko"` prints only its 5-line Korean
+    `alert_text_ko` instead, ready to forward as a message.
 
     Exit codes (fail-closed per H46):
       0 = threshold breached (alert candidate written to pending_burn_alert.json)
@@ -553,6 +557,7 @@ def precheck_burn_command(
     new_keys: list[str] = []
     new_cost = 0.0
     new_output = 0
+    priced = 0
 
     for fd in ir.get("feed", []):
         if fd.get("day", "") < cutoff_day:
@@ -567,9 +572,10 @@ def precheck_burn_command(
             new_keys.append(k)
             bk = s.get("buckets") or {}
             out_tok = int(bk.get("generated_output") or 0)
-            cost_val = float(s.get("api_equiv_cost_usd") or 0.0)
             new_output += out_tok
-            new_cost += cost_val
+            if s.get("api_equiv_cost_usd") is not None:
+                new_cost += float(s["api_equiv_cost_usd"])
+                priced += 1
             new_sessions.append(s)
 
     if not new_sessions or (new_cost < min_cost and new_output < min_output):
@@ -582,7 +588,7 @@ def precheck_burn_command(
             candidate_output=new_output,
             candidate_cost_usd=round(new_cost, 2),
         )
-        print("no new high-burn threshold breach")
+        print("[TokenBlame] 새 고소모 기준 초과 없음" if out_format == "ko" else "no new high-burn threshold breach")
         return 1
 
     new_sessions.sort(
@@ -599,7 +605,9 @@ def precheck_burn_command(
         "candidate_keys": new_keys,
         "new_sessions_count": len(new_sessions),
         "new_generated_output": new_output,
-        "new_api_equiv_cost_usd": round(new_cost, 2),
+        # Honest null: no priced session behind the sum means unmeasured, not $0.00
+        "new_api_equiv_cost_usd": round(new_cost, 2) if priced else None,
+        "priced_sessions_count": priced,
         "top_sessions": [
             {
                 "day": s.get("day"),
@@ -615,6 +623,7 @@ def precheck_burn_command(
         ],
         "html_url": f"file://{quote(str(html_path))}",
     }
+    alert_payload["alert_text_ko"] = burn_alert_text_ko(alert_payload, new_sessions[0], defer_ack)
     pending_path = out_dir / "pending_burn_alert.json"
     pending_path.write_text(json.dumps(alert_payload, indent=2), encoding="utf-8")
     os.chmod(pending_path, 0o600)
@@ -632,10 +641,41 @@ def precheck_burn_command(
         delivery_state=delivery_state,
         new_sessions_count=len(new_sessions),
         new_generated_output=new_output,
-        new_api_equiv_cost_usd=round(new_cost, 2),
+        new_api_equiv_cost_usd=alert_payload["new_api_equiv_cost_usd"],
     )
-    print(json.dumps(alert_payload, indent=2))
+    print(alert_payload["alert_text_ko"] if out_format == "ko" else json.dumps(alert_payload, indent=2))
     return 0
+
+
+def _k(n: int) -> str:
+    return f"{n / 1e6:.2f}M" if n >= 1e6 else f"{n / 1e3:.1f}K" if n >= 1e3 else str(n)
+
+
+def burn_alert_text_ko(p: dict, top: dict, defer_ack: bool) -> str:
+    """Exactly five short Korean lines: what, how much, the worst session, which threshold, what to do."""
+    n = int(p["new_sessions_count"])
+    th = p["thresholds"]
+    cost = p.get("new_api_equiv_cost_usd")
+    cost_s = "추정 비용 미측정" if cost is None else f"추정 비용 ${cost:,.2f}"
+    priced_s = f" (가격 있는 세션 {int(p.get('priced_sessions_count') or 0)}/{n})" if cost is not None else ""
+    tb = top.get("buckets") or {}
+    loop = (top.get("forensics") or {}).get("loop_warning") or "루프 경고 없음"
+    tcost = top.get("api_equiv_cost_usd")
+    breached = []
+    if cost is not None and cost >= float(th["min_cost"]):
+        breached.append(f"비용 ≥ ${float(th['min_cost']):,.2f} 초과")
+    if int(p["new_generated_output"]) >= int(th["min_output"]):
+        breached.append(f"출력 ≥ {_k(int(th['min_output']))} 초과")
+    lines = [
+        f"[TokenBlame] 고소모 무커밋 세션 {n}건 (최근 {int(th['days'])}일, {p['cutoff_day']}부터)",
+        f"합계: 출력 {_k(int(p['new_generated_output']))} 토큰 · {cost_s}{priced_s}",
+        f"최대: {top.get('day')} {top.get('repo_name') or top.get('lane') or '-'} · {top.get('model')} · "
+        f"출력 {_k(int(tb.get('generated_output') or 0))} · "
+        f"{'미측정' if tcost is None else f'${float(tcost):,.2f}'} · {loop}",
+        "기준: " + (" · ".join(breached) or "기준 초과"),
+        "확인: tokenblame open" + (" · 전달 후 tokenblame ack-burn-alert" if defer_ack else ""),
+    ]
+    return "\n".join(lines)
 
 
 def record_hook_command(
@@ -705,6 +745,8 @@ def main(argv=None) -> int:
     p.add_argument("--min-output", type=int, default=100_000)
     p.add_argument("--no-refresh", action="store_true")
     p.add_argument("--defer-ack", action="store_true", help="Do not commit dedup keys until ack-burn-alert runs")
+    p.add_argument("--format", choices=("json", "ko"), default="json", dest="out_format",
+                   help="stdout: alert JSON (default) or only its 5-line Korean alert text")
     p.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
     p.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
@@ -809,6 +851,7 @@ def main(argv=None) -> int:
         return precheck_burn_command(
             args.out_dir, args.gwl_dir, args.wl_root,
             args.days, args.min_cost, args.min_output, args.no_refresh, args.defer_ack,
+            out_format=args.out_format,
         )
     if args.cmd == "ack-burn-alert":
         return ack_burn_alert_command(args.out_dir)
