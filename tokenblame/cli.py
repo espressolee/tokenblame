@@ -46,6 +46,7 @@ from tokenblame.store import (
     query_window_rows,
     write_observatory_store,
 )
+from tokenblame.changes import changes_line, load_changes, record_build
 from tokenblame.columns import column_report, columns_headline
 from tokenblame.telemetry import telemetry_markdown, telemetry_tiers
 
@@ -168,6 +169,7 @@ def _build_once(
     os.chmod(ir_path, 0o600)
     os.chmod(html_path, 0o600)
 
+    since_last_build = record_build(out_dir, ir)
     commits_for_store = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
     outcomes_for_store = [ep for fd in ir.get("feed", []) for ep in fd.get("episode_list", [])]
     write_observatory_store(sqlite_path, ir, sessions, commits_for_store, outcomes_for_store)
@@ -181,6 +183,7 @@ def _build_once(
         "discovered_repos_count": ir["discovered_repos_count"],
         "harvest_stats": harvest_stats,
         "columns_headline": columns_headline([r for fd in ir.get("feed", []) for r in fd.get("session_list", [])]),
+        "since_last_build": since_last_build,
     }
     if shareable:
         s_ir = build_shareable_ir(ir)
@@ -353,6 +356,7 @@ def summary_command(
         payload["prefix_health"] = {"status": "UNMEASURED", "missing_denominator": missing}
         payload["loop_inflation"] = {"status": "UNMEASURED", "missing_denominator": missing}
 
+    payload["since_last_build"] = load_changes(out_dir)
     if as_json:
         print(json.dumps(payload, indent=2))
     else:
@@ -362,6 +366,9 @@ def summary_command(
         cost_s = f"${cost_v:,.2f}" if cost_v is not None else "UNMEASURED"
         print(f"# TokenBlame Observatory ({payload['window']})")
         print(f"- Generated: {payload['generated_at']}")
+        ch_line = changes_line(payload["since_last_build"])
+        if ch_line:
+            print(f"- {ch_line}")
         print(f"- Output: {mb['generated_output']:,} | Fresh Input: {mb['fresh_input']:,} | Cache Read: {mb['cached_read']:,} | Est. Cost: {cost_s}")
         print(telemetry_markdown(payload))
         print("\n## Top Models")
@@ -405,7 +412,11 @@ def open_command(
         "url": url,
         "html_path": str(html_path),
         "exists": html_path.exists(),
+        "since_last_build": load_changes(out_dir),
     }
+    ch_line = changes_line(info["since_last_build"])
+    if ch_line and not as_json:
+        print(ch_line)
     if dry_run:
         if as_json:
             print(json.dumps(info, indent=2))
@@ -766,6 +777,9 @@ def main(argv=None) -> int:
             est_s = f"${est_v:,.2f}" if est_v is not None else "UNMEASURED"
             print(f"- Tokens: Out {mb['generated_output']:,} | Fresh {mb['fresh_input']:,} | CacheRead {mb['cached_read']:,} | Est. {est_s}")
             print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")
+            ch_line = changes_line(res.get("since_last_build"))
+            if ch_line:
+                print(f"- {ch_line}")
             pf = res.get("pricing_file")
             if pf:
                 print(f"- Pricing file: priced {pf['priced_sessions']:,} sessions across {len(pf['by_model'])} models "
