@@ -8,6 +8,7 @@ import shutil
 import sys
 from typing import Any
 
+from tokenblame.optin import optional_settings
 from tokenblame.provenance import resolve_default_observatory_dir
 from tokenblame.schema import resolve_local_tz
 
@@ -282,6 +283,7 @@ def run_doctor(
     sqlite_path = obs_dir / "observatory.sqlite"
     return {
         "verified_zero": verified_zero_hint(spool_records, hooks_status),
+        "optional_settings": optional_settings(obs_dir),
         "status": "OK" if git_path and sys.version_info >= (3, 11) else "WARN",
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "git_available": bool(git_path),

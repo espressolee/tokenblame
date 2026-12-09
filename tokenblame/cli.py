@@ -48,6 +48,7 @@ from tokenblame.store import (
 )
 from tokenblame.changes import changes_line, load_changes, record_build
 from tokenblame.columns import column_report, columns_headline
+from tokenblame.optin import optional_settings_lines
 from tokenblame.telemetry import telemetry_markdown, telemetry_tiers
 
 # Optional integrations: unset (None) unless the matching TOKENBLAME_* variable is exported.
@@ -849,6 +850,8 @@ def main(argv=None) -> int:
             vz = rep.get("verified_zero")
             if vz:
                 print(f"- {vz['why']}" + (f" Fix: {vz['fix']}" if vz.get("fix") else ""))
+            if rep.get("optional_settings"):
+                print("\n".join(optional_settings_lines(rep["optional_settings"])))
         return 0 if rep["status"] == "OK" else 1
     return 2
 
