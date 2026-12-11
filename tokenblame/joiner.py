@@ -28,6 +28,7 @@ from tokenblame.gitenv import clean_git_env
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
 from tokenblame.schema import (
+    ESTIMATED_PRICING_SOURCE,
     SCHEMA_VERSION,
     USER_PRICING_SOURCE,
     SessionRecord,
@@ -1496,17 +1497,38 @@ def build_observatory_ir(
     alias_or_fast_sess = sum(
         m["sessions"]
         for m in by_model.values()
-        if m["pricing_source"] not in ("official_snapshot", "unpriced", USER_PRICING_SOURCE)
+        if m["pricing_source"] not in ("official_snapshot", "unpriced", USER_PRICING_SOURCE, ESTIMATED_PRICING_SOURCE)
     )
     official_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == "official_snapshot")
     user_file_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == USER_PRICING_SOURCE)
+    est_models = [m for m in by_model.values() if m["pricing_source"] == ESTIMATED_PRICING_SOURCE]
+    est_out = sum(m["buckets"].generated_output for m in est_models)
     pricing_coverage = {
         "official_sessions": official_sess,
         "alias_or_fast_sessions": alias_or_fast_sess,
+        "estimated_sessions": sum(m["sessions"] for m in est_models),
+        "estimated_generated_output": est_out,
+        "estimated_output_pct": round(100.0 * est_out / tot_gen, 2),
         "user_file_sessions": user_file_sess,
         "unpriced_sessions": unpriced_sess,
         "unpriced_generated_output": unpriced_out,
         "unpriced_output_pct": round(100.0 * unpriced_out / tot_gen, 2),
+    }
+
+    def _subtotal(sources: Optional[set[str]] = None, exclude: Optional[set[str]] = None) -> Optional[float]:
+        rows = [m for m in by_model.values() if m["has_cost"]
+                and (sources is None or m["pricing_source"] in sources)
+                and (exclude is None or m["pricing_source"] not in exclude)]
+        return round(sum(m["cost_usd"] for m in rows), 2) if rows else None
+
+    official_srcs = {"official_snapshot", "official_fast_mode"}
+    # Separate subtotals; api_equiv_cost_usd stays the sum of all four (honest null when nothing is priced).
+    cost_subtotals = {
+        "official_usd": _subtotal(official_srcs),
+        "tier_alias_usd": _subtotal(exclude=official_srcs | {ESTIMATED_PRICING_SOURCE, USER_PRICING_SOURCE,
+                                                             "unpriced"}),
+        "estimated_usd": _subtotal({ESTIMATED_PRICING_SOURCE}),
+        "user_file_usd": _subtotal({USER_PRICING_SOURCE}),
     }
     for m in by_model.values():
         b: TokenBuckets = m["buckets"]
@@ -1740,6 +1762,7 @@ def build_observatory_ir(
             "api_equiv_cost_usd": round(total_cost_usd, 2) if total_has_cost else None,
             "cost_disclaimer": "PRICED_SUBSET_ESTIMATE_NOT_BILL_INCLUDES_ALIAS_TIERS",
             "pricing_coverage": pricing_coverage,
+            "cost_subtotals": cost_subtotals,
             "commits": len(all_commits),
             "episodes": len(episodes),
             "handoffs": len(handoffs or []),

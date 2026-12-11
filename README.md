@@ -5,7 +5,7 @@
 
 ![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
 
-**TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
+**TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **OpenCode** (its SQLite store, opened strictly read-only), **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
 
 ### How TokenBlame Fits Alongside Existing Tools
 

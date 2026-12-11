@@ -265,6 +265,7 @@ def _pricing_badge(src: str) -> str:
         "astra_tier_alias": ("commit", "astra-tier"),
         "tier_alias": ("commit", "tier-alias"),
         "user_pricing_file": ("commit", "user file"),
+        "alias_estimated": ("est", "alias/estimated"),
         "unpriced": ("warn", "unpriced"),
     }
     cls, lbl = cls_map.get(src, ("", src))
@@ -447,6 +448,29 @@ def render_observatory_html(
             f'<td class="num">{_esc(cost_str)}</td>'
             '</tr>'
         )
+
+    # Separate cost subtotals: official list prices, tier aliases, alias/estimated rows (never folded silently)
+    subs = totals.get("cost_subtotals") or {}
+    pc0 = totals.get("pricing_coverage") or {}
+    subtotal_rows_html = ""
+    if subs:
+        sub_meta = [
+            ("official-subtotal", "official_usd", _pricing_badge("official_snapshot"), "Official list prices (incl. fast 2x)"),
+            ("alias-subtotal", "tier_alias_usd", _pricing_badge("tier_alias"), "Tier aliases and assumed tiers"),
+            ("estimated-subtotal", "estimated_usd", _pricing_badge("alias_estimated"),
+             f'API-equivalent estimates ({int(pc0.get("estimated_sessions") or 0):,} sessions, '
+             f'{pc0.get("estimated_output_pct", 0.0)}% of output; sources in PRICING_REFERENCES)'),
+            ("user-subtotal", "user_file_usd", _pricing_badge("user_pricing_file"), "User pricing file"),
+        ]
+        subtotal_rows_html = "".join(
+            f'<tr class="subtotal" id="{rid}"><td colspan="2"><strong>Subtotal</strong></td><td>{badge}</td>'
+            f'<td colspan="5" class="muted">{_esc(desc)}</td><td class="num">{_cost_text(subs.get(key))}</td></tr>'
+            for rid, key, badge, desc in sub_meta
+            if subs.get(key) is not None
+        )
+
+    kpi_est_txt = (f" · {_cost_text(subs.get('estimated_usd'))} of it alias/estimated"
+                   if subs.get("estimated_usd") is not None else "")
 
     heat_html, week_count = _heatmap_markup(ir["heatmap"])
 
@@ -717,9 +741,12 @@ def render_observatory_html(
     pc = totals.get("pricing_coverage") or {}
     user_file_n = int(pc.get("user_file_sessions") or 0)
     user_file_txt = f" · <b>{user_file_n:,}</b> user pricing file" if user_file_n else ""
+    est_n = int(pc.get("estimated_sessions") or 0)
+    est_usd = (totals.get("cost_subtotals") or {}).get("estimated_usd")
+    est_txt = (f" · <b>{est_n:,}</b> alias/estimated ({_cost_text(est_usd)} separate subtotal)" if est_n else "")
     notice_sentences = [
         f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
-        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
+        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt}{est_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
     ]
     if int(totals.get("unexposed_sessions") or 0) > 0:
         est = totals.get("estimated_transcript") or {}
@@ -818,6 +845,8 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}
 th,td{{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}}
 th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
 .num{{text-align:right;font-variant-numeric:tabular-nums}}
+tfoot tr.subtotal td{{background:rgba(8,14,24,.55);font-size:12px}}
+tfoot tr.subtotal:first-child td{{border-top:1px solid var(--line)}}
 .muted{{color:var(--muted)}}
 .badge{{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}}
 .badge.ok{{color:var(--ok);border-color:rgba(80,250,123,.35);background:rgba(80,250,123,.1)}}
@@ -827,6 +856,8 @@ th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.0
 .badge.prov-codex{{color:#75e0c2;border-color:rgba(117,224,194,.35)}}
 .badge.prov-gemini_cli{{color:#77a7ff;border-color:rgba(119,167,255,.35)}}
 .badge.prov-antigravity{{color:#ffd166;border-color:rgba(255,209,102,.35)}}
+.badge.prov-opencode{{color:#ff9ec4;border-color:rgba(255,158,196,.35)}}
+.badge.est{{color:#e7b8ff;border:1px dashed rgba(231,184,255,.75);background:repeating-linear-gradient(135deg,rgba(231,184,255,.10) 0 5px,transparent 5px 10px)}}
 .bar-wrap{{display:flex;align-items:center;gap:8px;min-width:110px}}
 .bar-fill{{height:7px;border-radius:4px;background:linear-gradient(90deg,var(--accent2),var(--accent))}}
 .panel-head{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}}
@@ -872,7 +903,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
       <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
       <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
       <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
-      <div class="kpi"><strong>{_cost_text(totals.get("api_equiv_cost_usd"))}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
+      <div class="kpi"><strong>{_cost_text(totals.get("api_equiv_cost_usd"))}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast{kpi_est_txt}</small></div>
       <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
       {kpi6_html}
     </div>
@@ -891,6 +922,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
         <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
         <button type="button" class="prov-btn" data-provider="claude" aria-pressed="false">Claude</button>
         <button type="button" class="prov-btn" data-provider="codex" aria-pressed="false">Codex</button>
+        <button type="button" class="prov-btn" data-provider="opencode" aria-pressed="false">OpenCode</button>
         <button type="button" class="prov-btn" data-provider="gemini_cli" aria-pressed="false">Gemini CLI</button>
         <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>
       </div>
@@ -901,6 +933,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
           <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / SHA-linked / Window-linked / Explore / High-Burn / Non-Git">Sessions (V/S/W/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
         </thead>
         <tbody id="model-tbody">{"".join(model_rows_html)}</tbody>
+        <tfoot>{subtotal_rows_html}</tfoot>
       </table>
     </div>
   </section>

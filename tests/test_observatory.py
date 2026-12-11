@@ -61,8 +61,9 @@ class TestObservatoryAdversarial(unittest.TestCase):
         self.assertEqual(rates_fast, (8.0, 10.0, 0.4, 40.0))
         self.assertEqual(src_fast, "official_fast_mode")
 
-        # Unpriced Mythos/Fable & auto-review models must return None (never fabricate)
-        for m in ("claude-fable-5-2", "codex-auto-review", "unknown-custom-v9"):
+        # Models with no card row & auto-review must return None (never fabricate). v2.4: claude-fable-* has
+        # alias/estimated rows (tests/test_v24.py), so a Mythos id stands in for "not on the card".
+        for m in ("claude-mythos-5-2", "codex-auto-review", "unknown-custom-v9"):
             rates_u, src_u = resolve_model_pricing(m)
             self.assertIsNone(rates_u)
             self.assertEqual(src_u, "unpriced")
@@ -360,9 +361,12 @@ class TestObservatoryAdversarial(unittest.TestCase):
         self.assertEqual(rates, (4.0, 5.0, 0.2, 20.0))
         self.assertEqual(src, "official_snapshot")
 
+        # v2.4: gemini-4-neon-high is an alias/estimated row; an unknown Gemini 4 variant stays unpriced
         rates_g4, src_g4 = resolve_model_pricing("gemini-4-neon-high")
-        self.assertIsNone(rates_g4)
-        self.assertEqual(src_g4, "unpriced")
+        self.assertEqual((rates_g4, src_g4), ((3.0, 3.0, 0.15, 15.0), "alias_estimated"))
+        rates_x, src_x = resolve_model_pricing("gemini-4-xenon-high")
+        self.assertIsNone(rates_x)
+        self.assertEqual(src_x, "unpriced")
 
     def test_parallel_two_sessions_same_repo_1to1_hook_separation(self):
         repo_root = "/Users/me/projects/concurrent-repo"
@@ -689,7 +693,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
         repo_root = "/Users/me/projects/sample-notes"
         now_ep = dt.datetime.fromisoformat("2026-11-15T12:00:00+09:00").timestamp()
         s_unpriced = SessionRecord(
-            session_id="sess-ep-only", provider="claude", model="claude-fable-5-2",
+            session_id="sess-ep-only", provider="claude", model="claude-mythos-5-2",
             status="MEASURED", bucket_fidelity="4_bucket", day="2026-11-15",
             timestamp="2026-11-15T12:00:00+09:00", epoch_sec=now_ep,
             cwd=repo_root, buckets=TokenBuckets(visible_output=10_000),

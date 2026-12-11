@@ -10,7 +10,7 @@ import re
 import shlex
 import sqlite3
 from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 from tokenblame.fsutil import open_private_file
@@ -1636,6 +1636,144 @@ def parse_antigravity_transcript(
     ]
 
 
+OPENCODE_STATUS_OUTCOME = {"completed": "success", "error": "error"}
+
+
+def _open_sqlite_read_only(db_path: Path) -> sqlite3.Connection:
+    """Open a SQLite file strictly read-only (`file:...?mode=ro` URI, `PRAGMA query_only`).
+
+    With no `-wal` beside it the file is also opened `immutable=1`, so SQLite creates no `-wal`/`-shm` file
+    next to it; a live WAL database (`-wal` present) is read in plain `mode=ro`. Never writes or migrates."""
+    p = Path(db_path).resolve()
+    query = "mode=ro" if p.with_name(p.name + "-wal").exists() else "mode=ro&immutable=1"
+    conn = sqlite3.connect(f"file:{quote(str(p))}?{query}", uri=True)
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _opencode_tool_input(raw: Any) -> dict[str, Any]:
+    inp = dict(raw) if isinstance(raw, dict) else {}
+    if "file_path" not in inp:
+        for k in ("filePath", "path"):
+            if isinstance(inp.get(k), str):
+                inp["file_path"] = inp[k]
+                break
+    return inp
+
+
+def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
+    """Parse OpenCode's SQLite store (`session_v2` / `session_message` / `session_part`) read-only.
+
+    One record per (session, model, local day); one turn per assistant message. Token buckets come from the
+    message's `tokens` (`input` = uncached input, `cache.read`, `cache.write`, `output`, `reasoning`). Only model
+    ids, token counts, times, the session directory and privacy-safe tool labels/statuses are read; prompt,
+    reply, reasoning and tool-output text never are. An unrecognised schema gives []."""
+    try:
+        conn = _open_sqlite_read_only(db_path)
+    except sqlite3.Error:
+        return []
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"session_v2", "session_message", "session_part"} <= tables:
+            return []
+        sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
+        for sid, directory, parent in conn.execute("SELECT id, directory, parent_id FROM session_v2"):
+            sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
+        parts: dict[str, list[tuple[str, str, Any]]] = {}
+        for mid, pdata in conn.execute(
+            "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
+        ):
+            try:
+                pd = json.loads(pdata)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(pd, dict):
+                continue
+            state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+            parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
+                                                   str(state.get("status") or ""), state.get("input")))
+        msgs = conn.execute(
+            "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
+            "ORDER BY session_id, seq, time_created"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    grouped: dict[tuple[str, str, str], SessionRecord] = {}
+    turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    outs_by_key: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+    errors: Counter[str] = Counter()
+    successes: Counter[str] = Counter()
+    for mid, sid, t_created, raw in msgs:
+        try:
+            d = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        model_obj = d.get("model") if isinstance(d.get("model"), dict) else {}
+        model = str(model_obj.get("id") or d.get("modelID") or "opencode-unknown")
+        tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else None
+        if tok is None:
+            continue
+        cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+        ts = (d.get("time") or {}).get("created") if isinstance(d.get("time"), dict) else None
+        day, iso_ts, epoch_sec = _to_seoul_time(ts or t_created)
+        sid = str(sid)
+        cwd, parent = sessions.get(sid, (None, None))
+        key = (sid, model, day)
+        rec = grouped.get(key)
+        if rec is None:
+            rec = SessionRecord(session_id=sid, provider="opencode", model=model, status="MEASURED",
+                                bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                                cwd=cwd, is_sidechain=bool(parent), parent_session_id=parent)
+            grouped[key] = rec
+            turns_by_key[key] = []
+            outs_by_key[key] = []
+        if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
+            rec.epoch_sec = epoch_sec
+            rec.timestamp = iso_ts
+        rec.request_count += 1
+        u_in = int(tok.get("input") or 0)
+        c_rd = int(cache.get("read") or 0)
+        c_wr = int(cache.get("write") or 0)
+        outp = int(tok.get("output") or 0)
+        reas = int(tok.get("reasoning") or 0)
+        rec.buckets.uncached_input += u_in
+        rec.buckets.cache_write += c_wr
+        rec.buckets.cached_read += c_rd
+        rec.buckets.visible_output += outp
+        rec.buckets.reasoning_output += reas
+        labels: list[str] = []
+        t_out: dict[str, str] = {}
+        for name, status, inp in parts.get(str(mid), []):
+            tool_in = _opencode_tool_input(inp)
+            lbl = _safe_tool_label(name, tool_in)
+            if not lbl:
+                continue
+            if lbl not in labels:
+                labels.append(lbl)
+            o = OPENCODE_STATUS_OUTCOME.get(status, "unknown")
+            prev = t_out.get(lbl)
+            if prev is None or o == "success" or (o == "error" and prev == "unknown"):
+                t_out[lbl] = o
+            if o == "error":
+                errors[lbl] += 1
+            elif o == "success":
+                successes[lbl] += 1
+                for cand in _result_candidates_from_tool(name, tool_in, cwd):
+                    _add_result_candidate(rec, cand)
+        turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, outp + reas, labels))
+        outs_by_key[key].append(t_out)
+    observed = sum(errors.values()) + sum(successes.values())
+    for key, rec in grouped.items():
+        rec.forensics = _build_forensics(turns_by_key[key], rec, tool_errors=errors, tool_successes=successes,
+                                         observed_results=observed, turn_outcomes=outs_by_key[key])
+    return list(grouped.values())
+
+
 def harvest_all(
     cache_db: Path,
     claude_root: Optional[Path] = None,
@@ -1646,13 +1784,16 @@ def harvest_all(
     use_default_roots: bool = True,
     agy_cli_root: Optional[Path] = None,
     agy_cli_db: Optional[Path] = None,
+    opencode_db: Optional[Path] = None,
 ) -> tuple[list[SessionRecord], dict[str, Any]]:
     """Harvest local agent stores using retention-safe incremental archive.
 
     Antigravity has two independent stores with disjoint conversation ids: the IDE
     (`~/.gemini/antigravity/brain`) and the CLI (`~/.gemini/antigravity-cli/brain`). Both are read-only
-    (files opened for reading, SQLite in `mode=ro`)."""
+    (files opened for reading, SQLite in `mode=ro`). OpenCode (`~/.local/share/opencode/opencode.db`) is read
+    with a `file:...?mode=ro` URI on every build; it is never written or migrated."""
     if use_default_roots:
+        opencode_db = opencode_db or Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         claude_root = claude_root or Path.home() / ".claude" / "projects"
         codex_root = codex_root or Path.home() / ".codex"
         gemini_root = gemini_root or Path.home() / ".gemini" / "tmp"
@@ -1678,6 +1819,7 @@ def harvest_all(
         "codex_sqlite_only": 0,
         "retained_purged_files": 0,
         "retained_purged_records": 0,
+        "opencode_sessions": 0,
     }
 
     def _collect(root_kind: str, files: list[Path], parser_fn) -> list[SessionRecord]:
@@ -1750,6 +1892,11 @@ def harvest_all(
 
     if gemini_root and gemini_root.exists():
         _collect("gemini_cli", sorted(gemini_root.glob("*/chats/*.json")), parse_gemini_cli_chat)
+
+    if opencode_db and Path(opencode_db).is_file():
+        oc_recs = parse_opencode_db(Path(opencode_db))
+        stats["opencode_sessions"] = len({r.session_id for r in oc_recs})
+        records.extend(oc_recs)
 
     for kind, a_root, a_db in (("antigravity", agy_root, agy_db), ("antigravity_cli", agy_cli_root, agy_cli_db)):
         if not a_root or not a_root.exists():

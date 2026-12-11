@@ -65,9 +65,60 @@ MODEL_RATE_CARD_PER_1M: dict[str, tuple[float, float, float, float, str]] = {
     # Free tiers were not opened, and there is no per-request date/route, so this is an explicit
     # assumption, not an `official_snapshot`.
     "gemini-2.5-flash": (0.30, 0.30, 0.03, 2.50, "standard_text_assumed"),
+    # v2.4 API-equivalent ESTIMATES (pricing_source "alias_estimated", own badge and own subtotal). The rates are
+    # the public list prices cited in PRICING_REFERENCES; they stay estimates because the logged sessions run on
+    # subscription plans and the logged model ids carry effort/tier suffixes no API price list names.
+    "claude-fable-5-2": (8.00, 10.00, 0.20, 40.00, "alias_estimated"),
+    "claude-fable-5-1": (10.00, 12.50, 0.25, 50.00, "alias_estimated"),
+    "claude-fable-5": (10.00, 12.50, 1.00, 50.00, "alias_estimated"),
+    # Gemini 4: implicit caching only (no cache-write charge listed), so the cache_write bucket is priced as input.
+    "gemini-4-neon": (3.00, 3.00, 0.15, 15.00, "alias_estimated"),
+    "gemini-4-carbon": (4.00, 4.00, 0.20, 20.00, "alias_estimated"),
+    "gemini-4-hydrogen": (1.50, 1.50, 0.075, 7.50, "alias_estimated"),
+    "gemini-4-argon": (4.00, 4.00, 0.20, 20.00, "alias_estimated"),
 }
+ESTIMATED_PRICING_SOURCE = "alias_estimated"
 
-_ANTHROPIC_FAST_ELIGIBLE = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"})
+_CLAUDE_PRICING_URL = "https://platform.claude.com/docs/en/about-claude/pricing"
+_GEMINI_PRICING_URL = "https://aistudio.google.com/docs/pricing"
+_CLAUDE_RULE = ("Claude API list price of this model id (base input; 5-minute cache write for the cache_write bucket; "
+                "cache hit; output). Estimate, not a bill: sessions run on a subscription plan and the logs do not "
+                "split 5-minute from 1-hour cache writes.")
+_GEMINI_RULE = ("Gemini Developer API paid tier, Standard price of the base model id (input; context-caching read; "
+                "output incl. thinking). Implicit caching only, so cache writes are priced as input. Logged ids with "
+                "an effort suffix (-minimal/-low/-medium/-high/-xhigh/-max/-default) or the -tiered infix map to the "
+                "base id. Estimate, not a bill: sessions run on a subscription plan (Antigravity, OpenCode).")
+# Where every alias/estimated rate comes from. `source_url` + `captured` (YYYY-MM-DD) cite a public price page;
+# `basis: "estimated"` with no URL means no public price exists and `rule` says how the rate was chosen.
+PRICING_REFERENCES: dict[str, dict[str, Optional[str]]] = {
+    "claude-fable-5-2": {"source_url": _CLAUDE_PRICING_URL, "captured": "2026-12-11",
+                         "basis": "official_reference", "rule": _CLAUDE_RULE},
+    "claude-fable-5-1": {"source_url": _CLAUDE_PRICING_URL, "captured": "2026-12-11",
+                         "basis": "official_reference", "rule": _CLAUDE_RULE},
+    "claude-fable-5": {"source_url": _CLAUDE_PRICING_URL, "captured": "2026-12-11",
+                       "basis": "official_reference", "rule": _CLAUDE_RULE},
+    "gemini-4-neon": {"source_url": _GEMINI_PRICING_URL, "captured": "2026-12-11",
+                      "basis": "official_reference", "rule": _GEMINI_RULE},
+    "gemini-4-carbon": {"source_url": _GEMINI_PRICING_URL, "captured": "2026-12-11",
+                        "basis": "official_reference", "rule": _GEMINI_RULE},
+    "gemini-4-hydrogen": {"source_url": _GEMINI_PRICING_URL, "captured": "2026-12-11",
+                          "basis": "official_reference", "rule": _GEMINI_RULE},
+    "gemini-4-argon": {"source_url": _GEMINI_PRICING_URL, "captured": "2026-12-11", "basis": "official_reference",
+                       "rule": _GEMINI_RULE + " Argon is listed as deprecated at the Carbon price ($4/$20); the page "
+                               "says requests route to gemini-4-carbon at Carbon rates from 2026-12-15. Earlier "
+                               "$2/$10 rates reported by third-party pages are unverified and not applied."},
+    "gemini-4-hydrogen-tiered": {"source_url": None, "captured": None, "basis": "estimated",
+                                 "rule": "No public price for a '-tiered' Hydrogen variant: priced as "
+                                         "gemini-4-hydrogen."},
+    "gemini-4-*-<effort>": {"source_url": None, "captured": None, "basis": "estimated",
+                            "rule": "No public price per effort level: an effort-suffixed id is priced as its base "
+                                    "gemini-4 model (thinking tokens are already billed as output there)."},
+}
+# gemini-4-<variant>[-tiered][-<effort>] -> gemini-4-<variant>
+_GEMINI4_ALIAS = re.compile(r"^(gemini-4-(?:neon|carbon|hydrogen|argon))(?:-tiered)?"
+                            r"(?:-(?:minimal|low|medium|high|xhigh|max|default))?$")
+
+_ANTHROPIC_FAST_ELIGIBLE = frozenset({"claude-opus-4-8", "claude-opus-5", "claude-opus-5-5", "claude-fable-5-2"})
 
 
 # Antigravity writes its internal enum (e.g. MODEL_PLACEHOLDER_M<n>) as `model` when a step's model
@@ -175,11 +226,16 @@ def resolve_model_pricing(
 
     row = MODEL_RATE_CARD_PER_1M.get(norm)
     if row is None:
+        m = _GEMINI4_ALIAS.match(norm)
+        row = MODEL_RATE_CARD_PER_1M.get(m.group(1)) if m else None
+    if row is None:
         return (None, "unpriced")
 
     r_in, r_cw, r_cr, r_out, source = row
     if is_fast and norm in _ANTHROPIC_FAST_ELIGIBLE:
-        return ((r_in * 2.0, r_cw * 2.0, r_cr * 2.0, r_out * 2.0), "official_fast_mode")
+        # an estimated row stays estimated in fast mode (2x, as for the official rows)
+        fast_src = "official_fast_mode" if source == "official_snapshot" else source
+        return ((r_in * 2.0, r_cw * 2.0, r_cr * 2.0, r_out * 2.0), fast_src)
     return ((r_in, r_cw, r_cr, r_out), source)
 
 
@@ -242,7 +298,7 @@ class TokenBuckets:
 class SessionRecord:
     """Normalized single-model segment of an agent session."""
     session_id: str
-    provider: str           # claude | codex | gemini_cli | antigravity
+    provider: str           # claude | codex | opencode | gemini_cli | antigravity
     model: str
     status: str             # MEASURED | UNEXPOSED_LOCALLY
     bucket_fidelity: str    # 4_bucket | total_only | unexposed

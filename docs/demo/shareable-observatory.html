@@ -34,6 +34,8 @@ table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}
 th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
 .num{text-align:right;font-variant-numeric:tabular-nums}
+tfoot tr.subtotal td{background:rgba(8,14,24,.55);font-size:12px}
+tfoot tr.subtotal:first-child td{border-top:1px solid var(--line)}
 .muted{color:var(--muted)}
 .badge{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}
 .badge.ok{color:var(--ok);border-color:rgba(80,250,123,.35);background:rgba(80,250,123,.1)}
@@ -43,6 +45,8 @@ th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06
 .badge.prov-codex{color:#75e0c2;border-color:rgba(117,224,194,.35)}
 .badge.prov-gemini_cli{color:#77a7ff;border-color:rgba(119,167,255,.35)}
 .badge.prov-antigravity{color:#ffd166;border-color:rgba(255,209,102,.35)}
+.badge.prov-opencode{color:#ff9ec4;border-color:rgba(255,158,196,.35)}
+.badge.est{color:#e7b8ff;border:1px dashed rgba(231,184,255,.75);background:repeating-linear-gradient(135deg,rgba(231,184,255,.10) 0 5px,transparent 5px 10px)}
 .bar-wrap{display:flex;align-items:center;gap:8px;min-width:110px}
 .bar-fill{height:7px;border-radius:4px;background:linear-gradient(90deg,var(--accent2),var(--accent))}
 .panel-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
@@ -107,6 +111,7 @@ summary.day-head::-webkit-details-marker{display:none}
         <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
         <button type="button" class="prov-btn" data-provider="claude" aria-pressed="false">Claude</button>
         <button type="button" class="prov-btn" data-provider="codex" aria-pressed="false">Codex</button>
+        <button type="button" class="prov-btn" data-provider="opencode" aria-pressed="false">OpenCode</button>
         <button type="button" class="prov-btn" data-provider="gemini_cli" aria-pressed="false">Gemini CLI</button>
         <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>
       </div>
@@ -117,6 +122,7 @@ summary.day-head::-webkit-details-marker{display:none}
           <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / SHA-linked / Window-linked / Explore / High-Burn / Non-Git">Sessions (V/S/W/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
         </thead>
         <tbody id="model-tbody"><tr data-provider="antigravity"><td><code>demo-ide-model</code></td><td><span class="badge prov-antigravity">antigravity</span></td><td><span class="badge warn">unpriced</span></td><td class="num">61 <span class="muted">(0v / 0s / 51w / 4e / 5h / 1n)</span></td><td class="num">2.01M</td><td class="num muted">22.58M</td><td class="num"><strong>853.7K</strong></td><td><div class="bar-wrap"><div class="bar-fill" style="width:25.34%"></div><span>25.34%</span></div></td><td class="num">Unpriced</td></tr><tr data-provider="claude"><td><code>demo-large-model</code></td><td><span class="badge prov-claude">claude</span></td><td><span class="badge commit">user file</span></td><td class="num">44 <span class="muted">(17v / 0s / 17w / 5e / 4h / 1n)</span></td><td class="num">1.64M</td><td class="num muted">14.63M</td><td class="num"><strong>801.9K</strong></td><td><div class="bar-wrap"><div class="bar-fill" style="width:23.81%"></div><span>23.81%</span></div></td><td class="num">$36.06</td></tr><tr data-provider="gemini_cli"><td><code>demo-fast-model</code></td><td><span class="badge prov-gemini_cli">gemini_cli</span></td><td><span class="badge commit">user file</span></td><td class="num">47 <span class="muted">(23v / 0s / 19w / 0e / 2h / 3n)</span></td><td class="num">1.46M</td><td class="num muted">15.31M</td><td class="num"><strong>682.0K</strong></td><td><div class="bar-wrap"><div class="bar-fill" style="width:20.25%"></div><span>20.25%</span></div></td><td class="num">$3.54</td></tr><tr data-provider="codex"><td><code>demo-coder-model</code></td><td><span class="badge prov-codex">codex</span></td><td><span class="badge commit">user file</span></td><td class="num">29 <span class="muted">(0v / 0s / 25w / 1e / 3h / 0n)</span></td><td class="num">933.2K</td><td class="num muted">9.84M</td><td class="num"><strong>551.1K</strong></td><td><div class="bar-wrap"><div class="bar-fill" style="width:16.36%"></div><span>16.36%</span></div></td><td class="num">$9.46</td></tr><tr data-provider="claude"><td><code>demo-small-model</code></td><td><span class="badge prov-claude">claude</span></td><td><span class="badge commit">user file</span></td><td class="num">39 <span class="muted">(20v / 0s / 11w / 5e / 2h / 1n)</span></td><td class="num">1.38M</td><td class="num muted">13.52M</td><td class="num"><strong>480.0K</strong></td><td><div class="bar-wrap"><div class="bar-fill" style="width:14.25%"></div><span>14.25%</span></div></td><td class="num">$5.21</td></tr></tbody>
+        <tfoot><tr class="subtotal" id="user-subtotal"><td colspan="2"><strong>Subtotal</strong></td><td><span class="badge commit">user file</span></td><td colspan="5" class="muted">User pricing file</td><td class="num">$54.27</td></tr></tfoot>
       </table>
     </div>
   </section>
