@@ -35,6 +35,18 @@ th,td{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}
 th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 tfoot tr.subtotal td{background:rgba(8,14,24,.55);font-size:12px}
+.tele-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:14px}
+.tele-card{min-width:0;padding:14px;border-radius:12px;border:1px solid var(--line);background:rgba(8,14,24,.65)}
+.tele-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 12px}
+.tele-head span{color:var(--muted);font:11px ui-monospace,monospace}
+.tele-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0}
+.tele-kpi{padding:10px 12px;border-radius:10px;border:1px solid rgba(119,167,255,.22);background:rgba(7,11,19,.55)}
+.tele-kpi b{display:block;font-size:18px;font-variant-numeric:tabular-nums}
+.tele-kpi span{color:var(--muted);font-size:11px}
+.tele-note{color:var(--muted);font-size:12px;margin:8px 0}
+.table-scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.tele-table{min-width:420px}
+.tele-table th,.tele-table td{padding:7px 8px}
 tfoot tr.subtotal:first-child td{border-top:1px solid var(--line)}
 .muted{color:var(--muted)}
 .badge{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}
@@ -148,13 +160,7 @@ summary.day-head::-webkit-details-marker{display:none}
     <div class="panel"><h2>Repository Survival &amp; Burn Leaderboard</h2><div class="mini-card"><div class="mini-top"><code>repo-03</code><span><span class="badge ok">99.2% HEAD retention</span> <span class="badge warn">FAILURE_LOOP(redacted)</span></span></div><div class="mini-meta">Projects · 71 sessions (13 verified / 0 sha / 49 window / 5 high-burn) · 60 commits</div><div class="mini-stats">Out: <b>1.12M</b> · Recent 30d lines at HEAD: <b>264/266</b> · Verified $3.24 / Burn $7.38</div></div><div class="mini-card"><div class="mini-top"><code>repo-01</code><span><span class="badge ok">95.7% HEAD retention</span> <span class="badge warn">FAILURE_LOOP(redacted)</span></span></div><div class="mini-meta">Projects · 72 sessions (28 verified / 0 sha / 33 window / 5 high-burn) · 60 commits</div><div class="mini-stats">Out: <b>1.00M</b> · Recent 30d lines at HEAD: <b>200/209</b> · Verified $7.08 / Burn $1.70</div></div><div class="mini-card"><div class="mini-top"><code>repo-02</code><span><span class="badge ok">97.4% HEAD retention</span> <span class="badge warn">FAILURE_LOOP(redacted)</span></span></div><div class="mini-meta">Projects · 71 sessions (19 verified / 0 sha / 41 window / 6 high-burn) · 60 commits</div><div class="mini-stats">Out: <b>961.4K</b> · Recent 30d lines at HEAD: <b>224/230</b> · Verified $5.20 / Burn $3.18</div></div></div>
   </section>
 
-  <section class="panel"><h2>Tier-1 Prefix Health / Tier-2 Loop Inflation</h2><pre class="muted">Tier-1 Prefix Health: turns 1-2 hit 90.0% | short (&lt;= 5 turns) hit 92.2% | early-turn coverage 220/220
-  - demo-ide-model: turns 1-2 90.2% (n=61) | short 97.8% (n=2)
-  - demo-fast-model: turns 1-2 90.3% (n=47) | short 86.2% (n=2)
-  - demo-large-model: turns 1-2 88.6% (n=44) | short 83.7% (n=2)
-  - demo-small-model: turns 1-2 90.4% (n=39) | short 96.3% (n=1)
-  - demo-coder-model: turns 1-2 90.9% (n=29) | short 93.3% (n=1)
-Tier-2 Loop Inflation: cached_read/verified session 1,264,582 (n=60) | cached_read/distinct outcome 1,264,582 (n=60) | RETRY_LOOP (same tool+command in &gt;=8 of 16 turns with no success or edit, or &gt;=5 consecutive failures within 16 turns): 0 flagged, 0 live in 24h, counters on 0 sessions</pre></section>
+  <section class="panel" id="telemetry"><h2>Prefix Health &amp; Loop Inflation</h2><div class="tele-grid"><div class="tele-card"><div class="tele-head"><strong>Tier-1 Prefix Health</strong><span>cached_read / (cached_read + fresh_input)</span></div><div class="tele-kpis"><div class="tele-kpi"><b>90.0%</b><span>turns 1-2 cache hit</span></div><div class="tele-kpi"><b>92.2%</b><span>short sessions (&lt;= 5 turns)</span></div><div class="tele-kpi"><b>220 / 220</b><span>early-turn coverage</span></div></div><div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th><th class="num">Turns 1-2</th><th class="num">n</th><th class="num">Short</th><th class="num">n</th></tr></thead><tbody><tr><td><code>demo-ide-model</code></td><td class="num">90.2%</td><td class="num muted">61</td><td class="num">97.8%</td><td class="num muted">2</td></tr><tr><td><code>demo-fast-model</code></td><td class="num">90.3%</td><td class="num muted">47</td><td class="num">86.2%</td><td class="num muted">2</td></tr><tr><td><code>demo-large-model</code></td><td class="num">88.6%</td><td class="num muted">44</td><td class="num">83.7%</td><td class="num muted">2</td></tr><tr><td><code>demo-small-model</code></td><td class="num">90.4%</td><td class="num muted">39</td><td class="num">96.3%</td><td class="num muted">1</td></tr><tr><td><code>demo-coder-model</code></td><td class="num">90.9%</td><td class="num muted">29</td><td class="num">93.3%</td><td class="num muted">1</td></tr></tbody></table></div></div><div class="tele-card"><div class="tele-head"><strong>Tier-2 Loop Inflation</strong><span>cached_read per verified outcome</span></div><div class="tele-kpis"><div class="tele-kpi"><b>1,264,582</b><span>cached_read / verified session (n=60)</span></div><div class="tele-kpi"><b>1,264,582</b><span>cached_read / distinct outcome (n=60)</span></div><div class="tele-kpi"><b>0</b><span>RETRY_LOOP sessions</span></div><div class="tele-kpi"><b>0</b><span>live in last 24h</span></div></div><p class="tele-note">Rule: same tool+command in &gt;=8 of 16 turns with no success or edit, or &gt;=5 consecutive failures within 16 turns. Window counters on 0 sessions; 220 rows parsed before v2.4 not evaluated.</p><div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th><th>Repo</th><th>Kind</th><th>Tool</th><th class="num">Count</th><th>Live</th></tr></thead><tbody><tr><td colspan="6" class="muted">No session tripped the windowed RETRY_LOOP rule.</td></tr></tbody></table></div></div></div></section>
 
   <section class="panel controls">
     <div class="toolbar">

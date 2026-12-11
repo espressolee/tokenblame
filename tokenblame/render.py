@@ -8,7 +8,7 @@ import html
 from typing import Any, Optional
 
 from tokenblame import __version__
-from tokenblame.telemetry import telemetry_lines, telemetry_tiers
+from tokenblame.telemetry import retry_rule_text, telemetry_tiers
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -332,6 +332,95 @@ def _forensics_line(fx: Any) -> str:
     if not parts:
         return ""
     return f'<div class="fx-line">{" | ".join(parts)}</div>'
+
+
+def _pct_txt(v: Any) -> str:
+    return "UNMEASURED" if v is None else f"{100.0 * float(v):.1f}%"
+
+
+def _int_txt(v: Any) -> str:
+    return "UNMEASURED" if v is None else f"{int(v):,}"
+
+
+_LIVE_BADGE = '<span class="badge warn">live</span>'
+
+
+def _tele_kpi(value: str, label: str) -> str:
+    return f'<div class="tele-kpi"><b>{_esc(value)}</b><span>{_esc(label)}</span></div>'
+
+
+def _telemetry_section(tiers: dict[str, Any]) -> str:
+    """Tier-1 Prefix Health and Tier-2 Loop Inflation as two responsive cards with KPI tiles and scrollable
+    tables (no inline styles, no script: the page CSP stays `default-src 'none'` with one hashed script)."""
+    ph = tiers.get("prefix_health") or {}
+    li = tiers.get("loop_inflation") or {}
+    head = '<section class="panel" id="telemetry"><h2>Prefix Health &amp; Loop Inflation</h2><div class="tele-grid">'
+    if "overall" not in ph or "retry_loop" not in li:
+        cards = "".join(
+            f'<div class="tele-card"><div class="tele-head"><strong>{title}</strong></div>'
+            f'<p class="tele-note">{_esc(str(d.get("missing_denominator", "UNMEASURED")))}</p></div>'
+            for title, d in (("Tier-1 Prefix Health", ph), ("Tier-2 Loop Inflation", li))
+        )
+        return head + cards + "</div></section>"
+
+    ov = ph["overall"]
+    cov = ph.get("coverage") or {}
+    short_max = ph.get("short_session_max_turns")
+    model_rows = "".join(
+        f'<tr><td><code>{_esc(model)}</code></td>'
+        f'<td class="num">{_pct_txt(v["turns_1_2"]["hit_rate"])}</td><td class="num muted">{v["turns_1_2"]["sessions"]:,}</td>'
+        f'<td class="num">{_pct_txt(v["short_sessions"]["hit_rate"])}</td><td class="num muted">{v["short_sessions"]["sessions"]:,}</td></tr>'
+        for model, v in sorted((ph.get("by_model") or {}).items(), key=lambda kv: -kv[1]["turns_1_2"]["sessions"])[:8]
+    ) or '<tr><td colspan="5" class="muted">No measured sessions.</td></tr>'
+    ph_notes = " ".join(_esc(str(c.get("missing_denominator"))) for c in (ov["turns_1_2"], ov["short_sessions"])
+                        if c.get("missing_denominator"))
+    tier1 = (
+        '<div class="tele-card">'
+        f'<div class="tele-head"><strong>Tier-1 Prefix Health</strong><span>{_esc(str(ph.get("definition", "")))}</span></div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(_pct_txt(ov["turns_1_2"]["hit_rate"]), "turns 1-2 cache hit")
+        + _tele_kpi(_pct_txt(ov["short_sessions"]["hit_rate"]), f"short sessions (<= {short_max} turns)")
+        + _tele_kpi(f'{int(cov.get("with_early_turns") or 0):,} / {int(cov.get("measured_sessions") or 0):,}',
+                    "early-turn coverage")
+        + '</div><div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th>'
+        '<th class="num">Turns 1-2</th><th class="num">n</th><th class="num">Short</th><th class="num">n</th></tr></thead>'
+        f'<tbody>{model_rows}</tbody></table></div>'
+        + (f'<p class="tele-note">Missing denominator: {ph_notes}</p>' if ph_notes else "")
+        + '</div>'
+    )
+
+    rl = li["retry_loop"]
+    flagged_rows = "".join(
+        f'<tr><td><code>{_esc(f.get("model") or "")}</code></td><td>{_esc(f.get("repo") or "-")}</td>'
+        f'<td>{_esc((f.get("kind") or "legacy").replace("_", " "))}</td>'
+        f'<td><code>{_esc(f.get("label") or "-")}</code></td><td class="num">{int(f.get("count") or 0)}</td>'
+        f'<td>{_LIVE_BADGE if f.get("live") else ""}</td></tr>'
+        for f in rl.get("top") or []
+    ) or '<tr><td colspan="6" class="muted">No session tripped the windowed RETRY_LOOP rule.</td></tr>'
+    li_note = li.get("missing_denominator")
+    tier2 = (
+        '<div class="tele-card">'
+        '<div class="tele-head"><strong>Tier-2 Loop Inflation</strong><span>cached_read per verified outcome</span></div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(_int_txt(li.get("cached_read_per_verified_session")),
+                    f'cached_read / verified session (n={int(li.get("verified_outcome_sessions") or 0):,})')
+        + _tele_kpi(_int_txt(li.get("cached_read_per_distinct_outcome")),
+                    f'cached_read / distinct outcome (n={int(li.get("distinct_verified_outcomes") or 0):,})')
+        + _tele_kpi(f'{int(rl.get("flagged_sessions") or 0):,}', "RETRY_LOOP sessions")
+        + _tele_kpi(f'{int(rl.get("live_24h_flagged") or 0):,}', "live in last 24h")
+        + '</div>'
+        f'<p class="tele-note">Rule: {_esc(retry_rule_text(rl.get("thresholds") or {}))}. Window counters on '
+        f'{int(rl.get("sessions_with_loop_counters") or 0):,} sessions'
+        + (f'; {int(rl["legacy_rows_not_evaluated"]):,} rows parsed before v2.4 not evaluated'
+           if rl.get("legacy_rows_not_evaluated") else "")
+        + '.</p>'
+        '<div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th><th>Repo</th><th>Kind</th>'
+        '<th>Tool</th><th class="num">Count</th><th>Live</th></tr></thead>'
+        f'<tbody>{flagged_rows}</tbody></table></div>'
+        + (f'<p class="tele-note">Missing denominator: {_esc(str(li_note))}</p>' if li_note else "")
+        + '</div>'
+    )
+    return head + tier1 + tier2 + "</div></section>"
 
 
 def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[dict[str, Any]]:
@@ -785,11 +874,7 @@ def render_observatory_html(
     tiers = {k: ir[k] for k in ("prefix_health", "loop_inflation") if k in ir}
     if not tiers:
         tiers = telemetry_tiers([s for fd in ir.get("feed", []) for s in fd.get("session_list", [])])
-    telemetry_html = (
-        '<section class="panel"><h2>Tier-1 Prefix Health / Tier-2 Loop Inflation</h2><pre class="muted">'
-        + _esc("\n".join(telemetry_lines(tiers)))
-        + '</pre></section>'
-    )
+    telemetry_html = _telemetry_section(tiers)
 
     right_panel_html = (
         '<div class="panel">'
@@ -846,6 +931,18 @@ th,td{{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}}
 th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
 .num{{text-align:right;font-variant-numeric:tabular-nums}}
 tfoot tr.subtotal td{{background:rgba(8,14,24,.55);font-size:12px}}
+.tele-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:14px}}
+.tele-card{{min-width:0;padding:14px;border-radius:12px;border:1px solid var(--line);background:rgba(8,14,24,.65)}}
+.tele-head{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 12px}}
+.tele-head span{{color:var(--muted);font:11px ui-monospace,monospace}}
+.tele-kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0}}
+.tele-kpi{{padding:10px 12px;border-radius:10px;border:1px solid rgba(119,167,255,.22);background:rgba(7,11,19,.55)}}
+.tele-kpi b{{display:block;font-size:18px;font-variant-numeric:tabular-nums}}
+.tele-kpi span{{color:var(--muted);font-size:11px}}
+.tele-note{{color:var(--muted);font-size:12px;margin:8px 0}}
+.table-scroll{{overflow-x:auto;-webkit-overflow-scrolling:touch}}
+.tele-table{{min-width:420px}}
+.tele-table th,.tele-table td{{padding:7px 8px}}
 tfoot tr.subtotal:first-child td{{border-top:1px solid var(--line)}}
 .muted{{color:var(--muted)}}
 .badge{{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}}
