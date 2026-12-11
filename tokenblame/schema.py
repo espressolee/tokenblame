@@ -137,6 +137,10 @@ def unknown_model_for(provider: str) -> str:
     return _UNKNOWN_MODEL_BY_PROVIDER.get(provider, f"{provider or 'unknown'}-unknown")
 
 
+# Trailing Claude effort / fast suffixes, in any order (`-max`, `-high-fast`, `-fast-high`, ...)
+_CLAUDE_SUFFIXES = re.compile(r"(?:-(?:fast|minimal|low|medium|high|xhigh|max|default))+$")
+
+
 def normalize_model_id(model_name: str) -> str:
     """Normalize provider prefixes, dotted Anthropic versions, and effort/fast suffixes."""
     if not model_name:
@@ -146,9 +150,16 @@ def normalize_model_id(model_name: str) -> str:
         m = m.split("/")[-1]
     if m.startswith("claude-"):
         m = re.sub(r"(\d+)\.(\d+)", r"\1-\2", m)
-        m = re.sub(r"-fast$", "", m)
-        m = re.sub(r"-(?:low|medium|high|xhigh)$", "", m)
+        m = _CLAUDE_SUFFIXES.sub("", m)
     return m
+
+
+def _has_fast_suffix(raw: str) -> bool:
+    """`-fast` at the end, or anywhere in a Claude id's trailing effort/fast suffix group."""
+    if raw.endswith("-fast"):
+        return True
+    m = _CLAUDE_SUFFIXES.search(raw) if raw.startswith("claude-") else None
+    return bool(m) and "fast" in m.group(0).split("-")
 
 
 USER_PRICING_SOURCE = "user_pricing_file"
@@ -218,7 +229,7 @@ def resolve_model_pricing(
         return (None, "unpriced")
     raw = model_name.lower().strip()
     norm = normalize_model_id(raw)
-    is_fast = (speed_tier == "fast") or raw.endswith("-fast")
+    is_fast = (speed_tier == "fast") or _has_fast_suffix(raw)
 
     user = _USER_RATES.get(norm) if _USER_RATES else None
     if user is not None:

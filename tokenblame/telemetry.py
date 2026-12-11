@@ -8,10 +8,11 @@ missing, never as 0%.
 Tier-2 Loop Inflation: cached_read per VERIFIED_OUTCOME session, and the RETRY_LOOP flag (v2.4), decided inside a
 sliding window of RETRY_WINDOW_TURNS consecutive turns, never over a whole session:
   - burst: the same call (tool label such as `Bash:pytest` plus identical arguments, compared by an in-memory hash
-    that is never stored) in >= RETRY_BURST_MIN_TURNS turns of the window with no progress in that window: no
-    file write/edit, no observed success of that call, and no change in what that call returned, or
+    that is never stored) in >= RETRY_BURST_MIN_TURNS turns of the window, all after the last progress for that
+    call: a file write/edit, an observed success of that call, or a change in what that call returned (timings,
+    timestamps and process ids are masked before results are compared), or
   - consecutive failures: >= RETRY_CONSEC_FAIL_MIN observed failures of one label in a row (no success of that
-    label between them), all inside one window.
+    label and no file edit between them), all inside one window.
 A long, healthy session (many calls spread over many turns, with successes or edits) is never flagged by its size.
 Rows parsed before v2.4 have no window counters and are not flagged. `live_24h_flagged` counts flagged sessions
 whose latest step is within 24h of `now_epoch`. Thresholds are unvalidated defaults.
@@ -56,9 +57,12 @@ def detect_retry_loop(
     arguments and result (never stored), `outcome` is "success" | "error" | "unknown". `turn_outcomes[i]`
     (label -> outcome) fills outcomes for bare labels; None means no result data.
 
-    Burst: one (label, command) in >= burst_min turns of a window with no progress there; progress is a file
-    edit in the window, an observed success of that call, or that call returning two different results.
-    Consecutive failures: >= fail_min observed failures of one label in a row inside one window."""
+    Burst: one (label, command) in >= burst_min turns of a window, all after the last progress for that call.
+    Progress is a file edit (it restarts every run), an observed success of that call, or that call returning a
+    result different from its previous one (the run restarts at that turn). Progress before the run does not
+    hide it: an edit and then 15 identical stuck turns is a burst of 15. `max_burst` is the longest such run.
+    Consecutive failures: >= fail_min observed failures of one label in a row inside one window, with no success
+    of that label and no file edit between them (an edit between failing runs is a red-green cycle, not a loop)."""
     n = len(turns)
     outs = list(turn_outcomes) if turn_outcomes is not None else []
     outs += [{}] * (n - len(outs))
@@ -90,42 +94,40 @@ def detect_retry_loop(
         if not out["fired"]:
             out.update(fired=True, kind=kind, label=label, count=count, reason=reason)
 
-    def _moved(key: tuple[str, str], start: int, end: int) -> bool:
-        results: set[str] = set()
-        for i in range(start, end + 1):
-            if progress[i]:
-                return True
-            hit = keyed[i].get(key)
-            if hit:
-                if hit[0] == "success":
-                    return True
-                results |= hit[1]
-                if len(results) >= 2:
-                    return True
-        return False
-
-    counts: Counter[tuple[str, str]] = Counter()
-    for end in range(n):
-        for key in keyed[end]:
-            counts[key] += 1
-        if end >= window:
-            for key in keyed[end - window]:
-                counts[key] -= 1
-        start = max(0, end - window + 1)
-        for key in keyed[end]:
-            c = counts[key]
+    # Burst runs: per (label, command), its turns since the last progress for it, kept inside the window.
+    bruns: dict[tuple[str, str], list[int]] = {}
+    last_res: dict[tuple[str, str], str] = {}
+    for i in range(n):
+        if progress[i]:
+            bruns.clear()
+            last_res.clear()
+        for key, (oc, results) in keyed[i].items():
+            if oc == "success":
+                bruns.pop(key, None)
+                last_res.pop(key, None)
+                continue
+            run = bruns.setdefault(key, [])
+            res = next(iter(results)) if len(results) == 1 else None
+            if len(results) > 1 or (res is not None and last_res.get(key, res) != res):
+                run.clear()  # the call returned something new: progress, and this turn starts a new run
+            if res is not None:
+                last_res[key] = res
+            run.append(i)
+            while run[0] <= i - window:
+                run.pop(0)
+            c = len(run)
             out["max_burst"] = max(out["max_burst"], c)
             if fired_key == key and c > out["count"]:
                 out["count"] = c  # report the burst's peak, not the turn it first crossed the threshold
                 out["reason"] = f"burst {key[0]} (same command) in {c}/{window} turns, no progress"
-            if c < burst_min or out["fired"]:
-                continue
-            if not _moved(key, start, end):
+            if c >= burst_min and not out["fired"]:
                 fired_key = key
                 _fire("burst", key[0], c, f"burst {key[0]} (same command) in {c}/{window} turns, no progress")
 
     runs: dict[str, list[int]] = {}
     for i in range(n):
+        if progress[i]:
+            runs.clear()  # a file edit between failures is a fix attempt (red-green), not a retry
         for lbl, o in by_label[i].items():
             if o == "success":
                 runs[lbl] = []

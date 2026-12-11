@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -9,8 +10,10 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sqlite3
-from typing import Any, Optional
+import tempfile
+from typing import Any, Iterator, Optional
 from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
@@ -361,6 +364,35 @@ def _fingerprint(obj: Any) -> Optional[str]:
         except (TypeError, ValueError):
             s = str(obj)
     return hashlib.blake2b(s.encode("utf-8", "replace"), digest_size=8).hexdigest()
+
+
+# Parts of a tool result that change on every run of the same command without saying anything about its outcome:
+# timestamps, clock times, durations (`Wall time: 0.31 seconds`, `1 failed in 0.12s`), process / session / chunk
+# ids and memory addresses. They are masked before a result is hashed, so a re-run that only took a different
+# time is "the same result".
+_VOLATILE_RESULT_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"
+    r"|\b\d+(?:[.,]\d+)?\s?(?:ns|us|µs|ms|s|sec|secs|seconds?|mins?|minutes?)\b"
+    r"|\b(?:chunk|session|process)\s+id:?\s*[\w-]+"
+    r"|\bpid[:= ]\s*\d+"
+    r"|\b0x[0-9a-f]{6,}\b",
+    re.IGNORECASE,
+)
+
+
+def _result_fingerprint(obj: Any) -> Optional[str]:
+    """`_fingerprint` of a tool result with its volatile parts masked (in memory only, never stored)."""
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        s = obj
+    else:
+        try:
+            s = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            s = str(obj)
+    return _fingerprint(_VOLATILE_RESULT_RE.sub("#", s))
 
 
 def _turn_calls(
@@ -847,13 +879,18 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                                 tid = str(blk.get("tool_use_id") or "")
                                 if tid:
                                     result_ids.add(tid)
-                                    call_res_fp[tid] = _fingerprint(blk.get("content"))
+                                    call_res_fp[tid] = _result_fingerprint(blk.get("content"))
                                     if blk.get("is_error") is True or blk.get("isError") is True:
                                         error_ids.add(tid)
                                 lbl = tool_id_to_label.get(tid) if tid else None
                                 if not tid or not lbl:
                                     continue
                                 outcome = _classify_tool_outcome(blk, explicit_result_present=True)
+                                if outcome == "unknown" and "is_error" not in blk and "isError" not in blk:
+                                    # Claude Code marks every failed tool_result `is_error: true` and omits the key
+                                    # on success for non-Bash tools (Read, Edit, Write, WebFetch, Agent, MCP, ...):
+                                    # a paired result without it is an observed success, not an unknown outcome.
+                                    outcome = "success"
                                 if outcome in ("error", "success"):
                                     # Deduplicate repeated tool_result blocks by call ID; error dominates if conflicting
                                     prev = paired_outcomes.get(tid)
@@ -1161,7 +1198,7 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                     cid = str(payload.get("call_id") or "")
                     if cid:
                         out_val = payload.get("output")
-                        codex_res_fp[cid] = _fingerprint(out_val)
+                        codex_res_fp[cid] = _result_fingerprint(out_val)
                         out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val)
                         call_ok[cid] = (
                             _classify_tool_outcome(payload, explicit_result_present=True) != "error"
@@ -1345,7 +1382,7 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
                     any_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
                     gem_id_to_label[any_id] = lbl
                     gem_cmd_fp[any_id] = _fingerprint(tc.get("args"))
-                    gem_res_fp[any_id] = _fingerprint(tc.get("result"))
+                    gem_res_fp[any_id] = _result_fingerprint(tc.get("result"))
                     t_ids.append(any_id)
                 if lbl and ("status" in tc or "result" in tc):
                     tc_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
@@ -1403,44 +1440,44 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
     home_str = str(Path.home()).rstrip("/")
     raw_meta: dict[str, dict[str, Any]] = {}
     try:
-        conn = _open_sqlite_read_only(db_path)
-        rows = conn.execute(
-            "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, step_count, agent_name "
-            "FROM conversation_summaries"
-        ).fetchall()
-        for cid, ws_raw, parent_id, depth, steps, agent_name in rows:
-            ws_paths: list[str] = []
-            if ws_raw:
-                try:
-                    ws_arr = json.loads(ws_raw)
-                    if isinstance(ws_arr, list):
-                        for item in ws_arr:
-                            dec = _decode_file_uri(str(item))
-                            if dec:
-                                ws_paths.append(dec)
-                except ValueError:
-                    pass
-            non_home = [p for p in ws_paths if p != home_str]
-            picked_cwd = non_home[0] if non_home else (ws_paths[0] if ws_paths else None)
-            raw_meta[str(cid)] = {
-                "cwd": picked_cwd,
-                "parent_id": str(parent_id or ""),
-                "nesting_depth": int(depth or 0),
-                "step_count": int(steps or 0),
-                "agent_name": str(agent_name or ""),
-            }
-        try:
-            for cid, pid in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
-                cid_s, pid_s = str(cid), str(pid or "")
-                if cid_s in raw_meta and not raw_meta[cid_s]["parent_id"] and pid_s:
-                    raw_meta[cid_s]["parent_id"] = pid_s
-                elif cid_s not in raw_meta and pid_s:
-                    raw_meta[cid_s] = {"cwd": None, "parent_id": pid_s, "nesting_depth": 1, "step_count": 0, "agent_name": ""}
-        except sqlite3.Error:
-            pass
-        conn.close()
-    except sqlite3.Error:
+        with _sqlite_snapshot(db_path) as conn:
+            rows = conn.execute(
+                "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, step_count, "
+                "agent_name FROM conversation_summaries"
+            ).fetchall()
+            try:
+                parent_rows = conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            except sqlite3.Error:
+                parent_rows = []
+    except (sqlite3.Error, OSError):
         return {}
+    for cid, ws_raw, parent_id, depth, steps, agent_name in rows:
+        ws_paths: list[str] = []
+        if ws_raw:
+            try:
+                ws_arr = json.loads(ws_raw)
+                if isinstance(ws_arr, list):
+                    for item in ws_arr:
+                        dec = _decode_file_uri(str(item))
+                        if dec:
+                            ws_paths.append(dec)
+            except ValueError:
+                pass
+        non_home = [p for p in ws_paths if p != home_str]
+        picked_cwd = non_home[0] if non_home else (ws_paths[0] if ws_paths else None)
+        raw_meta[str(cid)] = {
+            "cwd": picked_cwd,
+            "parent_id": str(parent_id or ""),
+            "nesting_depth": int(depth or 0),
+            "step_count": int(steps or 0),
+            "agent_name": str(agent_name or ""),
+        }
+    for cid, pid in parent_rows:
+        cid_s, pid_s = str(cid), str(pid or "")
+        if cid_s in raw_meta and not raw_meta[cid_s]["parent_id"] and pid_s:
+            raw_meta[cid_s]["parent_id"] = pid_s
+        elif cid_s not in raw_meta and pid_s:
+            raw_meta[cid_s] = {"cwd": None, "parent_id": pid_s, "nesting_depth": 1, "step_count": 0, "agent_name": ""}
 
     # Inherit workspace path from parent conversations for subagents anchored at $HOME/empty
     for cid, meta in raw_meta.items():
@@ -1682,16 +1719,67 @@ def parse_antigravity_transcript(
 OPENCODE_STATUS_OUTCOME = {"completed": "success", "error": "error"}
 
 
-def _open_sqlite_read_only(db_path: Path) -> sqlite3.Connection:
-    """Open a SQLite file strictly read-only (`file:...?mode=ro` URI, `PRAGMA query_only`).
+# Files beside a SQLite database whose content belongs to the database (a WAL, or a hot rollback journal).
+_SQLITE_SIDE_FILES = ("-wal", "-journal")
+_SNAPSHOT_ATTEMPTS = 5
 
-    With no `-wal` beside it the file is also opened `immutable=1`, so SQLite creates no `-wal`/`-shm` file
-    next to it; a live WAL database (`-wal` present) is read in plain `mode=ro`. Never writes or migrates."""
-    p = Path(db_path).resolve()
-    query = "mode=ro" if p.with_name(p.name + "-wal").exists() else "mode=ro&immutable=1"
-    conn = sqlite3.connect(f"file:{quote(str(p))}?{query}", uri=True)
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+
+def _sqlite_source_state(p: Path) -> tuple[Any, ...]:
+    """What must not change while a snapshot is copied: the DB file's mtime and size, and each side file's
+    header (a WAL header changes when a checkpoint restarts the WAL; plain appends of new frames keep it)."""
+    st = p.stat()
+    sides: list[Optional[bytes]] = []
+    for suf in _SQLITE_SIDE_FILES:
+        sp = p.with_name(p.name + suf)
+        head: Optional[bytes] = None
+        if sp.exists():
+            try:
+                with sp.open("rb") as f:
+                    head = f.read(32)
+            except OSError:
+                head = None
+        sides.append(head)
+    return (st.st_mtime_ns, st.st_size, tuple(sides))
+
+
+@contextlib.contextmanager
+def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Read a SQLite store from a private copy, never in place.
+
+    Opening the store itself, even `mode=ro`, can make SQLite create a `-shm` beside it (a `-wal` with no `-shm`),
+    and `immutable=1` is blind to a WAL that appears after the check. So the DB and its `-wal` / `-journal` are
+    copied into a new private temp directory (mode 0700), and only the copy is opened (`PRAGMA query_only`). A copy
+    counts only when the DB file and the side-file headers are unchanged across it, so a checkpoint mid-copy is
+    retried; frames appended to the WAL during the copy are safe (SQLite ignores an incomplete trailing
+    transaction). Nothing is created or modified next to the store. The copy is deleted on exit."""
+    src = Path(db_path).resolve()
+    tmp = Path(tempfile.mkdtemp(prefix="tokenblame-sqlite-"))
+    try:
+        dst = tmp / src.name
+        for _ in range(_SNAPSHOT_ATTEMPTS):
+            for old in tmp.iterdir():
+                old.unlink()
+            before = _sqlite_source_state(src)
+            shutil.copyfile(src, dst)
+            for suf in _SQLITE_SIDE_FILES:
+                sp = src.with_name(src.name + suf)
+                if sp.exists():
+                    try:
+                        shutil.copyfile(sp, dst.with_name(dst.name + suf))
+                    except FileNotFoundError:
+                        pass
+            if _sqlite_source_state(src) == before:
+                break
+        else:
+            raise sqlite3.OperationalError("database kept changing while it was copied")
+        conn = sqlite3.connect(f"file:{quote(str(dst))}", uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        finally:
+            conn.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _opencode_tool_input(raw: Any) -> dict[str, Any]:
@@ -1711,46 +1799,42 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
     message's `tokens` (`input` = uncached input, `cache.read`, `cache.write`, `output`, `reasoning`). Only model
     ids, token counts, times, the session directory and privacy-safe tool labels/statuses are read; prompt,
     reply, reasoning and tool-output text never are. An unrecognised schema gives []."""
+    sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    parts: dict[str, list[tuple[str, str, Any, Optional[str]]]] = {}
     try:
-        conn = _open_sqlite_read_only(db_path)
-    except sqlite3.Error:
+        with _sqlite_snapshot(db_path) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"session_v2", "session_message", "session_part"} <= tables:
+                return []
+            for sid, directory, parent in conn.execute("SELECT id, directory, parent_id FROM session_v2"):
+                sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
+            for mid, pdata in conn.execute(
+                "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
+            ):
+                try:
+                    pd = json.loads(pdata)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(pd, dict):
+                    continue
+                state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+                result = state.get("output") if "output" in state else state.get("content")
+                parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
+                                                       str(state.get("status") or ""), state.get("input"),
+                                                       _result_fingerprint(result)))
+            msgs = conn.execute(
+                "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
+                "ORDER BY session_id, seq, time_created"
+            ).fetchall()
+    except (sqlite3.Error, OSError):
         return []
-    try:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if not {"session_v2", "session_message", "session_part"} <= tables:
-            return []
-        sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
-        for sid, directory, parent in conn.execute("SELECT id, directory, parent_id FROM session_v2"):
-            sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
-        parts: dict[str, list[tuple[str, str, Any, Optional[str]]]] = {}
-        for mid, pdata in conn.execute(
-            "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
-        ):
-            try:
-                pd = json.loads(pdata)
-            except (TypeError, ValueError):
-                continue
-            if not isinstance(pd, dict):
-                continue
-            state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
-            result = state.get("output") if "output" in state else state.get("content")
-            parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
-                                                   str(state.get("status") or ""), state.get("input"),
-                                                   _fingerprint(result)))
-        msgs = conn.execute(
-            "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
-            "ORDER BY session_id, seq, time_created"
-        ).fetchall()
-    except sqlite3.Error:
-        return []
-    finally:
-        conn.close()
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
     outs_by_key: dict[tuple[str, str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
-    errors: Counter[str] = Counter()
-    successes: Counter[str] = Counter()
+    # Observed tool outcomes per session (a whole-store counter stamped one session's errors on every other)
+    errors: dict[str, Counter[str]] = {}
+    successes: dict[str, Counter[str]] = {}
     for mid, sid, t_created, raw in msgs:
         try:
             d = json.loads(raw)
@@ -1803,17 +1887,18 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
             o = OPENCODE_STATUS_OUTCOME.get(status, "unknown")
             t_calls.append((lbl, _fingerprint(inp) or "", res_fp, o))
             if o == "error":
-                errors[lbl] += 1
+                errors.setdefault(sid, Counter())[lbl] += 1
             elif o == "success":
-                successes[lbl] += 1
+                successes.setdefault(sid, Counter())[lbl] += 1
                 for cand in _result_candidates_from_tool(name, tool_in, cwd):
                     _add_result_candidate(rec, cand)
         turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, outp + reas, labels))
         outs_by_key[key].append(t_calls)
-    observed = sum(errors.values()) + sum(successes.values())
     for key, rec in grouped.items():
-        rec.forensics = _build_forensics(turns_by_key[key], rec, tool_errors=errors, tool_successes=successes,
-                                         observed_results=observed, turn_calls=outs_by_key[key])
+        s_err, s_ok = errors.get(key[0], Counter()), successes.get(key[0], Counter())
+        rec.forensics = _build_forensics(turns_by_key[key], rec, tool_errors=s_err, tool_successes=s_ok,
+                                         observed_results=sum(s_err.values()) + sum(s_ok.values()),
+                                         turn_calls=outs_by_key[key])
     return list(grouped.values())
 
 

@@ -227,9 +227,10 @@ class TestWindowedRetryLoop(unittest.TestCase):
         self.assertTrue(detect_retry_loop(_labels(["Bash:pytest"] * 9), None)["fired"])
 
     def test_consecutive_failures_fire_only_inside_the_window(self):
+        # fix round 1 (review F5.1): an Edit between failures is a red-green cycle, so a read stands between them here
         tight = []
         for _ in range(5):
-            tight += [("Bash:pytest", "error"), ("Edit", "success")]
+            tight += [("Bash:pytest", "error"), ("Read", "success")]
         r = detect_retry_loop(_labels([t for t, _ in tight]), [{t: o} for t, o in tight])
         self.assertTrue(r["fired"])
         self.assertGreaterEqual(r["max_consecutive_failures"], 5)
@@ -371,8 +372,10 @@ class TestOpenCodeProvider(unittest.TestCase):
                 self.assertEqual(_fingerprint(db), before)
                 oc = [t for t in seen if "opencode.db" in t]
                 self.assertTrue(oc)
+                # fix round 1 (review F2): only a private copy is ever opened, never the store itself
                 for t in oc:
-                    self.assertTrue(t.startswith("file:") and "mode=ro" in t, t)
+                    self.assertNotIn(str(db.parent), t)
+                    self.assertNotIn(str(db.parent.resolve()), t)
                 html = Path(res["html_path"]).read_text(encoding="utf-8")
                 self.assertIn('data-provider="opencode"', html)
 
