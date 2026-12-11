@@ -201,6 +201,33 @@ class TestWindowedRetryLoop(unittest.TestCase):
         self.assertGreater(len(spread), telemetry.RETRY_WINDOW_TURNS)
         self.assertFalse(r2["fired"], r2)
 
+    def test_same_tool_different_commands_is_exploration_not_a_loop(self):
+        # Real-data regression (2026-12-11): label-only keys flagged Read x896 / read_file x324 exploration bursts.
+        reads = [[("Read", f"file-{i}", f"r-{i}", "unknown")] for i in range(14)]
+        self.assertFalse(detect_retry_loop(reads)["fired"])
+        same = [[("Bash:pytest", "pytest -x", "same-output", "unknown")] for _ in range(9)]
+        r = detect_retry_loop(same)
+        self.assertTrue(r["fired"])
+        self.assertEqual((r["kind"], r["label"], r["count"]), ("burst", "Bash:pytest", 9))
+        # polling one command whose result keeps changing is progress, not a loop
+        polls = [[("Bash:cmd", "poll", f"state-{i}", "unknown")] for i in range(12)]
+        self.assertFalse(detect_retry_loop(polls)["fired"])
+
+    def test_parsed_exploration_reads_are_not_a_loop(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "explore.jsonl"
+            lines = []
+            for i in range(14):
+                tool = {"type": "tool_use", "id": f"t-{i}", "name": "Read", "input": {"file_path": f"/w/src/m{i}.py"}}
+                lines.append(_claude_line(i, "/home/dev/projects/app", tool))
+                lines.append(json.dumps({"sessionId": "s-1", "timestamp": "2026-12-10T00:00:00Z", "message": {
+                    "role": "user", "content": [{"type": "tool_result", "tool_use_id": f"t-{i}",
+                                                 "content": f"module {i} body"}]}}))
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            rec = parse_claude_jsonl(p)[0]
+        self.assertFalse(rec.forensics["retry_window"]["fired"], rec.forensics["retry_window"])
+        self.assertNotIn("m3.py", json.dumps(rec.forensics))
+
     def test_parsed_sessions_and_tier2_flag(self):
         with tempfile.TemporaryDirectory() as td:
             healthy, loop = Path(td) / "healthy.jsonl", Path(td) / "loop.jsonl"
@@ -309,6 +336,32 @@ class TestOpenCodeProvider(unittest.TestCase):
                     self.assertTrue(t.startswith("file:") and "mode=ro" in t, t)
                 html = Path(res["html_path"]).read_text(encoding="utf-8")
                 self.assertIn('data-provider="opencode"', html)
+
+    def test_antigravity_summaries_wal_db_opens_read_only_without_sibling_files(self):
+        # Real-data finding (2026-12-11): a WAL-mode summaries DB with no -wal beside it failed to open under
+        # mode=ro when its directory is not writable, so every Antigravity CLI session lost its cwd.
+        from tokenblame.harvesters import load_antigravity_summaries
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "agy"
+            d.mkdir()
+            db = d / "conversation_summaries.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, "
+                         "parent_conversation_id TEXT, nesting_depth INTEGER, step_count INTEGER, agent_name TEXT)")
+            conn.execute("INSERT INTO conversation_summaries VALUES ('c1', ?, '', 0, 3, '')",
+                         (json.dumps(["file:///home/dev/projects/app"]),))
+            conn.commit()
+            conn.close()
+            before = _fingerprint(db)
+            os.chmod(d, 0o555)
+            try:
+                meta = load_antigravity_summaries(db)
+            finally:
+                os.chmod(d, 0o755)
+            self.assertEqual(meta["c1"]["cwd"], "/home/dev/projects/app")
+            self.assertEqual(_fingerprint(db), before)
 
     def test_dashboard_lists_five_providers_in_order(self):
         with tempfile.TemporaryDirectory() as td:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -347,19 +348,34 @@ def _extract_nonzero_exit(text_or_obj: Any) -> bool:
     return _classify_tool_outcome(text_or_obj, explicit_result_present=True) == "error"
 
 
-def _turn_outcomes(
-    call_ids: list[str], id_to_label: dict[str, str], paired: dict[str, tuple[str, str]]
-) -> dict[str, str]:
-    """label -> success | error | unknown for one turn's tool calls (any success in the turn wins)."""
-    out: dict[str, str] = {}
+def _fingerprint(obj: Any) -> Optional[str]:
+    """Short in-memory hash of a tool call's arguments or result, used only to tell 'the same command' and 'the
+    same result' apart inside one parse; it is never stored in a record, the cache or any report."""
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        s = obj
+    else:
+        try:
+            s = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            s = str(obj)
+    return hashlib.blake2b(s.encode("utf-8", "replace"), digest_size=8).hexdigest()
+
+
+def _turn_calls(
+    call_ids: list[str],
+    id_to_label: dict[str, str],
+    paired: dict[str, tuple[str, str]],
+    cmd_fp: dict[str, Optional[str]],
+    res_fp: dict[str, Optional[str]],
+) -> list[tuple[str, str, Optional[str], str]]:
+    """One turn's calls as (label, command fp, result fp, outcome) for the windowed RETRY_LOOP detector."""
+    out = []
     for cid in call_ids:
         lbl = id_to_label.get(cid)
-        if not lbl:
-            continue
-        o = paired.get(cid, (lbl, "unknown"))[1]
-        prev = out.get(lbl)
-        if prev is None or o == "success" or (o == "error" and prev == "unknown"):
-            out[lbl] = o
+        if lbl:
+            out.append((lbl, cmd_fp.get(cid) or "", res_fp.get(cid), paired.get(cid, (lbl, "unknown"))[1]))
     return out
 
 
@@ -369,17 +385,18 @@ def _build_forensics(
     tool_errors: Optional[Counter[str]] = None,
     tool_successes: Optional[Counter[str]] = None,
     observed_results: int = 0,
-    turn_outcomes: Optional[list[dict[str, str]]] = None,
+    turn_calls: Optional[list[list[tuple[str, str, Optional[str], str]]]] = None,
 ) -> Optional[dict[str, Any]]:
     """Summarize top 3 turn spikes, safe tool-basename counts, and observed-outcome loop classifications.
 
     Strict pipeline: paired call-ID outcomes -> deduplicated error/success/unknown counts -> classification.
-    Never treats missing/unknown outcomes as success and never claims productivity. `turn_outcomes[i]` (label ->
-    success/error/unknown for turn i) feeds the windowed RETRY_LOOP detector; None means no per-turn result data.
+    Never treats missing/unknown outcomes as success and never claims productivity. `turn_calls[i]` lists turn
+    i's calls as (label, command fp, result fp, outcome) for the windowed RETRY_LOOP detector; None falls back to
+    bare labels (every call of a label counts as the same command, outcomes unknown).
     """
     if not turns:
         return None
-    retry_window = detect_retry_loop([t[4] for t in turns], turn_outcomes)
+    retry_window = detect_retry_loop(turn_calls if turn_calls is not None else [t[4] for t in turns])
     tool_counter: Counter[str] = Counter()
     max_streak: Counter[str] = Counter()
     cur_streak: Counter[str] = Counter()
@@ -791,7 +808,10 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
     rf_cands: list[tuple[str, str, dict[str, Any]]] = []
     result_ids: set[str] = set()
     error_ids: set[str] = set()
-    req_tool_ids: dict[str, list[str]] = {}  # requestId -> tool_use ids (per-turn outcomes for RETRY_LOOP)
+    req_tool_ids: dict[str, list[str]] = {}  # requestId -> tool_use ids (per-turn calls for RETRY_LOOP)
+    call_cmd_fp: dict[str, Optional[str]] = {}  # tool_use id -> argument hash (in memory only)
+    call_res_fp: dict[str, Optional[str]] = {}  # tool_use id -> result hash (in memory only)
+    req_anon_calls: dict[str, list[tuple[str, str, Optional[str], str]]] = {}  # tool_use blocks without an id
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -827,6 +847,7 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                                 tid = str(blk.get("tool_use_id") or "")
                                 if tid:
                                     result_ids.add(tid)
+                                    call_res_fp[tid] = _fingerprint(blk.get("content"))
                                     if blk.get("is_error") is True or blk.get("isError") is True:
                                         error_ids.add(tid)
                                 lbl = tool_id_to_label.get(tid) if tid else None
@@ -860,9 +881,14 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                                 tid = str(blk.get("id") or "")
                                 if tid:
                                     tool_id_to_label[tid] = lbl
+                                    call_cmd_fp[tid] = _fingerprint(blk.get("input"))
                                     ids = req_tool_ids.setdefault(req_id, [])
                                     if tid not in ids:
                                         ids.append(tid)
+                                elif lbl not in prev_tools:
+                                    # a call with no id cannot be paired with a result: outcome unknown
+                                    req_anon_calls.setdefault(req_id, []).append(
+                                        (lbl, _fingerprint(blk.get("input")) or "", None, "unknown"))
                                 if lbl not in cur_tools:
                                     cur_tools.append(lbl)
                             rf_tid = str(blk.get("id") or "")
@@ -896,7 +922,7 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
-    outcomes_by_key: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+    outcomes_by_key: dict[tuple[str, str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
     # Per-key thinking counters and per-request timing rows for the TTL cliff / compaction windows
     think_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
     req_rows: list[dict[str, Any]] = []
@@ -956,7 +982,8 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
         rec.buckets.reasoning_output += reas
         turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, max(outp, reas), req_tools))
         outcomes_by_key.setdefault(key, []).append(
-            _turn_outcomes(req_tool_ids.get(req_id, []), tool_id_to_label, paired_outcomes))
+            _turn_calls(req_tool_ids.get(req_id, []), tool_id_to_label, paired_outcomes, call_cmd_fp, call_res_fp)
+            + req_anon_calls.get(req_id, []))
         cc = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
         req_rows.append({"key": key, "idx": int(ex.get("first_idx", 0)),
                          "start": _to_seoul_time(ex.get("first_ts") or ts)[2], "end": epoch_sec, "cw": c_wr,
@@ -985,7 +1012,7 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
-            turn_outcomes=outcomes_by_key.get(key),
+            turn_calls=outcomes_by_key.get(key),
         )
         if rec.forensics is not None:
             rec.forensics["thinking"] = think_by_key.get(key)
@@ -1069,6 +1096,8 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
     pending_tools: list[str] = []
     pending_cids: list[str] = []
     cids_by_key: dict[tuple[str, str], list[list[str]]] = {}
+    codex_cmd_fp: dict[str, Optional[str]] = {}
+    codex_res_fp: dict[str, Optional[str]] = {}
     call_id_to_label: dict[str, str] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
@@ -1115,6 +1144,7 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                         if cid:
                             call_id_to_label[cid] = lbl
                             pending_cids.append(cid)
+                            codex_cmd_fp[cid] = _fingerprint(payload.get("arguments") or payload.get("input"))
                     rf_cid = str(payload.get("call_id") or "")
                     if rf_cid:
                         raw_in = payload.get("input") if payload.get("type") == "custom_tool_call" else payload.get("arguments")
@@ -1131,6 +1161,7 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                     cid = str(payload.get("call_id") or "")
                     if cid:
                         out_val = payload.get("output")
+                        codex_res_fp[cid] = _fingerprint(out_val)
                         out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val)
                         call_ok[cid] = (
                             _classify_tool_outcome(payload, explicit_result_present=True) != "error"
@@ -1227,7 +1258,8 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
-            turn_outcomes=[_turn_outcomes(ids, call_id_to_label, paired_outcomes) for ids in cids_by_key.get(key, [])],
+            turn_calls=[_turn_calls(ids, call_id_to_label, paired_outcomes, codex_cmd_fp, codex_res_fp)
+                        for ids in cids_by_key.get(key, [])],
         )
     for call_id, cand, cand_key in rf_cands:
         rec = grouped.get(cand_key or last_key)  # type: ignore[arg-type]
@@ -1253,6 +1285,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     gem_id_to_label: dict[str, str] = {}
+    gem_cmd_fp: dict[str, Optional[str]] = {}
+    gem_res_fp: dict[str, Optional[str]] = {}
     ids_by_key: dict[tuple[str, str], list[list[str]]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
@@ -1310,6 +1344,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
                 if lbl:
                     any_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
                     gem_id_to_label[any_id] = lbl
+                    gem_cmd_fp[any_id] = _fingerprint(tc.get("args"))
+                    gem_res_fp[any_id] = _fingerprint(tc.get("result"))
                     t_ids.append(any_id)
                 if lbl and ("status" in tc or "result" in tc):
                     tc_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
@@ -1339,7 +1375,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
-            turn_outcomes=[_turn_outcomes(ids, gem_id_to_label, paired_outcomes) for ids in ids_by_key.get(key, [])],
+            turn_calls=[_turn_calls(ids, gem_id_to_label, paired_outcomes, gem_cmd_fp, gem_res_fp)
+                        for ids in ids_by_key.get(key, [])],
         )
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
@@ -1366,7 +1403,7 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
     home_str = str(Path.home()).rstrip("/")
     raw_meta: dict[str, dict[str, Any]] = {}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = _open_sqlite_read_only(db_path)
         rows = conn.execute(
             "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, step_count, agent_name "
             "FROM conversation_summaries"
@@ -1438,6 +1475,7 @@ def parse_antigravity_transcript(
     seen_tok_steps: set[tuple[Any, Any, int, int, int]] = set()
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    calls_by_key: dict[tuple[str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
@@ -1494,12 +1532,17 @@ def parse_antigravity_transcript(
                     rec.buckets.cached_read += cr_t
                     rec.buckets.visible_output += out_t
                     t_labels: list[str] = []
+                    t_calls: list[tuple[str, str, Optional[str], str]] = []
                     for tc in d.get("tool_calls") or []:
                         if isinstance(tc, dict):
-                            lbl = _safe_tool_label(tc.get("name") or tc.get("tool_name"), tc.get("args") or tc.get("arguments"))
+                            tc_args = tc.get("args") or tc.get("arguments")
+                            lbl = _safe_tool_label(tc.get("name") or tc.get("tool_name"), tc_args)
                             if lbl:
                                 t_labels.append(lbl)
+                                # no paired results in this transcript: arguments only, outcome unknown
+                                t_calls.append((lbl, _fingerprint(tc_args) or "", None, "unknown"))
                     turns_by_key[key].append((rec.request_count, in_t, cr_t, out_t, t_labels))
+                    calls_by_key.setdefault(key, []).append(t_calls)
     except OSError:
         return []
 
@@ -1520,7 +1563,7 @@ def parse_antigravity_transcript(
 
     if grouped:
         for key, rec in grouped.items():
-            rec.forensics = _build_forensics(turns_by_key[key], rec)
+            rec.forensics = _build_forensics(turns_by_key[key], rec, turn_calls=calls_by_key.get(key, []))
         out_recs = list(grouped.values())
         if transcript_oids:
             out_recs[-1].transcript_oids = transcript_oids
@@ -1679,7 +1722,7 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
         sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
         for sid, directory, parent in conn.execute("SELECT id, directory, parent_id FROM session_v2"):
             sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
-        parts: dict[str, list[tuple[str, str, Any]]] = {}
+        parts: dict[str, list[tuple[str, str, Any, Optional[str]]]] = {}
         for mid, pdata in conn.execute(
             "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
         ):
@@ -1690,8 +1733,10 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
             if not isinstance(pd, dict):
                 continue
             state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+            result = state.get("output") if "output" in state else state.get("content")
             parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
-                                                   str(state.get("status") or ""), state.get("input")))
+                                                   str(state.get("status") or ""), state.get("input"),
+                                                   _fingerprint(result)))
         msgs = conn.execute(
             "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
             "ORDER BY session_id, seq, time_created"
@@ -1703,7 +1748,7 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
-    outs_by_key: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+    outs_by_key: dict[tuple[str, str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
     errors: Counter[str] = Counter()
     successes: Counter[str] = Counter()
     for mid, sid, t_created, raw in msgs:
@@ -1747,8 +1792,8 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
         rec.buckets.visible_output += outp
         rec.buckets.reasoning_output += reas
         labels: list[str] = []
-        t_out: dict[str, str] = {}
-        for name, status, inp in parts.get(str(mid), []):
+        t_calls: list[tuple[str, str, Optional[str], str]] = []
+        for name, status, inp, res_fp in parts.get(str(mid), []):
             tool_in = _opencode_tool_input(inp)
             lbl = _safe_tool_label(name, tool_in)
             if not lbl:
@@ -1756,9 +1801,7 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
             if lbl not in labels:
                 labels.append(lbl)
             o = OPENCODE_STATUS_OUTCOME.get(status, "unknown")
-            prev = t_out.get(lbl)
-            if prev is None or o == "success" or (o == "error" and prev == "unknown"):
-                t_out[lbl] = o
+            t_calls.append((lbl, _fingerprint(inp) or "", res_fp, o))
             if o == "error":
                 errors[lbl] += 1
             elif o == "success":
@@ -1766,11 +1809,11 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
                 for cand in _result_candidates_from_tool(name, tool_in, cwd):
                     _add_result_candidate(rec, cand)
         turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, outp + reas, labels))
-        outs_by_key[key].append(t_out)
+        outs_by_key[key].append(t_calls)
     observed = sum(errors.values()) + sum(successes.values())
     for key, rec in grouped.items():
         rec.forensics = _build_forensics(turns_by_key[key], rec, tool_errors=errors, tool_successes=successes,
-                                         observed_results=observed, turn_outcomes=outs_by_key[key])
+                                         observed_results=observed, turn_calls=outs_by_key[key])
     return list(grouped.values())
 
 

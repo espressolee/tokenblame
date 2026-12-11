@@ -7,8 +7,9 @@ missing, never as 0%.
 
 Tier-2 Loop Inflation: cached_read per VERIFIED_OUTCOME session, and the RETRY_LOOP flag (v2.4), decided inside a
 sliding window of RETRY_WINDOW_TURNS consecutive turns, never over a whole session:
-  - burst: one tool+command label (e.g. `Bash:pytest`) in >= RETRY_BURST_MIN_TURNS turns of the window with no
-    progress in that window (no observed success of that label and no file write/edit), or
+  - burst: the same call (tool label such as `Bash:pytest` plus identical arguments, compared by an in-memory hash
+    that is never stored) in >= RETRY_BURST_MIN_TURNS turns of the window with no progress in that window: no
+    file write/edit, no observed success of that call, and no change in what that call returned, or
   - consecutive failures: >= RETRY_CONSEC_FAIL_MIN observed failures of one label in a row (no success of that
     label between them), all inside one window.
 A long, healthy session (many calls spread over many turns, with successes or edits) is never flagged by its size.
@@ -34,8 +35,15 @@ def _is_progress_turn(labels: Sequence[str], outcomes: dict[str, str]) -> bool:
     return any(lbl.split(":", 1)[0].lower() in _PROGRESS_TOOLS and outcomes.get(lbl) != "error" for lbl in labels)
 
 
+def _merge_outcome(prev: Optional[str], o: str) -> str:
+    """Per turn: any success wins, then error, then unknown."""
+    if prev is None or o == "success" or (o == "error" and prev == "unknown"):
+        return o
+    return prev
+
+
 def detect_retry_loop(
-    turn_labels: Sequence[Sequence[str]],
+    turns: Sequence[Sequence[Any]],
     turn_outcomes: Optional[Sequence[dict[str, str]]] = None,
     window: int = RETRY_WINDOW_TURNS,
     burst_min: int = RETRY_BURST_MIN_TURNS,
@@ -43,45 +51,82 @@ def detect_retry_loop(
 ) -> dict[str, Any]:
     """Windowed RETRY_LOOP over one session's turns.
 
-    `turn_labels[i]` lists the privacy-safe tool labels of turn i; `turn_outcomes[i]` maps a label to "success",
-    "error" or "unknown" for that turn (None: no result data, every outcome unknown)."""
-    n = len(turn_labels)
+    `turns[i]` lists turn i's tool calls, each either a privacy-safe label (`"Bash:pytest"`) or a tuple
+    `(label, command_fp, result_fp, outcome)`: `command_fp` / `result_fp` are in-memory hashes of the call's
+    arguments and result (never stored), `outcome` is "success" | "error" | "unknown". `turn_outcomes[i]`
+    (label -> outcome) fills outcomes for bare labels; None means no result data.
+
+    Burst: one (label, command) in >= burst_min turns of a window with no progress there; progress is a file
+    edit in the window, an observed success of that call, or that call returning two different results.
+    Consecutive failures: >= fail_min observed failures of one label in a row inside one window."""
+    n = len(turns)
     outs = list(turn_outcomes) if turn_outcomes is not None else []
     outs += [{}] * (n - len(outs))
-    labels = [list(dict.fromkeys(t)) for t in turn_labels]
-    progress = [_is_progress_turn(labels[i], outs[i]) for i in range(n)]
+    # per turn: {(label, cmd): (outcome, {result fps})} and {label: outcome}
+    keyed: list[dict[tuple[str, str], tuple[str, set[str]]]] = []
+    by_label: list[dict[str, str]] = []
+    for i, t in enumerate(turns):
+        kd: dict[tuple[str, str], tuple[str, set[str]]] = {}
+        ld: dict[str, str] = {}
+        for c in t:
+            if isinstance(c, str):
+                lbl, cmd, res, oc = c, "", None, outs[i].get(c, "unknown")
+            else:
+                lbl, cmd, res, oc = (tuple(c) + (None, None, None))[:4]
+                cmd = cmd or ""
+                oc = oc or outs[i].get(lbl, "unknown")
+            prev_o, prev_r = kd.get((lbl, cmd), (None, set()))
+            kd[(lbl, cmd)] = (_merge_outcome(prev_o, oc), prev_r | ({res} if res else set()))
+            ld[lbl] = _merge_outcome(ld.get(lbl), oc)
+        keyed.append(kd)
+        by_label.append(ld)
+    progress = [_is_progress_turn(list(by_label[i]), by_label[i]) for i in range(n)]
     out: dict[str, Any] = {"window_turns": window, "burst_min_turns": burst_min, "consecutive_failures_min": fail_min,
                            "max_burst": 0, "max_consecutive_failures": 0, "fired": False, "kind": None,
                            "label": None, "count": 0, "reason": None}
+    fired_key: Optional[tuple[str, str]] = None
 
     def _fire(kind: str, label: str, count: int, reason: str) -> None:
         if not out["fired"]:
             out.update(fired=True, kind=kind, label=label, count=count, reason=reason)
 
-    counts: Counter[str] = Counter()
+    def _moved(key: tuple[str, str], start: int, end: int) -> bool:
+        results: set[str] = set()
+        for i in range(start, end + 1):
+            if progress[i]:
+                return True
+            hit = keyed[i].get(key)
+            if hit:
+                if hit[0] == "success":
+                    return True
+                results |= hit[1]
+                if len(results) >= 2:
+                    return True
+        return False
+
+    counts: Counter[tuple[str, str]] = Counter()
     for end in range(n):
-        for lbl in labels[end]:
-            counts[lbl] += 1
+        for key in keyed[end]:
+            counts[key] += 1
         if end >= window:
-            for lbl in labels[end - window]:
-                counts[lbl] -= 1
+            for key in keyed[end - window]:
+                counts[key] -= 1
         start = max(0, end - window + 1)
-        for lbl in labels[end]:
-            c = counts[lbl]
+        for key in keyed[end]:
+            c = counts[key]
             out["max_burst"] = max(out["max_burst"], c)
-            if out["fired"] and out["kind"] == "burst" and lbl == out["label"] and c > out["count"]:
+            if fired_key == key and c > out["count"]:
                 out["count"] = c  # report the burst's peak, not the turn it first crossed the threshold
-                out["reason"] = f"burst {lbl} in {c}/{window} turns, no success or edit"
+                out["reason"] = f"burst {key[0]} (same command) in {c}/{window} turns, no progress"
             if c < burst_min or out["fired"]:
                 continue
-            moved = any(progress[i] or outs[i].get(lbl) == "success" for i in range(start, end + 1))
-            if not moved:
-                _fire("burst", lbl, c, f"burst {lbl} in {c}/{window} turns, no success or edit")
+            if not _moved(key, start, end):
+                fired_key = key
+                _fire("burst", key[0], c, f"burst {key[0]} (same command) in {c}/{window} turns, no progress")
 
     runs: dict[str, list[int]] = {}
     for i in range(n):
-        for lbl in labels[i]:
-            o = outs[i].get(lbl, "unknown")
+        for lbl, o in by_label[i].items():
             if o == "success":
                 runs[lbl] = []
             elif o == "error":
