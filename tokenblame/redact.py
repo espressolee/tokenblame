@@ -16,6 +16,32 @@ SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 _MCP_PUBLIC_NAME = "mcp"
 _CUSTOM_PUBLIC_NAME = "custom"
+_PUBLIC_PROVIDERS = frozenset({"claude", "codex", "opencode", "gemini_cli", "antigravity"})
+_PUBLIC_PLANS = frozenset({
+    "claude max", "claude pro", "claude team",
+    "chatgpt pro", "chatgpt plus", "chatgpt team",
+    "gemini ultra", "gemini pro",
+    "pro plan", "max plan", "plus plan",
+    "pro", "max", "plus", "team", "ultra", "free",
+})
+
+
+def _public_provider(provider: Any) -> Optional[str]:
+    if provider is None:
+        return None
+    s = str(provider).strip().lower()
+    if not s:
+        return None
+    return s if s in _PUBLIC_PROVIDERS else _CUSTOM_PUBLIC_NAME
+
+
+def _public_plan(plan: Any) -> Optional[str]:
+    if plan is None:
+        return None
+    s = str(plan).strip()
+    if not s:
+        return None
+    return s if s.lower() in _PUBLIC_PLANS else None
 
 # Tool names that may appear verbatim in a shareable report: the agents' standard built-in
 # shell / file / search / web tools. Everything else (MCP servers, plugins, user tools) can name
@@ -223,6 +249,7 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
 
     def scrub_session(s: dict[str, Any]) -> None:
         s["session_id"] = _hash_token("sess", str(s.get("session_id") or ""), eff_salt, 8)
+        s["provider"] = _public_provider(s.get("provider")) or _CUSTOM_PUBLIC_NAME
         if s.get("parent_session_id"):
             s["parent_session_id"] = _hash_token("sess", str(s["parent_session_id"]), eff_salt, 8)
         s["cwd"] = None
@@ -258,6 +285,10 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         if c.get("reverted_by"):
             c["reverted_by"] = _hash_token("c", str(c["reverted_by"]), eff_salt, 8)
 
+    for mrow in out.get("models", []):
+        if isinstance(mrow, dict):
+            mrow["provider"] = _public_provider(mrow.get("provider")) or _CUSTOM_PUBLIC_NAME
+
     for b in out.get("futile_burn", []):
         scrub_session(b)
 
@@ -288,6 +319,12 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
             cnt = int(f.get("count") or 0)
             f["reason"] = (f"{cnt} consecutive {lbl} failures in window" if f.get("kind") == "consecutive_failures"
                            else f"burst {lbl} x{cnt} in window, no success or edit" if lbl else None)
+
+    if isinstance(out.get("quota"), dict):
+        q = out["quota"]
+        q["plan"] = _public_plan(q.get("plan"))
+        if isinstance(q.get("filters"), dict):
+            q["filters"]["provider"] = _public_provider(q["filters"].get("provider"))
 
     # A model id that is a path, URL or `vendor/name` (e.g. a local OpenCode model file) becomes `local-model-<hash>`
     return _scrub_model_ids(out, eff_salt)

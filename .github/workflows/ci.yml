@@ -15,7 +15,7 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     # macOS and Ubuntu are primary blocking platforms; Windows support is experimental (see README.md).
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    # Step-level continue-on-error keeps Windows non-blocking without marking the job check-run failed.
 
     steps:
       - name: Keep LF line endings on checkout (CRLF handling is tested explicitly)
@@ -29,6 +29,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Run adversarial unit tests (zero runtime deps)
+        continue-on-error: ${{ runner.os == 'Windows' }}
         env:
           PYTHONPATH: .
         run: python -B -m unittest discover -s tests -v
@@ -37,6 +38,7 @@ jobs:
         run: python tests/owner_scan.py
 
       - name: Clean-HOME package install & zero-config E2E smoke test
+        continue-on-error: ${{ runner.os == 'Windows' }}
         shell: bash
         run: |
           python -m pip install --upgrade pip

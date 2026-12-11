@@ -50,7 +50,9 @@ def parse_offset(spec: str) -> dt.tzinfo:
 
 def parse_iso_dt(spec: str, default_tz: Optional[dt.tzinfo] = None) -> dt.datetime:
     """Parse an ISO-8601 timestamp; naive inputs get `default_tz` or `resolve_local_tz()`."""
-    s = str(spec or "").strip()
+    if not isinstance(spec, str):
+        raise ValueError(f"timestamp must be a string (got {spec!r})")
+    s = spec.strip()
     if not s:
         raise ValueError("empty timestamp")
     if s.endswith(("Z", "z")):
@@ -69,7 +71,9 @@ def parse_anchor_spec(
     forward: bool = False,
 ) -> dt.datetime:
     """Parse ISO-8601 or weekday+HH:MM[+offset] (e.g. `Sat 18:00 +08:00`)."""
-    raw = str(spec or "").strip()
+    if not isinstance(spec, str):
+        raise ValueError(f"reset anchor must be a string (got {spec!r})")
+    raw = spec.strip()
     if not raw:
         raise ValueError("reset anchor cannot be empty")
     m = _WEEKDAY_ANCHOR_RE.fullmatch(raw)
@@ -86,12 +90,12 @@ def parse_anchor_spec(
         if forward:
             days = (wday - ref.weekday()) % 7
             cand = base + dt.timedelta(days=days)
-            if cand <= ref:
+            if cand.timestamp() <= ref.timestamp():
                 cand += dt.timedelta(days=7)
             return cand
         days = (ref.weekday() - wday) % 7
         cand = base - dt.timedelta(days=days)
-        if cand > ref:
+        if cand.timestamp() > ref.timestamp():
             cand -= dt.timedelta(days=7)
         return cand
     try:
@@ -102,9 +106,13 @@ def parse_anchor_spec(
 
 def _session_epoch(row: dict[str, Any]) -> Optional[float]:
     ep = row.get("epoch_sec")
+    if isinstance(ep, bool):
+        raise ValueError(f"session epoch_sec must not be bool (got {ep!r})")
     if isinstance(ep, (int, float)) and math.isfinite(ep) and ep > 0:
         return float(ep)
     ts = row.get("timestamp")
+    if isinstance(ts, bool):
+        raise ValueError(f"session timestamp must not be bool (got {ts!r})")
     if isinstance(ts, str) and ts.strip():
         try:
             return parse_iso_dt(ts, default_tz=dt.timezone.utc).timestamp()
@@ -116,6 +124,8 @@ def _session_epoch(row: dict[str, Any]) -> Optional[float]:
 def _validate_pct(val: Optional[float], name: str = "used_pct") -> Optional[float]:
     if val is None:
         return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a number, not bool (got {val!r})")
     f = float(val)
     if not math.isfinite(f) or f < 0.0 or f > 100.0:
         raise ValueError(f"{name} must be between 0 and 100 (got {val!r})")
@@ -125,6 +135,8 @@ def _validate_pct(val: Optional[float], name: str = "used_pct") -> Optional[floa
 def _validate_pos(val: Optional[float], name: str = "usd_per_pct") -> Optional[float]:
     if val is None:
         return None
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a number, not bool (got {val!r})")
     f = float(val)
     if not math.isfinite(f) or f <= 0.0:
         raise ValueError(f"{name} must be a finite number > 0 (got {val!r})")
@@ -147,25 +159,43 @@ def calibrate_quota(
     pct_in = _validate_pct(used_pct, "--used-pct")
     rate_in = _validate_pos(usd_per_pct, "--usd-per-pct")
 
+    local_tz = resolve_local_tz()
     if as_of is None:
-        as_of_dt = dt.datetime.now(resolve_local_tz())
+        as_of_dt = dt.datetime.now(local_tz)
     elif isinstance(as_of, dt.datetime):
-        as_of_dt = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=resolve_local_tz())
+        as_of_dt = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=local_tz)
+    elif isinstance(as_of, str):
+        as_of_dt = parse_iso_dt(as_of, default_tz=local_tz)
     else:
-        as_of_dt = parse_iso_dt(as_of)
+        raise ValueError(f"as_of must be an ISO-8601 string or datetime (got {as_of!r})")
 
-    anchor_dt = parse_anchor_spec(reset_anchor, as_of=as_of_dt, default_tz=as_of_dt.tzinfo, forward=False)
+    anchor_default_tz = (
+        local_tz
+        if os.environ.get("TOKENBLAME_TZ", "").strip() and not isinstance(local_tz, dt.timezone)
+        else as_of_dt.tzinfo
+    )
+    anchor_dt = parse_anchor_spec(reset_anchor, as_of=as_of_dt, default_tz=anchor_default_tz, forward=False)
     as_of_local = as_of_dt.astimezone(anchor_dt.tzinfo)
-    if next_reset:
+    if next_reset is not None:
         next_reset_dt = parse_anchor_spec(next_reset, as_of=anchor_dt, default_tz=anchor_dt.tzinfo, forward=True)
     else:
         next_reset_dt = anchor_dt + dt.timedelta(days=7)
 
     anchor_ep = anchor_dt.timestamp()
     as_of_ep = as_of_local.timestamp()
+    next_reset_ep = next_reset_dt.timestamp()
+    if anchor_ep > as_of_ep:
+        raise ValueError(
+            f"reset_anchor ({anchor_dt.isoformat()}) cannot be after as_of ({as_of_local.isoformat()})"
+        )
+    if next_reset_ep <= anchor_ep:
+        raise ValueError(
+            f"next_reset ({next_reset_dt.isoformat()}) must be after reset_anchor ({anchor_dt.isoformat()})"
+        )
     burn_start_ep = as_of_ep - 86_400.0
-    prov_f = provider.strip().lower() if provider else None
-    model_f = model.strip().lower() if model else None
+    prov_f = provider.strip().lower() if provider and provider.strip() else None
+    model_f = model.strip() if model and model.strip() else None
+    model_cmp = model_f.lower() if model_f else None
 
     uncached_in = cache_write = cache_read = gen_out = 0
     win_sessions = priced_sessions = unpriced_sessions = 0
@@ -178,12 +208,14 @@ def calibrate_quota(
             continue
         if prov_f and str(row.get("provider") or "").lower() != prov_f:
             continue
-        if model_f and model_f not in str(row.get("model") or "").lower():
+        if model_cmp and model_cmp not in str(row.get("model") or "").lower():
             continue
         ep = _session_epoch(row)
         if ep is None or ep > as_of_ep:
             continue
         cost_raw = row.get("api_equiv_cost_usd")
+        if isinstance(cost_raw, bool):
+            raise ValueError(f"session api_equiv_cost_usd must not be bool (got {cost_raw!r})")
         cost = float(cost_raw) if isinstance(cost_raw, (int, float)) and math.isfinite(cost_raw) else None
         if ep >= burn_start_ep:
             burn_24h_sessions += 1
@@ -257,7 +289,7 @@ def calibrate_quota(
         rem_out = max(0, est_100_out - gen_out)
 
     burn_rate_24h = burn_24h_cost / 24.0
-    hours_to_reset = max(0.0, (next_reset_dt - as_of_local).total_seconds() / 3600.0)
+    hours_to_reset = max(0.0, (next_reset_ep - as_of_ep) / 3600.0)
     runway_hours: Optional[float] = None
     projected_exhaustion_at: Optional[str] = None
     runway_status = "UNCALIBRATED"
@@ -269,11 +301,12 @@ def calibrate_quota(
             runway_status = "EXHAUSTED"
         elif burn_rate_24h > 0.0:
             runway_hours = rem_usd / burn_rate_24h
-            exhaustion_dt = as_of_local + dt.timedelta(hours=runway_hours)
-            if exhaustion_dt >= next_reset_dt:
+            exhaustion_ep = as_of_ep + runway_hours * 3600.0
+            if exhaustion_ep >= next_reset_ep:
                 projected_exhaustion_at = "CLEARS_RESET"
                 runway_status = "CLEARS_RESET"
             else:
+                exhaustion_dt = dt.datetime.fromtimestamp(exhaustion_ep, tz=dt.timezone.utc).astimezone(anchor_dt.tzinfo)
                 projected_exhaustion_at = exhaustion_dt.isoformat()
                 runway_status = "EXHAUSTS_BEFORE_RESET"
         else:

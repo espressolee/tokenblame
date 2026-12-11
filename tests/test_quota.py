@@ -24,6 +24,7 @@ for _p in (str(ROOT), str(TESTS_DIR)):
 from tokenblame import cli  # noqa: E402
 from tokenblame import quota  # noqa: E402
 from tokenblame.joiner import build_observatory_ir  # noqa: E402
+from tokenblame.redact import build_shareable_ir  # noqa: E402
 from tokenblame.render import render_observatory_html  # noqa: E402
 from tokenblame.schema import SessionRecord, TokenBuckets  # noqa: E402
 
@@ -375,6 +376,222 @@ class TestQuotaPublicHygieneAndPortability(unittest.TestCase):
         )
         res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr)
+
+
+class TestQuotaReviewRound1(unittest.TestCase):
+    def test_shareable_redacts_quota_plan_provider_and_path_model(self):
+        s1 = _make_session(
+            "s-priv-1",
+            "2026-12-07T12:00:00Z",
+            provider="private-corp",
+            model="/Users/alice/weights/custom.gguf",
+        )
+        s1.cwd = "/home/alice/secret-repo"
+        ir = build_observatory_ir(
+            sessions=[s1], commits=[], episodes=[], repo_map={}, harvest_stats={},
+            discover_repos=False, compute_survival=False,
+        )
+        ir["quota"] = quota.calibrate_quota(
+            [s1.to_dict()],
+            reset_anchor="2026-12-05T18:00:00Z",
+            usd_per_pct=2.0,
+            as_of="2026-12-08T12:00:00Z",
+            provider="private-corp",
+            plan="Acme Internal Plan",
+            model="/Users/alice/weights/custom.gguf",
+        )
+        s_ir = build_shareable_ir(ir, salt="quota-redaction-salt")
+        s_json = json.dumps(s_ir)
+        s_html = render_observatory_html(s_ir)
+        for leak in ("Acme Internal Plan", "Acme", "private-corp", "/Users/alice", "alice", "custom.gguf", "secret-repo"):
+            self.assertNotIn(leak, s_json, f"{leak!r} leaked into shareable-ir.json")
+            self.assertNotIn(leak, s_html, f"{leak!r} leaked into shareable HTML")
+        self.assertIsNone(s_ir["quota"]["plan"])
+        self.assertEqual(s_ir["quota"]["filters"]["provider"], "custom")
+        self.assertTrue(str(s_ir["quota"]["filters"]["model"]).startswith("local-model-"))
+        self.assertEqual(s_ir["quota"]["filters"]["model"], s_ir["models"][0]["model"])
+
+        # Generic public plan, known public provider, and plain public model ID remain readable
+        s_pub = _make_session("s-pub-1", "2026-12-07T12:00:00Z", provider="claude", model="claude-opus-4-6")
+        ir_pub = build_observatory_ir(
+            sessions=[s_pub], commits=[], episodes=[], repo_map={}, harvest_stats={},
+            discover_repos=False, compute_survival=False,
+        )
+        ir_pub["quota"] = quota.calibrate_quota(
+            [s_pub.to_dict()],
+            reset_anchor="2026-12-05T18:00:00Z",
+            usd_per_pct=2.0,
+            as_of="2026-12-08T12:00:00Z",
+            provider="claude",
+            plan="Pro Plan",
+            model="claude-opus-4-6",
+        )
+        s_ir_pub = build_shareable_ir(ir_pub, salt="quota-redaction-salt")
+        self.assertEqual(s_ir_pub["quota"]["plan"], "Pro Plan")
+        self.assertEqual(s_ir_pub["quota"]["filters"]["provider"], "claude")
+        self.assertEqual(s_ir_pub["quota"]["filters"]["model"], "claude-opus-4-6")
+
+    def test_boolean_inputs_raise_value_error(self):
+        base_row = _make_session("s1", "2026-12-07T12:00:00Z").to_dict()
+        for kw in (
+            {"used_pct": True},
+            {"used_pct": False},
+            {"usd_per_pct": True},
+            {"usd_per_pct": False},
+            {"as_of": True},
+            {"reset_anchor": True},  # type: ignore[dict-item]
+            {"next_reset": True},  # type: ignore[dict-item]
+        ):
+            params: dict = {
+                "reset_anchor": "2026-12-05T18:00:00Z",
+                "as_of": "2026-12-08T12:00:00Z",
+                **kw,
+            }
+            with self.subTest(kw=kw):
+                with self.assertRaises(ValueError):
+                    quota.calibrate_quota([base_row], **params)
+
+        bad_ep = {**base_row, "epoch_sec": True}
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota([bad_ep], reset_anchor="2026-12-05T18:00:00Z", usd_per_pct=2.0, as_of="2026-12-08T12:00:00Z")
+
+        bad_ts = {**base_row, "epoch_sec": None, "timestamp": True}
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota([bad_ts], reset_anchor="2026-12-05T18:00:00Z", usd_per_pct=2.0, as_of="2026-12-08T12:00:00Z")
+
+        bad_cost = {**base_row, "api_equiv_cost_usd": True}
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota([bad_cost], reset_anchor="2026-12-05T18:00:00Z", usd_per_pct=2.0, as_of="2026-12-08T12:00:00Z")
+
+        # Stored quota_calibration.json with boolean usd_per_1pct must also fail closed (exit 2)
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "obs"
+            _write_ir(out_dir, [_make_session("s1", "2026-12-07T12:00:00Z")])
+            qfile = out_dir / "quota_calibration.json"
+            qfile.write_text(json.dumps({
+                "reset_anchor": "2026-12-05T18:00:00Z",
+                "usd_per_1pct": True,
+            }), encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main(["quota", "--out-dir", str(out_dir), "--as-of", "2026-12-08T12:00:00Z"])
+            self.assertEqual(rc, 2)
+
+    def test_inverted_or_future_window_bounds_raise_value_error(self):
+        # next_reset < reset_anchor
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota(
+                [],
+                reset_anchor="2026-12-10T00:00:00Z",
+                next_reset="2026-12-09T00:00:00Z",
+                usd_per_pct=2.0,
+                as_of="2026-12-11T00:00:00Z",
+            )
+        # next_reset == reset_anchor
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota(
+                [],
+                reset_anchor="2026-12-10T00:00:00Z",
+                next_reset="2026-12-10T00:00:00Z",
+                usd_per_pct=2.0,
+                as_of="2026-12-11T00:00:00Z",
+            )
+        # explicit ISO reset_anchor > as_of
+        with self.assertRaises(ValueError):
+            quota.calibrate_quota(
+                [],
+                reset_anchor="2026-12-10T00:00:00Z",
+                usd_per_pct=2.0,
+                as_of="2026-12-08T00:00:00Z",
+            )
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "obs"
+            _write_ir(out_dir, [])
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = cli.main([
+                    "quota",
+                    "--out-dir", str(out_dir),
+                    "--reset-anchor", "2026-12-10T00:00:00Z",
+                    "--next-reset", "2026-12-09T00:00:00Z",
+                    "--usd-per-pct", "2.0",
+                    "--as-of", "2026-12-11T00:00:00Z",
+                ])
+            self.assertEqual(rc, 2)
+
+    def test_quota_html_escapes_projected_exhaustion_at_once(self):
+        s1 = _make_session("s1", "2026-12-07T12:00:00Z")
+        ir = build_observatory_ir(
+            sessions=[s1], commits=[], episodes=[], repo_map={}, harvest_stats={},
+            discover_repos=False, compute_survival=False,
+        )
+        xss_proj = '<script>alert("xss")</script>'
+        for rh in (12.5, None):
+            html_out = render_observatory_html(ir, quota={
+                "status": "CALIBRATED",
+                "runway_status": "EXHAUSTS_BEFORE_RESET",
+                "plan": "<b>Plan</b>",
+                "window_start": "2026-12-05T18:00:00Z",
+                "next_reset": "2026-12-12T18:00:00Z",
+                "window_sessions": 1,
+                "window_api_equiv_usd": 25.0,
+                "used_pct": 25.0,
+                "remaining_pct": 75.0,
+                "estimated_100pct_usd": 100.0,
+                "remaining_api_equiv_usd": 75.0,
+                "burn_rate_24h_usd_per_hour": 1.5,
+                "runway_hours": rh,
+                "projected_exhaustion_at": xss_proj,
+                "window_buckets": {"uncached_input": 1, "cache_write": 2, "cache_read": 3, "generated_output": 4},
+                "lower_bound_note": "note <tag>",
+            })
+            self.assertNotIn(xss_proj, html_out)
+            self.assertNotIn("<b>Plan</b>", html_out)
+            self.assertNotIn("note <tag>", html_out)
+            self.assertIn('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;', html_out)
+            self.assertNotIn('&amp;lt;script&amp;gt;', html_out, "projected_exhaustion_at must not be double-escaped")
+
+    def test_dst_spring_forward_wall_clock_and_real_elapsed_hours(self):
+        try:
+            ny = zoneinfo.ZoneInfo("America/New_York")
+        except zoneinfo.ZoneInfoNotFoundError:
+            self.skipTest("IANA tzdata not available on this host")
+
+        # US Spring Forward 2026-03-08 02:00 EST (-05:00) -> 03:00 EDT (-04:00).
+        # Sat 2026-03-07 18:00 EST (-05:00) -> Sat 2026-03-14 18:00 EDT (-04:00) is 167 real hours (not 168).
+        # One session right at anchor spending $24.00 (960,000 output tokens on claude-opus-4-6 @ $25/1M)
+        # gives 24h burn rate = $1.00/hr. With usd_per_pct=0.48 (100% = $48.00), remaining = $24.00 -> 24.0 real hours.
+        # 24 real hours after 2026-03-07T18:00:00-05:00 across the skipped hour is 2026-03-08T19:00:00-04:00.
+        s1 = _make_session(
+            "s-dst",
+            "2026-03-07T18:00:00-05:00",
+            uncached_input=0, cache_write=0, cached_read=0,
+            visible_output=960_000, reasoning_output=0,
+        )
+        as_of_ny = dt.datetime(2026, 3, 7, 18, 0, tzinfo=ny)
+        res = quota.calibrate_quota(
+            [s1.to_dict()],
+            reset_anchor="Sat 18:00",
+            usd_per_pct=0.48,
+            as_of=as_of_ny,
+        )
+        self.assertEqual(res["window_start"], "2026-03-07T18:00:00-05:00")
+        self.assertEqual(res["next_reset"], "2026-03-14T18:00:00-04:00")
+        self.assertAlmostEqual(res["hours_to_reset"], 167.0, places=2)
+        self.assertAlmostEqual(res["runway_hours"], 24.0, places=2)
+        self.assertEqual(res["projected_exhaustion_at"], "2026-03-08T19:00:00-04:00")
+
+        # Also verify TOKENBLAME_TZ=America/New_York with a UTC ISO --as-of and offset-less weekday anchor
+        with mock.patch.dict(os.environ, {"TOKENBLAME_TZ": "America/New_York"}):
+            res_env = quota.calibrate_quota(
+                [s1.to_dict()],
+                reset_anchor="Sat 18:00",
+                usd_per_pct=0.48,
+                as_of="2026-03-10T16:00:00Z",  # Tue 12:00 EDT (-04:00) -> 102.0h until Sat 18:00 EDT
+            )
+        self.assertEqual(res_env["window_start"], "2026-03-07T18:00:00-05:00")
+        self.assertEqual(res_env["next_reset"], "2026-03-14T18:00:00-04:00")
+        self.assertAlmostEqual(res_env["hours_to_reset"], 102.0, places=2)
 
 
 if __name__ == "__main__":

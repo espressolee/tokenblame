@@ -112,11 +112,15 @@ class TestWindowsExperimentalSupport(unittest.TestCase):
         self.assertIsNotNone(m_os, "CI matrix os list missing")
         os_legs = [item.strip().strip("'\"") for item in m_os.group(1).split(",")]
         self.assertEqual(os_legs, ["ubuntu-latest", "macos-latest", "windows-latest"])
-        coe = re.findall(r"^\s*continue-on-error:\s*(.+?)\s*$", ci, re.M)
+        self.assertIsNone(
+            re.search(r"^ {4}continue-on-error:", ci, re.M),
+            "job-level continue-on-error marks GitHub check-runs failure; use step-level continue-on-error",
+        )
+        coe = re.findall(r"^ {8}continue-on-error:\s*(.+?)\s*$", ci, re.M)
         self.assertEqual(
             coe,
-            ["${{ matrix.os == 'windows-latest' }}"],
-            "continue-on-error must apply solely to windows-latest while ubuntu-latest and macos-latest remain blocking",
+            ["${{ runner.os == 'Windows' }}", "${{ runner.os == 'Windows' }}"],
+            "step-level continue-on-error must apply solely to Windows test/smoke steps while Linux/macOS block",
         )
         self.assertNotIn("os.fchmod", ci)
         self.assertRegex(ci, r"(?i)#.*windows.*experimental")

@@ -124,15 +124,15 @@ def _resolve_quota_opts(
         raise ValueError("quota requires --reset-anchor (or a quota file containing reset_anchor)")
     usd_per_pct = opts.get("usd_per_pct")
     if usd_per_pct is None and loaded.get("usd_per_1pct") is not None and opts.get("used_pct") is None:
-        usd_per_pct = float(loaded["usd_per_1pct"])
+        usd_per_pct = loaded["usd_per_1pct"]
     elif usd_per_pct is None and loaded.get("usd_per_pct") is not None and opts.get("used_pct") is None:
-        usd_per_pct = float(loaded["usd_per_pct"])
+        usd_per_pct = loaded["usd_per_pct"]
     used_pct = opts.get("used_pct")
     if used_pct is None and usd_per_pct is None and loaded.get("used_pct") is not None:
-        used_pct = float(loaded["used_pct"])
+        used_pct = loaded["used_pct"]
     filters = loaded.get("filters") if isinstance(loaded.get("filters"), dict) else {}
     return {
-        "reset_anchor": str(reset_anchor),
+        "reset_anchor": reset_anchor,
         "used_pct": used_pct,
         "usd_per_pct": usd_per_pct,
         "next_reset": opts.get("next_reset") or loaded.get("next_reset"),
@@ -800,9 +800,9 @@ def quota_command(
     eff_usd_per_pct = usd_per_pct
     if eff_usd_per_pct is None and used_pct is None:
         if stored.get("usd_per_1pct") is not None:
-            eff_usd_per_pct = float(stored["usd_per_1pct"])
+            eff_usd_per_pct = stored["usd_per_1pct"]
         elif stored.get("usd_per_pct") is not None:
-            eff_usd_per_pct = float(stored["usd_per_pct"])
+            eff_usd_per_pct = stored["usd_per_pct"]
 
     filters = stored.get("filters") if isinstance(stored.get("filters"), dict) else {}
     eff_provider = provider if provider is not None else filters.get("provider")
@@ -814,7 +814,7 @@ def quota_command(
         rows = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=no_refresh)
         payload = calibrate_quota(
             rows,
-            reset_anchor=str(eff_anchor),
+            reset_anchor=eff_anchor,
             used_pct=used_pct,
             usd_per_pct=eff_usd_per_pct,
             next_reset=eff_next,
