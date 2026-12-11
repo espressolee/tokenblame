@@ -522,7 +522,7 @@ class TestObservatoryAdversarial(unittest.TestCase):
             db_path = agy_dir / "conversation_summaries.db"
             agy_dir.mkdir(parents=True)
             repo_root = "/Users/me/projects/nocheat-merge-gate"
-            home_uri = f"file://{Path.home()}"
+            home_uri = Path.home().as_uri()  # `file:///C:/Users/x` on Windows; "file://" + str() is no URI there
 
             conn = sqlite3.connect(str(db_path))
             conn.execute(

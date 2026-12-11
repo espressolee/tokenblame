@@ -17,7 +17,7 @@ from typing import Any, Mapping, Optional
 
 from tokenblame.filelock import lock_exclusive, unlock
 from tokenblame.fsutil import open_private_file, same_file_as_name
-from tokenblame.gitenv import clean_git_env
+from tokenblame.gitenv import clean_git_env, utf8_text
 
 PROVENANCE_SCHEMA = "gwl-commit-provenance/1.0"
 
@@ -174,10 +174,10 @@ def capture_repo_provenance(
         rp = subprocess.run(
             ["git", "--no-optional-locks", "-C", probe_str, "rev-parse", "--show-toplevel", "HEAD"],
             capture_output=True,
-            text=True,
             timeout=2,
             check=False,
             env=clean_git_env(),
+            **utf8_text({"text": True}),
         )
         if rp.returncode != 0:
             return []
@@ -205,10 +205,10 @@ def capture_repo_provenance(
                 "--format=%H\x1f%at\x1f%ct\x1f%s",
             ],
             capture_output=True,
-            text=True,
             timeout=2,
             check=False,
             env=clean_git_env(),
+            **utf8_text({"text": True}),
         )
         if lg.returncode != 0:
             return []

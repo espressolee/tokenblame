@@ -29,6 +29,18 @@ def pin_diff_config(cmd: list[str]) -> list[str]:
     return [cmd[0], *pins, *cmd[1:]]
 
 
+def utf8_text(kw: dict) -> dict:
+    """`subprocess.run` keyword arguments that decode a text-mode git child's output as UTF-8.
+
+    Git writes paths and messages as UTF-8 on every OS; Python's text mode would otherwise use the locale
+    encoding, which on Windows is the ANSI code page (cp1252): `café` comes back as `cafÃ©`, and a path handed
+    back to git no longer exists. `surrogateescape` keeps any non-UTF-8 byte round-trippable."""
+    if kw.get("text") or kw.get("universal_newlines"):
+        kw.setdefault("encoding", "utf-8")
+        kw.setdefault("errors", "surrogateescape")
+    return kw
+
+
 def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """Copy of the environment without any `GIT_*` variable.
 

@@ -25,7 +25,7 @@ from test_integrity import (
     POSIX_MODES, _claude_session, _commit_dict, _git, _hook_payload, _receipt, _repo_with_commit, _symlink_or_skip,
 )
 import tokenblame
-from tokenblame import joiner, provenance, redact
+from tokenblame import joiner, provenance, redact, schema
 from tokenblame.harvesters import IncrementalCache, harvest_cache_path
 from tokenblame.joiner import build_observatory_ir
 from tokenblame.provenance import record_hook_invocation
@@ -482,6 +482,10 @@ class TestCacheIntegrity(unittest.TestCase):
             self.assertEqual(late, [])
             self.assertEqual([c["oid"] for c in early], [oid])
 
+    # With no IANA tz database (Windows without the optional `tzdata`), a named zone falls back to the OS offset
+    # by design (round 3), so `Asia/Seoul` days cannot differ from UTC days on a UTC runner. The cache key still
+    # names the requested zone: test_ci5_windows.TimezoneWithoutATzDatabase covers that path on every OS.
+    @unittest.skipIf(schema._tz_database_missing(), "no IANA tz database: named zones fall back to the OS offset")
     def test_timezone_is_part_of_the_cache_key(self):
         with tempfile.TemporaryDirectory() as td:
             when = dt.datetime(2026, 11, 26, 20, 0, tzinfo=dt.timezone.utc).timestamp()  # 05:00 next day in Seoul

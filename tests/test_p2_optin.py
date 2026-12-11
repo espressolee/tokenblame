@@ -23,6 +23,8 @@ OPT = ("TOKENBLAME_RESULT_ROOTS", "TOKENBLAME_REPORT_COMMAND", "TOKENBLAME_CONTR
 def _clean_env(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in OPT}
     env.update(extra)
+    if "HOME" in extra:  # on Windows `~` and Path.home() read USERPROFILE, not HOME
+        env["USERPROFILE"] = extra["HOME"]
     return env
 
 

@@ -39,12 +39,17 @@ def scan_roots() -> list[Path]:
 
 
 def path_patterns(name: str) -> list[str]:
-    """Shell-style path patterns from env var `name` (os.pathsep-separated, `~` expanded); [] when unset."""
+    """Shell-style path patterns from env var `name` (os.pathsep-separated, `~` expanded); [] when unset.
+
+    Each pattern is normalized in its own path rules (`path_flavour`), never the host's: a POSIX pattern such
+    as `/srv/agents/*` matches POSIX transcript paths on a Windows host too, and `C:/x` becomes `C:\\x`."""
     out: list[str] = []
     for part in os.environ.get(name, "").split(os.pathsep):
         part = part.strip()
         if part:
-            out.append(os.path.normpath(os.path.expanduser(part)))
+            if part.startswith("~"):
+                part = os.path.expanduser(part)
+            out.append(path_flavour(part).normpath(part))
     return out
 
 
@@ -72,6 +77,25 @@ def path_key(path: Any) -> str:
     """Comparison key: normalized in the path's own flavour; a Windows path is also case- and slash-folded."""
     mod = path_flavour(path)
     return mod.normcase(mod.normpath(str(path)))
+
+
+def pure_path(path: Any):
+    """`PureWindowsPath` or `PurePosixPath` of `path`, chosen by `path_flavour` (no filesystem access)."""
+    return (PureWindowsPath if path_flavour(path) is ntpath else PurePosixPath)(str(path))
+
+
+def path_within(path: Any, root: Any, strictly: bool = False) -> bool:
+    """True when `path` is `root` or lies below it (with `strictly`, only below it). Both are read in their own
+    path rules, so a Windows pair compares case- and slash-insensitively; paths of different flavours never match."""
+    if not path or not root:
+        return False
+    mod = path_flavour(path)
+    if path_flavour(root) is not mod:
+        return False
+    pk, rk = path_key(path), path_key(root)
+    if pk == rk:
+        return not strictly
+    return pk.startswith(rk if rk.endswith(mod.sep) else rk + mod.sep)
 
 
 def matches_path_pattern(path: Optional[str], patterns: list[str], strictly_below: bool = False) -> bool:

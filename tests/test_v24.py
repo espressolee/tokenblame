@@ -38,6 +38,11 @@ TB_VARS = ("TOKENBLAME_CONTROL_PLANE_PATHS", "TOKENBLAME_RESULT_ROOTS", "TOKENBL
            "TOKENBLAME_REPORT_COMMAND", "TOKENBLAME_PROTECTIVE_PATHS", "TOKENBLAME_PROTECTIVE_TOKENS")
 
 
+def _spellings(value: str) -> set[bytes]:
+    """`value` as raw UTF-8 and as written inside a JSON string (a `\\` doubled, as in a Windows path)."""
+    return {value.encode("utf-8"), json.dumps(value)[1:-1].encode("utf-8")}
+
+
 @contextlib.contextmanager
 def fake_home(td: str, **env: str):
     """HOME and USERPROFILE (so Path.home() and `~`, on POSIX and Windows) point at `td`; every TOKENBLAME_*
@@ -191,11 +196,14 @@ class TestControlPlaneAndEnvOnlyRoots(unittest.TestCase):
             out = home / "out"
             res = cli.build_command(out_dir=out, shareable=True, extra_scan_roots=[])
             blobs = {p: Path(res[p]).read_bytes() for p in ("shareable_html_path", "shareable_ir_path")}
-            # the private build does carry the planted values (the canaries are live)
-            self.assertIn(real_home.encode(), Path(res["ir_path"]).read_bytes())
+            # the private build does carry the planted values (the canaries are live). In JSON a Windows home
+            # `C:\Users\x` is written `C:\\Users\\x`, so look for both spellings.
+            ir_bytes = Path(res["ir_path"]).read_bytes()
+            self.assertTrue(any(f in ir_bytes for f in _spellings(real_home)), real_home)
         for name, data in blobs.items():
             for label, value in canaries.items():
-                self.assertNotIn(value.encode(), data, f"{label} canary leaked into {name}")
+                for form in _spellings(value):
+                    self.assertNotIn(form, data, f"{label} canary leaked into {name}")
 
 
 # ---------------------------------------------------------------- 2. windowed RETRY_LOOP

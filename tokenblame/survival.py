@@ -8,13 +8,13 @@ import re
 import subprocess
 from typing import Any, Optional
 
-from tokenblame.gitenv import clean_git_env, pin_diff_config
+from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
 
 
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(pin_diff_config(cmd), **kw)
+    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
 
 
 REVERT_BODY_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)

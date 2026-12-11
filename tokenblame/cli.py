@@ -5,7 +5,7 @@ import argparse
 import datetime as dt
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import shlex
 import shutil
 import subprocess
@@ -382,7 +382,7 @@ def summary_command(
         for m in payload["top_models"]:
             c_str = f"${m['api_equiv_cost_usd']:,.2f}" if m.get("api_equiv_cost_usd") is not None else "Unpriced"
             print(f"- {m['provider']}/{m['model']}: {m['sessions']} sess | out={m['generated_output']:,} | fresh={m['fresh_input']:,} | {c_str}")
-        print(f"\nReport: file://{quote(payload['html_path'])}")
+        print(f"\nReport: {_file_url(payload['html_path'])}")
     return payload
 
 
@@ -395,6 +395,16 @@ def resolve_open_command() -> list[str]:
         return shlex.split(raw)
     except ValueError:
         return []
+
+
+def _file_url(path) -> str:
+    """A `file://` URL for an absolute local path: `file:///C:/x/y.html` on Windows, `file:///x/y.html` on POSIX.
+    (Quoting `str(path)` by hand gave `file://C%3A%5Cx...` on Windows, which no browser opens.)"""
+    p = path if isinstance(path, PurePath) else Path(path)
+    try:
+        return p.as_uri()
+    except ValueError:  # not absolute
+        return f"file://{quote(str(p))}"
 
 
 def open_command(
@@ -411,7 +421,7 @@ def open_command(
     if refresh or not (out_dir / target_name).exists():
         build_command(gwl_dir, wl_root, out_dir, shareable=shareable, view_mode=view_mode)
     html_path = (out_dir / target_name).resolve()
-    url = f"file://{quote(str(html_path))}"
+    url = _file_url(html_path)
     opener = resolve_open_command()
     cmd = [*opener, url] if opener else ["system-browser", url]
     info = {
@@ -627,7 +637,7 @@ def precheck_burn_command(
             }
             for s in new_sessions[:8]
         ],
-        "html_url": f"file://{quote(str(html_path))}",
+        "html_url": _file_url(html_path),
     }
     alert_payload["alert_text_ko"] = burn_alert_text_ko(alert_payload, new_sessions[0], defer_ack)
     pending_path = out_dir / "pending_burn_alert.json"
@@ -834,9 +844,9 @@ def main(argv=None) -> int:
                 print(f"- Pricing file: priced {pf['priced_sessions']:,} sessions across {len(pf['by_model'])} models "
                       f"({pf['still_unpriced_sessions']:,} still unpriced; unused file models: "
                       f"{', '.join(pf['unused_models']) or 'none'})")
-            print(f"- Dashboard: file://{quote(res['html_path'])}")
+            print(f"- Dashboard: {_file_url(res['html_path'])}")
             if res.get("shareable_html_path"):
-                print(f"- Shareable: file://{quote(res['shareable_html_path'])}")
+                print(f"- Shareable: {_file_url(res['shareable_html_path'])}")
         return 0
     if args.cmd == "summary":
         summary_command(args.out_dir, args.gwl_dir, args.wl_root, args.days, args.lane, args.model, args.as_json)

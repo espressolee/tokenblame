@@ -5,6 +5,7 @@ from bisect import bisect_left, bisect_right
 import datetime as dt
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,10 @@ from tokenblame.config import (
     WORKSPACE_LANE,
     lane_labels,
     matches_path_pattern,
+    path_flavour,
+    path_key,
+    path_within,
+    pure_path,
     control_plane_paths,
     protective_paths,
     protective_tokens,
@@ -24,7 +29,7 @@ from tokenblame.config import (
 from tokenblame.config import report_command as _config_report_command
 from tokenblame.config import scan_roots as _config_scan_roots
 from tokenblame.fsutil import sqlite_uri
-from tokenblame.gitenv import DIFF_ALGORITHM, clean_git_env, pin_diff_config
+from tokenblame.gitenv import DIFF_ALGORITHM, clean_git_env, pin_diff_config, utf8_text
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
 from tokenblame.schema import (
@@ -53,7 +58,7 @@ SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(pin_diff_config(cmd), **kw)
+    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
 
 # Evidence stage -> attribution name. Only an exact hook receipt (or a same-day episode record)
 # is "VERIFIED_OUTCOME"; SHA-in-transcript and time-window links keep their own names so a
@@ -252,70 +257,105 @@ def _resolve_below_prefix(
 ) -> Optional[tuple[str, str, str]]:
     """Repository evidence strictly BELOW `floor` (a prefix-matched root), or anywhere when floor is None.
 
-    Order: linked worktree path, workspace slug, then the live filesystem walk (stopping at `floor`)."""
+    Order: linked worktree path, workspace slug, then the live filesystem walk (stopping at `floor`).
+
+    Every comparison uses the cwd's own path rules (`path_flavour`): a Windows cwd compares case- and
+    slash-insensitively, and a POSIX transcript path read on a Windows host stays POSIX. The filesystem walk
+    runs only when the cwd is a path of the host's own kind."""
+    mod = path_flavour(norm)
+    pure = pure_path(norm)
+    s = str(pure) if mod is ntpath else norm  # Windows: one separator, so the markers below match
+    by_key = {path_key(r): r for r in repo_map}
+    floor_key = path_key(floor) if floor is not None else None
 
     def below(path: str) -> bool:
-        return floor is None or path.startswith(floor + "/")
+        return floor is None or path_within(path, floor, strictly=True)
+
+    def known(path: str) -> Optional[str]:
+        return by_key.get(path_key(path))
 
     # Linked worktree path pattern (even if deleted from disk!)
-    if "/.claude/worktrees/" in norm:
-        parent_repo = norm.split("/.claude/worktrees/", 1)[0]
-        if parent_repo in repo_map:
-            lane, rname = repo_map[parent_repo]
-            return (parent_repo, lane, rname)
+    marker = f"{mod.sep}.claude{mod.sep}worktrees{mod.sep}"
+    cut = mod.normcase(s).find(marker)
+    if cut > 0:
+        parent_repo = s[:cut]
+        hit = known(parent_repo)
+        if hit is not None:
+            lane, rname = repo_map[hit]
+            return (hit, lane, rname)
         if below(parent_repo):
-            return (parent_repo, "Projects", Path(parent_repo).name)
+            return (parent_repo, "Projects", pure_path(parent_repo).name)
 
     # Generic workspace layout: .../workspaces/<repo_slug>/...
-    parts = Path(norm).parts
-    if "workspaces" in parts:
-        idx = parts.index("workspaces")
-        if idx + 1 < len(parts) and below(str(Path(*parts[: idx + 1]))):
+    parts = pure.parts
+    folded = [mod.normcase(x) for x in parts]
+    if "workspaces" in folded:
+        idx = folded.index("workspaces")
+        if idx + 1 < len(parts) and below(str(type(pure)(*parts[: idx + 1]))):
             wname = parts[idx + 1].lower()
-            exact = [(r, v) for r, v in repo_map.items() if r != floor and v[1].lower() == wname]
+            exact = [(r, v) for r, v in repo_map.items() if path_key(r) != floor_key and v[1].lower() == wname]
             fuzzy = sorted(
                 ((r, v) for r, v in repo_map.items()
-                 if r != floor and (floor is None or len(v[1]) >= 4) and v[1].lower() in wname),
+                 if path_key(r) != floor_key and (floor is None or len(v[1]) >= 4) and v[1].lower() in wname),
                 key=lambda rv: len(rv[1][1]), reverse=True,
             )
             for rroot, (lane, rname) in exact or fuzzy[:1]:
                 return (rroot, lane, rname)
 
     # Walk live filesystem parents to discover any .git directory or linked worktree file
-    p = Path(norm)
-    if p.exists() and norm != home_str:
+    if mod is not os.path:
+        return None
+    home_key = path_key(home_str)
+    p = Path(s)
+    if p.exists() and path_key(s) != home_key:
         for anc in (p, *p.parents):
             anc_str = str(anc)
-            if anc_str == home_str or anc_str in ("/", "/Users") or (floor is not None and not below(anc_str)):
+            if (path_key(anc_str) == home_key or anc_str in ("/", "/Users") or anc.parent == anc
+                    or not below(anc_str)):
                 break
             git_entry = anc / ".git"
             if git_entry.is_dir():
-                lane, rname = repo_map.get(anc_str, ("Projects", anc.name))
-                return (anc_str, lane, rname)
+                root = known(anc_str) or anc_str
+                lane, rname = repo_map.get(root, ("Projects", anc.name))
+                return (root, lane, rname)
             if git_entry.is_file():
                 main_root = _resolve_main_from_git_file(git_entry)
                 if main_root:
-                    lane, rname = repo_map.get(main_root, ("Projects", Path(main_root).name))
-                    return (main_root, lane, rname)
+                    root = known(main_root) or main_root
+                    lane, rname = repo_map.get(root, ("Projects", pure_path(main_root).name))
+                    return (root, lane, rname)
     return None
+
+
+def _strip_trailing_sep(path: str) -> str:
+    """`path` without trailing separators (in its own rules); a filesystem root keeps its separator."""
+    mod = path_flavour(path)
+    s = path.rstrip("/\\") if mod is ntpath else path.rstrip("/")
+    if not s:  # "/" (or "\\")
+        return path[:1]
+    if mod is ntpath and len(s) == 2 and s[1] == ":" and len(path) > 2:  # "C:\\" stays a root, not "C:"
+        return path[:3]
+    return s
 
 
 def _prefix_only_root(cwd: Optional[str], root: Optional[str]) -> bool:
     """True when `root` was reached only as a path prefix of `cwd`: cwd lies strictly below it and no live
-    `.git` between cwd and root (root included) confirms that cwd belongs to root's own tree."""
+    `.git` between cwd and root (root included) confirms that cwd belongs to root's own tree. A cwd of another
+    OS's kind than the host cannot be checked on disk, so it counts as prefix-only."""
     if not cwd or not root:
         return False
-    norm = cwd.rstrip("/")
-    if norm == root or not norm.startswith(root + "/"):
+    norm = _strip_trailing_sep(cwd)
+    if not path_within(norm, root, strictly=True):
         return False
+    if path_flavour(norm) is not os.path:
+        return True
     p = Path(norm)
     if not p.exists():
         return True
     for anc in (p, *p.parents):
-        anc_str = str(anc)
         if (anc / ".git").exists():
-            return anc_str != root
-        if anc_str == root or len(anc_str) <= len(root):
+            return path_key(str(anc)) != path_key(root)
+        if not path_within(str(anc), root, strictly=True):
             break
     return True
 
@@ -335,8 +375,10 @@ def protective_basis(
         return "CONFIGURED_PATH"
     if toks and cwd:
         home = str(Path.home())
-        rel = cwd[len(home):] if cwd.startswith(home + "/") else cwd
-        for part in Path(rel).parts:
+        parts = pure_path(cwd).parts  # the cwd's own path rules, never the host's
+        if path_within(cwd, home, strictly=True):
+            parts = parts[len(pure_path(home).parts):]
+        for part in parts:
             if toks & set(re.split(r"[-_.\s]+", part.lower())):
                 return "AUDIT_PATH"
     return None
@@ -440,65 +482,33 @@ def _record_linked_diff_bytes(sessions: list[SessionRecord], commits_by_oid: dic
                     commits_by_oid[oid]["diff_bytes"] = n
 
 
-# A Windows drive (`C:\`, `C:/`) or UNC (`\\server\share`) path, as Windows agents write `cwd`.
-_WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/])")
-
-
-def _win_key(p: str) -> str:
-    """Separator- and drive-letter-insensitive form of a Windows path, for prefix comparison only."""
-    s = p.replace("\\", "/").rstrip("/")
-    return s[0].upper() + s[1:] if len(s) > 1 and s[1] == ":" else s
-
-
-def _resolve_windows_cwd(
-    cwd: str, repo_map: dict[str, tuple[str, str]],
-) -> Optional[tuple[str, str, str]]:
-    """Longest repo root that `cwd` equals or lies below, comparing Windows paths with either separator.
-
-    On POSIX a backslash is an ordinary filename character, so only drive/UNC-shaped paths get here."""
-    wc = _win_key(cwd)
-    best: Optional[str] = None
-    best_len = -1
-    for rroot in repo_map:
-        if not _WIN_PATH_RE.match(rroot):
-            continue
-        wr = _win_key(rroot)
-        if (wc == wr or wc.startswith(wr + "/")) and len(wr) > best_len:
-            best, best_len = rroot, len(wr)
-    if best is None:
-        return None
-    lane, rname = repo_map[best]
-    return (best, lane, rname)
-
-
 def resolve_cwd_to_repo(
     cwd: Optional[str],
     git_origin: Optional[str],
     repo_map: dict[str, tuple[str, str]],
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None)."""
-    home_str = str(Path.home())
+    """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None).
 
-    # 0. Windows drive/UNC cwd: match roots written with either separator (the returned root is the map key)
-    if cwd and _WIN_PATH_RE.match(cwd):
-        win = _resolve_windows_cwd(cwd, repo_map)
-        if win is not None:
-            return win
+    Paths compare in the cwd's own rules (`path_within`): a Windows drive/UNC cwd matches roots written with
+    either separator or drive-letter case, and the returned root is always the repo_map key."""
+    home_str = str(Path.home())
 
     # 1. Exact/prefix match (longest prefix wins for nested repos)
     if cwd:
-        norm = cwd.rstrip("/")
+        norm = _strip_trailing_sep(cwd)
         best_root = None
+        best_len = -1
         for rroot in repo_map:
-            if norm == rroot or norm.startswith(rroot + "/"):
-                if best_root is None or len(rroot) > len(best_root):
-                    best_root = rroot
+            if path_within(norm, rroot):
+                klen = len(path_key(rroot))
+                if klen > best_len:
+                    best_root, best_len = rroot, klen
         if best_root:
             # A container repository (one whose directory holds worktrees or other repositories) is a path
             # prefix of every repository below it. Only an exact match is final; for a prefix match, deeper
             # evidence below the prefix (a live .git, a linked-worktree path, a workspace slug) names the
             # longer, real repository root.
-            if norm != best_root:
+            if path_key(norm) != path_key(best_root):
                 deeper = _resolve_below_prefix(norm, best_root, repo_map, home_str)
                 if deeper is not None:
                     return deeper

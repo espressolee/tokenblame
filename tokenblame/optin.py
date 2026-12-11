@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections import Counter
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath
 import re
 import shlex
 import sqlite3
 from typing import Any, Iterable, Optional
 
+from tokenblame.config import path_flavour, path_within, pure_path
 from tokenblame.fsutil import sqlite_uri
 from tokenblame.harvesters import harvest_cache_path
 
@@ -61,31 +62,39 @@ def _candidates(out_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def _scratch_roots() -> list[Path]:
-    """System temp roots: deliverables written there are scratch, never a results directory."""
+def _scratch_roots() -> list[PurePath]:
+    """System temp roots: deliverables written there are scratch, never a results directory. The POSIX roots
+    stay POSIX on any host (transcripts keep the paths of the OS that wrote them); the host's own temp
+    directories are added in the host's rules."""
     import tempfile
 
-    roots = {Path(p) for p in ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp", "/var/folders",
-                               "/private/var/folders")}
+    roots: set[PurePath] = {PurePosixPath(p) for p in ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp",
+                                                       "/var/folders", "/private/var/folders")}
     for p in (tempfile.gettempdir(), os.environ.get("TMPDIR") or ""):
         if p:
-            roots.add(Path(p).resolve())
-    return sorted(roots)
+            roots.add(pure_path(str(Path(p).resolve())))
+    return sorted(roots, key=str)
 
 
-def _under_any(p: Path, roots: list[Path]) -> bool:
-    return any(p == r or r in p.parents for r in roots)
+def _under_any(path: str, roots: list[PurePath]) -> bool:
+    return any(path_within(path, str(r)) for r in roots)
 
 
 def _display(path: str, home: str) -> str:
-    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+    """`path` with a leading home directory shown as `~` (in the path's own rules)."""
+    if not path_within(path, home):
+        return path
+    rel = pure_path(path).relative_to(pure_path(home))
+    sep = path_flavour(path).sep
+    return "~" if not rel.parts else "~" + sep + str(rel)
 
 
-def _holder(p: Path, home: Path) -> Optional[Path]:
+def _holder(p: PurePath, home: PurePath) -> Optional[PurePath]:
     """The directory a deliverable's per-task folder sits in: the shallowest ancestor whose name carries a date
     stamp (`results-20261209/282/x/REPORT.md` -> `results-20261209`), else the grandparent. None when that is
-    too broad (home, or one level below home or the filesystem root) or lies under a hidden directory."""
-    base = home if home in p.parents else Path(p.anchor)
+    too broad (home, or one level below home or the filesystem root) or lies under a hidden directory.
+    `p` and `home` are pure paths; a `home` of another flavour than `p` is never its ancestor."""
+    base = home if type(home) is type(p) and home in p.parents else type(p)(p.anchor)
     rel = p.relative_to(base).parts
     if any(part.startswith(".") for part in rel[:-1]):
         return None
@@ -108,10 +117,10 @@ def _suggest_result_roots(cands: Iterable[dict[str, Any]], home: Path) -> tuple[
         if c.get("via") not in ("write", "report") or c["path"] in seen:
             continue
         seen.add(c["path"])
-        p = Path(c["path"])
-        if _under_any(p, scratch):
+        if _under_any(c["path"], scratch):
             continue
-        holder = _holder(p, home)
+        p = pure_path(c["path"])  # the transcript's own path rules, never the host's
+        holder = _holder(p, pure_path(str(home)))
         if holder is not None:
             counts[str(holder.parent / _DATE_RUN.sub("*", holder.name))] += 1
     picked = [(pat, n) for pat, n in counts.most_common(3) if n >= 2]
