@@ -83,6 +83,49 @@ def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
     return f"{prefix}-{digest[:length]}"
 
 
+# A plain model id (`claude-opus-5-5`, `gemini-2.5-pro`, `qwen3:8b`, `x@2025`). Anything else, such as a local model
+# file path, a URL or a `vendor/name` id, can carry a user, host or directory name and is replaced when shared.
+_PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+
+
+def _model_ids(obj: Any, found: set[str]) -> None:
+    """Every model id in the IR: values of `model` keys and keys of `by_model` maps, at any depth."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "model" and isinstance(v, str):
+                found.add(v)
+            elif k == "by_model" and isinstance(v, dict):
+                found.update(str(m) for m in v)
+            _model_ids(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            _model_ids(v, found)
+
+
+def _replace_text(obj: Any, mapping: list[tuple[str, str]]) -> Any:
+    """Replace each unsafe id wherever it occurs in a string value or a dict key (longest id first)."""
+    if isinstance(obj, str):
+        for raw, alias in mapping:
+            if raw in obj:
+                obj = obj.replace(raw, alias)
+        return obj
+    if isinstance(obj, list):
+        return [_replace_text(v, mapping) for v in obj]
+    if isinstance(obj, dict):
+        return {(_replace_text(k, mapping) if isinstance(k, str) else k): _replace_text(v, mapping)
+                for k, v in obj.items()}
+    return obj
+
+
+def _scrub_model_ids(out: dict[str, Any], salt: str) -> dict[str, Any]:
+    found: set[str] = set()
+    _model_ids(out, found)
+    unsafe = sorted((m for m in found if m and not _PLAIN_MODEL_RE.fullmatch(m)), key=len, reverse=True)
+    if not unsafe:
+        return out
+    return _replace_text(out, [(m, _hash_token("local-model", m, salt, 6)) for m in unsafe])
+
+
 def _sanitize_forensics(fx: Any) -> Optional[dict[str, Any]]:
     if not isinstance(fx, dict):
         return None
@@ -193,6 +236,8 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         s["linked_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("linked_oids") or [])]
         s["reverted_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("reverted_oids") or [])]
         s["linked_episodes"] = [_hash_token("ep", str(e), eff_salt, 6) for e in (s.get("linked_episodes") or [])]
+        s["result_files"] = [_hash_token("rf", str(p), eff_salt, 8) for p in (s.get("result_files") or [])]
+        s.pop("result_candidates", None)
         s["forensics"] = _sanitize_forensics(s.get("forensics"))
 
     def scrub_episode(ep: dict[str, Any]) -> None:
@@ -232,4 +277,17 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         for s in fd.get("session_list", []):
             scrub_session(s)
 
-    return out
+    # The Tier-2 RETRY_LOOP list names sessions and repositories
+    for f in ((out.get("loop_inflation") or {}).get("retry_loop") or {}).get("top") or []:
+        f["session_id"] = _hash_token("sess", str(f.get("session_id") or ""), eff_salt, 8)
+        f["repo"] = map_repo(f.get("repo"))
+        # v2.4 windowed RETRY_LOOP: the tool label is allowlisted and the reason is rebuilt from safe parts
+        if "label" in f or "kind" in f:
+            lbl = (_public_tool_name(f.get("label")) or _CUSTOM_PUBLIC_NAME) if f.get("label") else None
+            f["label"] = lbl
+            cnt = int(f.get("count") or 0)
+            f["reason"] = (f"{cnt} consecutive {lbl} failures in window" if f.get("kind") == "consecutive_failures"
+                           else f"burst {lbl} x{cnt} in window, no success or edit" if lbl else None)
+
+    # A model id that is a path, URL or `vendor/name` (e.g. a local OpenCode model file) becomes `local-model-<hash>`
+    return _scrub_model_ids(out, eff_salt)

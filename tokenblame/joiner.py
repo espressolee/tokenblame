@@ -5,20 +5,43 @@ from bisect import bisect_left, bisect_right
 import datetime as dt
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
-from tokenblame.config import WORKSPACE_LANE, lane_labels
+from tokenblame.config import (
+    WORKSPACE_LANE,
+    lane_labels,
+    matches_path_pattern,
+    path_flavour,
+    path_key,
+    path_within,
+    pure_path,
+    control_plane_paths,
+    protective_paths,
+    protective_tokens,
+    result_roots,
+)
+from tokenblame.config import report_command as _config_report_command
 from tokenblame.config import scan_roots as _config_scan_roots
-from tokenblame.gitenv import clean_git_env
+from tokenblame.fsutil import sqlite_uri
+from tokenblame.gitenv import DIFF_ALGORITHM, clean_git_env, pin_diff_config, utf8_text
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
-from tokenblame.schema import SCHEMA_VERSION, SessionRecord, TokenBuckets, resolve_local_tz
+from tokenblame.schema import (
+    ESTIMATED_PRICING_SOURCE,
+    SCHEMA_VERSION,
+    USER_PRICING_SOURCE,
+    SessionRecord,
+    TokenBuckets,
+    is_placeholder_model,
+    resolve_local_tz,
+    unknown_model_for,
+)
 from tokenblame.survival import (
     REVERT_SUBJ_RE,
     _empty_coverage,
@@ -27,6 +50,7 @@ from tokenblame.survival import (
     measure_cohort_line_survival,
     scan_repo_reverts,
 )
+from tokenblame.telemetry import telemetry_tiers
 
 SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 
@@ -34,7 +58,7 @@ SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(cmd, **kw)
+    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
 
 # Evidence stage -> attribution name. Only an exact hook receipt (or a same-day episode record)
 # is "VERIFIED_OUTCOME"; SHA-in-transcript and time-window links keep their own names so a
@@ -44,6 +68,9 @@ TIER_ATTRIBUTION = {
     "EPISODE_DAY_MATCH": "VERIFIED_OUTCOME",
     "GIT_SHA_META": "SHA_META_OUTCOME",
     "TIME_WINDOW_HEURISTIC": "WINDOW_OUTCOME",
+    # A deliverable file the session wrote (or named as its report) under a configured results root.
+    # It is evidence of non-commit work, not an exact receipt, so it keeps its own name.
+    "RESULT_FILE": "RESULT_FILE_OUTCOME",
 }
 
 
@@ -100,7 +127,7 @@ def load_workspace_context(workspace_dir: Optional[Path]) -> dict[str, Any]:
     bw_db = workspace_dir / db_name if db_name else None
     if bw_db is not None and bw_db.exists():
         try:
-            conn = sqlite3.connect(f"file:{bw_db}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(bw_db, "mode=ro"), uri=True)
             rows = conn.execute("SELECT task_id FROM bot_work").fetchall()
             conn.close()
             ctx["task_count"] = len(rows)
@@ -222,60 +249,276 @@ def discover_local_git_repos(
     return repos
 
 
+def _resolve_below_prefix(
+    norm: str,
+    floor: Optional[str],
+    repo_map: dict[str, tuple[str, str]],
+    home_str: str,
+) -> Optional[tuple[str, str, str]]:
+    """Repository evidence strictly BELOW `floor` (a prefix-matched root), or anywhere when floor is None.
+
+    Order: linked worktree path, workspace slug, then the live filesystem walk (stopping at `floor`).
+
+    Every comparison uses the cwd's own path rules (`path_flavour`): a Windows cwd compares case- and
+    slash-insensitively, and a POSIX transcript path read on a Windows host stays POSIX. The filesystem walk
+    runs only when the cwd is a path of the host's own kind."""
+    mod = path_flavour(norm)
+    pure = pure_path(norm)
+    s = str(pure) if mod is ntpath else norm  # Windows: one separator, so the markers below match
+    by_key = {path_key(r): r for r in repo_map}
+    floor_key = path_key(floor) if floor is not None else None
+
+    def below(path: str) -> bool:
+        return floor is None or path_within(path, floor, strictly=True)
+
+    def known(path: str) -> Optional[str]:
+        return by_key.get(path_key(path))
+
+    # Linked worktree path pattern (even if deleted from disk!)
+    marker = f"{mod.sep}.claude{mod.sep}worktrees{mod.sep}"
+    cut = mod.normcase(s).find(marker)
+    if cut > 0:
+        parent_repo = s[:cut]
+        hit = known(parent_repo)
+        if hit is not None:
+            lane, rname = repo_map[hit]
+            return (hit, lane, rname)
+        if below(parent_repo):
+            return (parent_repo, "Projects", pure_path(parent_repo).name)
+
+    # Generic workspace layout: .../workspaces/<repo_slug>/...
+    parts = pure.parts
+    folded = [mod.normcase(x) for x in parts]
+    if "workspaces" in folded:
+        idx = folded.index("workspaces")
+        if idx + 1 < len(parts) and below(str(type(pure)(*parts[: idx + 1]))):
+            wname = parts[idx + 1].lower()
+            exact = [(r, v) for r, v in repo_map.items() if path_key(r) != floor_key and v[1].lower() == wname]
+            fuzzy = sorted(
+                ((r, v) for r, v in repo_map.items()
+                 if path_key(r) != floor_key and (floor is None or len(v[1]) >= 4) and v[1].lower() in wname),
+                key=lambda rv: len(rv[1][1]), reverse=True,
+            )
+            for rroot, (lane, rname) in exact or fuzzy[:1]:
+                return (rroot, lane, rname)
+
+    # Walk live filesystem parents to discover any .git directory or linked worktree file
+    if mod is not os.path:
+        return None
+    home_key = path_key(home_str)
+    p = Path(s)
+    if p.exists() and path_key(s) != home_key:
+        for anc in (p, *p.parents):
+            anc_str = str(anc)
+            if (path_key(anc_str) == home_key or anc_str in ("/", "/Users") or anc.parent == anc
+                    or not below(anc_str)):
+                break
+            git_entry = anc / ".git"
+            if git_entry.is_dir():
+                root = known(anc_str) or anc_str
+                lane, rname = repo_map.get(root, ("Projects", anc.name))
+                return (root, lane, rname)
+            if git_entry.is_file():
+                main_root = _resolve_main_from_git_file(git_entry)
+                if main_root:
+                    root = known(main_root) or main_root
+                    lane, rname = repo_map.get(root, ("Projects", pure_path(main_root).name))
+                    return (root, lane, rname)
+    return None
+
+
+def _strip_trailing_sep(path: str) -> str:
+    """`path` without trailing separators (in its own rules); a filesystem root keeps its separator."""
+    mod = path_flavour(path)
+    s = path.rstrip("/\\") if mod is ntpath else path.rstrip("/")
+    if not s:  # "/" (or "\\")
+        return path[:1]
+    if mod is ntpath and len(s) == 2 and s[1] == ":" and len(path) > 2:  # "C:\\" stays a root, not "C:"
+        return path[:3]
+    return s
+
+
+def _prefix_only_root(cwd: Optional[str], root: Optional[str]) -> bool:
+    """True when `root` was reached only as a path prefix of `cwd`: cwd lies strictly below it and no live
+    `.git` between cwd and root (root included) confirms that cwd belongs to root's own tree. A cwd of another
+    OS's kind than the host cannot be checked on disk, so it counts as prefix-only."""
+    if not cwd or not root:
+        return False
+    norm = _strip_trailing_sep(cwd)
+    if not path_within(norm, root, strictly=True):
+        return False
+    if path_flavour(norm) is not os.path:
+        return True
+    p = Path(norm)
+    if not p.exists():
+        return True
+    for anc in (p, *p.parents):
+        if (anc / ".git").exists():
+            return path_key(str(anc)) != path_key(root)
+        if not path_within(str(anc), root, strictly=True):
+            break
+    return True
+
+
+def protective_basis(
+    cwd: Optional[str],
+    repo_root: Optional[str],
+    paths: Optional[list[str]] = None,
+    tokens: Optional[list[str]] = None,
+) -> Optional[str]:
+    """Why a high-burn session counts as PROTECTIVE_VERDICT, or None. Both inputs are opt-in settings:
+    CONFIGURED_PATH when the cwd or repo root lies under a TOKENBLAME_PROTECTIVE_PATHS pattern; AUDIT_PATH when
+    a cwd path component (below $HOME, split on - _ . and spaces) is a TOKENBLAME_PROTECTIVE_TOKENS word."""
+    pats = protective_paths() if paths is None else list(paths)
+    toks = set(protective_tokens() if tokens is None else (t.lower() for t in tokens))
+    if pats and (matches_path_pattern(repo_root, pats) or matches_path_pattern(cwd, pats)):
+        return "CONFIGURED_PATH"
+    if toks and cwd:
+        home = str(Path.home())
+        parts = pure_path(cwd).parts  # the cwd's own path rules, never the host's
+        if path_within(cwd, home, strictly=True):
+            parts = parts[len(pure_path(home).parts):]
+        for part in parts:
+            if toks & set(re.split(r"[-_.\s]+", part.lower())):
+                return "AUDIT_PATH"
+    return None
+
+
+def _report_command_matches(cand: dict[str, Any], cmd: list[str]) -> bool:
+    """A `--report-path` claim counts only when its command words start with the configured command's words
+    and every configured `--flag value` (or `--flag=value`) option is present with the same value."""
+    words: list[str] = []
+    opts: dict[str, str] = {}
+    i = 0
+    while i < len(cmd) and not cmd[i].startswith("-"):
+        words.append(os.path.basename(cmd[i]) if not words else cmd[i])
+        i += 1
+    while i < len(cmd):
+        t = cmd[i]
+        if t.startswith("--") and "=" in t:
+            k, v = t.split("=", 1)
+            opts[k] = v
+        elif t.startswith("--") and i + 1 < len(cmd):
+            opts[t] = cmd[i + 1]
+            i += 1
+        i += 1
+    if not words:
+        return False
+    cand_words = list(cand.get("words") or [])
+    cand_opts = cand.get("opts") or {}
+    return cand_words[: len(words)] == words and all(cand_opts.get(k) == v for k, v in opts.items())
+
+
+def select_result_files(
+    candidates: list[dict[str, Any]],
+    roots: Optional[list[str]] = None,
+    report_command: Optional[list[str]] = None,
+) -> list[str]:
+    """Deliverable paths (deduplicated, in order) strictly under a TOKENBLAME_RESULT_ROOTS directory. A write
+    counts on its own; a `--report-path` claim also needs TOKENBLAME_REPORT_COMMAND to match. Empty when no
+    results root is configured."""
+    eff_roots = result_roots() if roots is None else list(roots)
+    if not eff_roots:
+        return []
+    eff_cmd = _config_report_command() if report_command is None else list(report_command)
+    out: list[str] = []
+    for c in candidates or []:
+        path = c.get("path")
+        if not isinstance(path, str) or path in out:
+            continue
+        if not matches_path_pattern(path, eff_roots, strictly_below=True):
+            continue
+        if c.get("via") == "report" and not (eff_cmd and _report_command_matches(c, eff_cmd)):
+            continue
+        if c.get("via") not in ("write", "report"):
+            continue
+        out.append(path)
+    return out
+
+
+DIFF_BYTES_CHUNK = 100
+DIFF_BYTES_MAX_PER_REPO = 600
+
+
+def _record_linked_diff_bytes(sessions: list[SessionRecord], commits_by_oid: dict[str, dict[str, Any]]) -> None:
+    """Set commit['diff_bytes'] = UTF-8 bytes of `git log -p` for each commit linked to a measured session,
+    read-only, one git call per chunk of 100 OIDs per live repository. Unreadable chunks stay without it."""
+    by_repo: dict[str, list[str]] = {}
+    for s in sessions:
+        if s.status != "MEASURED":
+            continue
+        for oid in s.linked_oids:
+            c = commits_by_oid.get(oid)
+            if c and c.get("repo_root") and "diff_bytes" not in c:
+                lst = by_repo.setdefault(c["repo_root"], [])
+                if oid not in lst:
+                    lst.append(oid)
+    for repo, oids in by_repo.items():
+        if not os.path.isdir(repo):
+            continue
+        oids = oids[:DIFF_BYTES_MAX_PER_REPO]
+        for i in range(0, len(oids), DIFF_BYTES_CHUNK):
+            chunk = oids[i:i + DIFF_BYTES_CHUNK]
+            try:
+                p = _git_run(
+                    ["git", "--no-optional-locks", "-C", repo, "log", "--no-walk=unsorted", "-p", "--no-color",
+                     "--no-ext-diff", "--no-textconv", "--format=COMMIT:%H", *chunk],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+            except Exception:
+                continue
+            if p.returncode != 0:
+                continue
+            cur = None
+            sizes: dict[str, int] = {}
+            for line in p.stdout.splitlines():
+                if line.startswith("COMMIT:") and len(line) >= 47:
+                    cur = line[7:].strip()
+                    sizes.setdefault(cur, 0)
+                elif cur is not None:
+                    sizes[cur] += len(line.encode("utf-8", errors="replace")) + 1
+            for oid, n in sizes.items():
+                if oid in commits_by_oid:
+                    commits_by_oid[oid]["diff_bytes"] = n
+
+
 def resolve_cwd_to_repo(
     cwd: Optional[str],
     git_origin: Optional[str],
     repo_map: dict[str, tuple[str, str]],
 ) -> tuple[Optional[str], Optional[str], Optional[str]]:
-    """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None)."""
+    """Resolve session cwd/origin -> (canonical_repo_root, lane, repo_name) or (None, None, None).
+
+    Paths compare in the cwd's own rules (`path_within`): a Windows drive/UNC cwd matches roots written with
+    either separator or drive-letter case, and the returned root is always the repo_map key."""
     home_str = str(Path.home())
 
     # 1. Exact/prefix match (longest prefix wins for nested repos)
     if cwd:
-        norm = cwd.rstrip("/")
+        norm = _strip_trailing_sep(cwd)
         best_root = None
+        best_len = -1
         for rroot in repo_map:
-            if norm == rroot or norm.startswith(rroot + "/"):
-                if best_root is None or len(rroot) > len(best_root):
-                    best_root = rroot
+            if path_within(norm, rroot):
+                klen = len(path_key(rroot))
+                if klen > best_len:
+                    best_root, best_len = rroot, klen
         if best_root:
+            # A container repository (one whose directory holds worktrees or other repositories) is a path
+            # prefix of every repository below it. Only an exact match is final; for a prefix match, deeper
+            # evidence below the prefix (a live .git, a linked-worktree path, a workspace slug) names the
+            # longer, real repository root.
+            if path_key(norm) != path_key(best_root):
+                deeper = _resolve_below_prefix(norm, best_root, repo_map, home_str)
+                if deeper is not None:
+                    return deeper
             lane, rname = repo_map[best_root]
             return (best_root, lane, rname)
 
-        # 2. Linked worktree path pattern (even if deleted from disk!)
-        if "/.claude/worktrees/" in norm:
-            parent_repo = norm.split("/.claude/worktrees/", 1)[0]
-            if parent_repo in repo_map:
-                lane, rname = repo_map[parent_repo]
-                return (parent_repo, lane, rname)
-            return (parent_repo, "Projects", Path(parent_repo).name)
-
-        # 3. Generic workspace layout: .../workspaces/<repo_slug>/...
-        parts = Path(norm).parts
-        if "workspaces" in parts:
-            idx = parts.index("workspaces")
-            if idx + 1 < len(parts):
-                wname = parts[idx + 1]
-                for rroot, (lane, rname) in repo_map.items():
-                    if rname.lower() == wname.lower() or rname.lower() in wname.lower():
-                        return (rroot, lane, rname)
-
-        # 4. Walk live filesystem parents to discover any .git directory or linked worktree file
-        p = Path(norm)
-        if p.exists() and norm != home_str:
-            for anc in (p, *p.parents):
-                anc_str = str(anc)
-                if anc_str == home_str or anc_str in ("/", "/Users"):
-                    break
-                git_entry = anc / ".git"
-                if git_entry.is_dir():
-                    lane, rname = repo_map.get(anc_str, ("Projects", anc.name))
-                    return (anc_str, lane, rname)
-                if git_entry.is_file():
-                    main_root = _resolve_main_from_git_file(git_entry)
-                    if main_root:
-                        lane, rname = repo_map.get(main_root, ("Projects", Path(main_root).name))
-                        return (main_root, lane, rname)
+        # 2-4. Linked worktree path, workspace slug, live filesystem walk
+        deeper = _resolve_below_prefix(norm, None, repo_map, home_str)
+        if deeper is not None:
+            return deeper
 
     # 5. Origin URL fallback (if Codex stored git_origin_url)
     if git_origin:
@@ -323,35 +566,57 @@ def _repo_cache_key(repo_root: str, head_oid: str, wt_heads: list[str]) -> str:
     return f"{head_oid}:{digest}"
 
 
+_NO_PROBE = object()
+_PROBE_WORKERS = 8
+
+
+def _probe_one_repo(repo_root: str) -> Optional[tuple[str, list[str]]]:
+    """(commit-cache key, worktree HEADs) of one repo, or None when it has no HEAD.
+
+    The commit log spans every ref and every linked worktree's HEAD, so the key must too: keying on this
+    checkout's HEAD alone served a stale list after a commit on another branch / linked worktree."""
+    if not os.path.isdir(repo_root):
+        return None
+    try:
+        hp = _git_run(
+            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+    except Exception:
+        return None
+    head_oid = hp.stdout.strip() if hp.returncode == 0 else ""
+    if not head_oid:
+        return None
+    wt_heads = _worktree_heads(repo_root)
+    return (_repo_cache_key(repo_root, head_oid, wt_heads), wt_heads)
+
+
+def _probe_repos(repo_roots: list[str]) -> dict[str, Optional[tuple[str, list[str]]]]:
+    """Probe many repos at once: each probe is three short read-only git children that wait on I/O,
+    so a warm build with dozens of repos no longer pays for them one after another."""
+    if len(repo_roots) <= 1:
+        return {r: _probe_one_repo(r) for r in repo_roots}
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=min(_PROBE_WORKERS, len(repo_roots))) as pool:
+        return dict(zip(repo_roots, pool.map(_probe_one_repo, repo_roots)))
+
+
 def _fetch_repo_commits_cached(
     repo_root: str,
     lane: str,
     repo_name: str,
     cache: Optional[IncrementalCache],
     since: str = "2025-10-01",
+    probe: Any = _NO_PROBE,
 ) -> list[dict[str, Any]]:
-    """Fetch non-merge commits from repo_root with HEAD-based cache."""
+    """Fetch non-merge commits from repo_root with HEAD-based cache (`probe`: one result of `_probe_repos`)."""
     if not os.path.isdir(repo_root):
         return []
-    head_oid = ""
-    try:
-        hp = _git_run(
-            ["git", "--no-optional-locks", "-C", repo_root, "rev-parse", "HEAD"],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
-        if hp.returncode == 0:
-            head_oid = hp.stdout.strip()
-    except Exception:
+    probed = _probe_one_repo(repo_root) if probe is _NO_PROBE else probe
+    if not probed:
         return []
-
-    if not head_oid:
-        return []
-
-    # The log below spans every ref and every linked worktree's HEAD, so the cache key must too:
-    # keying on this checkout's HEAD alone served a stale list after a commit on another
-    # branch / linked worktree.
-    wt_heads = _worktree_heads(repo_root)
-    head_oid = _repo_cache_key(repo_root, head_oid, wt_heads)
+    head_oid, wt_heads = probed
     # The result also depends on the `--since` bound and on the day boundary (timezone).
     tz_tag = hashlib.sha256(
         f"{since}|{os.environ.get('TOKENBLAME_TZ', '')}|{resolve_local_tz()}".encode("utf-8")
@@ -551,6 +816,11 @@ def build_observatory_ir(
     as_of_epoch: Optional[float] = None,
 ) -> dict[str, Any]:
     """Perform full local Git discovery + 3-way attribution join with 4-tier classification."""
+    # A provider placeholder id (MODEL_PLACEHOLDER_M<n>) is not a model: count its tokens under the
+    # provider's unknown-model name. Records from a harvest cache written before the parser fix still carry it.
+    for s in sessions:
+        if is_placeholder_model(s.model):
+            s.model = unknown_model_for(s.provider)
     # Merge optional workspace-manager worktree paths + provenance repo paths into full repo_map if enabled
     all_repos = dict(repo_map)
     if discover_repos:
@@ -583,9 +853,10 @@ def build_observatory_ir(
     commits_by_oid: dict[str, dict[str, Any]] = {c["oid"]: dict(c) for c in commits}
     if discover_repos and all_repos:
         cache = IncrementalCache(cache_db) if cache_db else None
+        probes = _probe_repos(list(all_repos))
         try:
             for rroot, (lane, rname) in all_repos.items():
-                for rc in _fetch_repo_commits_cached(rroot, lane, rname, cache):
+                for rc in _fetch_repo_commits_cached(rroot, lane, rname, cache, probe=probes.get(rroot)):
                     oid = rc["oid"]
                     if oid in commits_by_oid:
                         # Enrich missing subject / repo_root on existing gwl commit
@@ -729,7 +1000,14 @@ def build_observatory_ir(
                 s.lane = lane
                 s.repo_name = rname
             elif s.canonical_repo_root and c_repo and c_repo != s.canonical_repo_root:
-                continue
+                # A full OID from the session's own transcript outranks a root reached only as a path prefix
+                # (container hijack); an exact or filesystem-confirmed root is never overridden.
+                if not (cand in commits_by_oid and _prefix_only_root(s.cwd, s.canonical_repo_root)):
+                    continue
+                s.canonical_repo_root = c_repo
+                lane, rname = all_repos.get(c_repo, ("Projects", Path(c_repo).name))
+                s.lane = lane
+                s.repo_name = rname
             if full not in matched_tx:
                 matched_tx.append(full)
             exclusively_claimed_oids.add(full)
@@ -744,6 +1022,13 @@ def build_observatory_ir(
     def _note_stage(oid: str, stage: str) -> None:
         if stage_rank[stage] > stage_rank.get(commit_stage.get(oid, ""), 0):
             commit_stage[oid] = stage
+
+    # Opt-in settings, read once per build (all empty unless the matching TOKENBLAME_* variable is set)
+    eff_result_roots = result_roots()
+    eff_report_cmd = _config_report_command()
+    eff_protect_paths = protective_paths()
+    eff_protect_tokens = protective_tokens()
+    eff_control_plane = control_plane_paths()
 
     for s in sessions:
         linked_oids: set[str] = set()
@@ -815,6 +1100,14 @@ def build_observatory_ir(
         s.linked_episodes = sorted(linked_eps)
         if s.causality_tier == "NONE" and linked_eps:
             s.causality_tier = "EPISODE_DAY_MATCH"
+        # Last-resort tier: a deliverable the session wrote, or named as its report, under a configured
+        # results root (TOKENBLAME_RESULT_ROOTS). Set only when no commit or episode tier applied.
+        s.result_files = select_result_files(s.result_candidates, roots=eff_result_roots,
+                                             report_command=eff_report_cmd)
+        has_result = bool(s.result_files)
+        if s.causality_tier == "NONE" and has_result:
+            s.causality_tier = "RESULT_FILE"
+        s.protective_basis = None
 
         if s.status == "UNEXPOSED_LOCALLY":
             s.attribution = "UNEXPOSED"
@@ -826,14 +1119,29 @@ def build_observatory_ir(
             continue
 
         scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
+        result_attr = attribution_for_tier("RESULT_FILE")
         if linked_oids or linked_eps:
             s.attribution = linked_attr
+        elif not has_result and eff_control_plane and (
+                matches_path_pattern(s.cwd, eff_control_plane)
+                or matches_path_pattern(s.canonical_repo_root, eff_control_plane)):
+            # Orchestrator / agent-config spend with no outcome: its own bucket, never the HIGH_BURN_NO_COMMIT
+            # triage queue (a result file or a commit link still wins).
+            s.attribution = "CONTROL_PLANE"
         elif s.canonical_repo_root is None:
-            s.attribution = "NON_GIT_WORKSPACE"
+            s.attribution = result_attr if has_result else "NON_GIT_WORKSPACE"
         elif s.model != "codex-auto-review" and (s.buckets.generated_output >= 25_000 or scost >= 5.0):
-            s.attribution = "HIGH_BURN_NO_COMMIT"
+            # A configured protective path (or audit/review path word) marks burn that protects the codebase
+            # without a commit: PROTECTIVE_VERDICT with its basis, not the HIGH_BURN_NO_COMMIT triage queue.
+            # It takes precedence over a result file.
+            s.protective_basis = protective_basis(s.cwd, s.canonical_repo_root,
+                                                  paths=eff_protect_paths, tokens=eff_protect_tokens)
+            if s.protective_basis:
+                s.attribution = "PROTECTIVE_VERDICT"
+            else:
+                s.attribution = result_attr if has_result else "HIGH_BURN_NO_COMMIT"
         else:
-            s.attribution = "REPO_EXPLORATION"
+            s.attribution = result_attr if has_result else "REPO_EXPLORATION"
 
     # Pass 2.5: Post-Commit Revert & 30d Line-Level Survival Analysis (cached by HEAD OID)
     eff_survival = discover_repos if compute_survival is None else compute_survival
@@ -940,10 +1248,11 @@ def build_observatory_ir(
                 oids_digest = hashlib.sha256(oids_sig_src.encode("utf-8")).hexdigest()[:12]
                 # reverts may land on any ref or linked worktree, not only on this checkout's HEAD
                 ref_key = _repo_cache_key(rroot, head_oid, _worktree_heads(rroot))
-                surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}"
+                surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}|diff:{DIFF_ALGORITHM}"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
-                # historical_v3 adds coverage counters; older cached entries are recomputed, not guessed
-                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v3":
+                # historical_v4 adds PENDING_UNMERGED (v3: coverage counters); older cached entries are
+                # recomputed, not guessed (they scored unmerged-branch commits as 0% surviving)
+                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v4":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
                     lsurv = (
                         measure_30d_line_survival(rroot, recent_ai, snapshot_oid=head_oid)
@@ -953,7 +1262,7 @@ def build_observatory_ir(
                     cohorts_r = measure_cohort_line_survival(
                         rroot, all_ai_repo, as_of_epoch=eff_as_of_ep, ref=head_oid
                     )
-                    cached_surv = {"cohort_schema": "historical_v3", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
+                    cached_surv = {"cohort_schema": "historical_v4", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
                         scache.put_repo_survival(rroot, surv_cache_key, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
@@ -1002,6 +1311,11 @@ def build_observatory_ir(
         cv["fallback_used"] = cv["fallback_commits"] > 0
         if cv["added_lines"] > 0:
             cv["retention_pct"] = round(100.0 * cv["surviving_lines"] / cv["added_lines"], 2)
+        cv["status"] = (
+            "MEASURED" if cv["added_lines"] > 0
+            else "PENDING_UNMERGED" if cv.get("pending_unmerged_commits")
+            else "UNMEASURED"
+        )
 
     ai_reverted_cnt = sum(1 for oid in ai_oids_all if oid in global_reverts)
     durability_summary = {
@@ -1015,13 +1329,22 @@ def build_observatory_ir(
         "sampled_30d_unobserved_lines": sampled_30d_unobserved,
         "line_survival_30d_pct": round(100.0 * sampled_30d_surviving / sampled_30d_added, 2) if sampled_30d_added > 0 else None,
         "sampled_30d_coverage": {**head_cov, "fallback_used": head_cov["fallback_commits"] > 0},
+        # PENDING_UNMERGED: AI commits not reachable from the repo's HEAD (unmerged branches), outside the denominator
+        "pending_unmerged_commits": int(head_cov.get("pending_unmerged_commits") or 0),
+        "pending_unmerged_lines": int(head_cov.get("pending_unmerged_lines") or 0),
         "line_retention_metric_scope": "current_head_retention_of_recent_30d_commits",
+        "diff_algorithm": DIFF_ALGORITHM,
         "cohorts": cohort_agg,
     }
+
+    # Patch bytes of every commit linked to a measured session (output tokens per diff byte column)
+    _record_linked_diff_bytes(sessions, commits_by_oid)
 
     # Aggregate 4-Bucket metrics + 4-Category Conservation Check + Separated Side Ledgers
     total_buckets = TokenBuckets()
     total_cost_usd = 0.0
+    # Honest null: a spend total with no priced session behind it is unmeasured (None), never $0.00.
+    total_has_cost = False
     unexposed_sessions = 0
     unexposed_turns = 0
     est_tx_stats = {
@@ -1037,16 +1360,18 @@ def build_observatory_ir(
         "GIT_SHA_META": 0,
         "TIME_WINDOW_HEURISTIC": 0,
         "EPISODE_DAY_MATCH": 0,
+        "RESULT_FILE": 0,
         "NONE": 0,
     }
     sqlite_only_sessions = 0
     sqlite_only_cumulative = 0
 
     attr_cats: dict[str, dict[str, Any]] = {
-        cat: {"sessions": 0, "buckets": TokenBuckets(), "cost_usd": 0.0}
+        cat: {"sessions": 0, "buckets": TokenBuckets(), "cost_usd": 0.0, "has_cost": False}
         for cat in (
-            "VERIFIED_OUTCOME", "SHA_META_OUTCOME", "WINDOW_OUTCOME",
-            "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT",
+            "VERIFIED_OUTCOME", "SHA_META_OUTCOME", "WINDOW_OUTCOME", "RESULT_FILE_OUTCOME",
+            "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT", "PROTECTIVE_VERDICT",
+            "CONTROL_PLANE",
         )
     }
 
@@ -1063,6 +1388,7 @@ def build_observatory_ir(
                 "cached_read": 0,
                 "generated_output": 0,
                 "cost_usd": 0.0,
+                "has_cost": False,
                 "unexposed_sessions": 0,
                 "sessions": [],
                 "commit_list": [],
@@ -1107,13 +1433,16 @@ def build_observatory_ir(
         scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
         if scost is not None:
             total_cost_usd += scost
+            total_has_cost = True
             d_rec["cost_usd"] += scost
+            d_rec["has_cost"] = True
 
         cat_rec = attr_cats[s.attribution]
         cat_rec["sessions"] += 1
         cat_rec["buckets"].add(s.buckets)
         if scost is not None:
             cat_rec["cost_usd"] += scost
+            cat_rec["has_cost"] = True
 
         d_rec["fresh_input"] += s.buckets.fresh_input
         d_rec["cached_read"] += s.buckets.cached_read
@@ -1137,8 +1466,11 @@ def build_observatory_ir(
                 "verified_sessions": 0,
                 "sha_meta_sessions": 0,
                 "window_sessions": 0,
+                "result_file_sessions": 0,
                 "explore_sessions": 0,
                 "high_burn_sessions": 0,
+                "protective_sessions": 0,
+                "control_plane_sessions": 0,
                 "non_git_sessions": 0,
             }
         m_rec = by_model[m_key]
@@ -1154,8 +1486,14 @@ def build_observatory_ir(
             m_rec["sha_meta_sessions"] += 1
         elif s.attribution == "WINDOW_OUTCOME":
             m_rec["window_sessions"] += 1
+        elif s.attribution == "RESULT_FILE_OUTCOME":
+            m_rec["result_file_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             m_rec["high_burn_sessions"] += 1
+        elif s.attribution == "PROTECTIVE_VERDICT":
+            m_rec["protective_sessions"] += 1
+        elif s.attribution == "CONTROL_PLANE":
+            m_rec["control_plane_sessions"] += 1
         elif s.attribution == "NON_GIT_WORKSPACE":
             m_rec["non_git_sessions"] += 1
         else:
@@ -1170,15 +1508,38 @@ def build_observatory_ir(
     alias_or_fast_sess = sum(
         m["sessions"]
         for m in by_model.values()
-        if m["pricing_source"] not in ("official_snapshot", "unpriced")
+        if m["pricing_source"] not in ("official_snapshot", "unpriced", USER_PRICING_SOURCE, ESTIMATED_PRICING_SOURCE)
     )
     official_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == "official_snapshot")
+    user_file_sess = sum(m["sessions"] for m in by_model.values() if m["pricing_source"] == USER_PRICING_SOURCE)
+    est_models = [m for m in by_model.values() if m["pricing_source"] == ESTIMATED_PRICING_SOURCE]
+    est_out = sum(m["buckets"].generated_output for m in est_models)
     pricing_coverage = {
         "official_sessions": official_sess,
         "alias_or_fast_sessions": alias_or_fast_sess,
+        "estimated_sessions": sum(m["sessions"] for m in est_models),
+        "estimated_generated_output": est_out,
+        "estimated_output_pct": round(100.0 * est_out / tot_gen, 2),
+        "user_file_sessions": user_file_sess,
         "unpriced_sessions": unpriced_sess,
         "unpriced_generated_output": unpriced_out,
         "unpriced_output_pct": round(100.0 * unpriced_out / tot_gen, 2),
+    }
+
+    def _subtotal(sources: Optional[set[str]] = None, exclude: Optional[set[str]] = None) -> Optional[float]:
+        rows = [m for m in by_model.values() if m["has_cost"]
+                and (sources is None or m["pricing_source"] in sources)
+                and (exclude is None or m["pricing_source"] not in exclude)]
+        return round(sum(m["cost_usd"] for m in rows), 2) if rows else None
+
+    official_srcs = {"official_snapshot", "official_fast_mode"}
+    # Separate subtotals; api_equiv_cost_usd stays the sum of all four (honest null when nothing is priced).
+    cost_subtotals = {
+        "official_usd": _subtotal(official_srcs),
+        "tier_alias_usd": _subtotal(exclude=official_srcs | {ESTIMATED_PRICING_SOURCE, USER_PRICING_SOURCE,
+                                                             "unpriced"}),
+        "estimated_usd": _subtotal({ESTIMATED_PRICING_SOURCE}),
+        "user_file_usd": _subtotal({USER_PRICING_SOURCE}),
     }
     for m in by_model.values():
         b: TokenBuckets = m["buckets"]
@@ -1199,8 +1560,11 @@ def build_observatory_ir(
             "verified_sessions": m["verified_sessions"],
             "sha_meta_sessions": m["sha_meta_sessions"],
             "window_sessions": m["window_sessions"],
+            "result_file_sessions": m["result_file_sessions"],
             "explore_sessions": m["explore_sessions"],
             "high_burn_sessions": m["high_burn_sessions"],
+            "protective_sessions": m["protective_sessions"],
+            "control_plane_sessions": m["control_plane_sessions"],
             "non_git_sessions": m["non_git_sessions"],
         })
     model_rows.sort(key=lambda r: (r["generated_output"], r["fresh_input"]), reverse=True)
@@ -1234,7 +1598,7 @@ def build_observatory_ir(
             "fresh_input": by_day[d]["fresh_input"],
             "cached_read": by_day[d]["cached_read"],
             "generated_output": by_day[d]["generated_output"],
-            "cost_usd": round(by_day[d]["cost_usd"], 2),
+            "cost_usd": round(by_day[d]["cost_usd"], 2) if by_day[d]["has_cost"] else None,
             "unexposed_sessions": by_day[d]["unexposed_sessions"],
         }
         for d in valid_days
@@ -1253,7 +1617,7 @@ def build_observatory_ir(
             "fresh_input": rec["fresh_input"],
             "cached_read": rec["cached_read"],
             "generated_output": rec["generated_output"],
-            "cost_usd": round(rec["cost_usd"], 2),
+            "cost_usd": round(rec["cost_usd"], 2) if rec["has_cost"] else None,
             "commit_list": sorted(rec["commit_list"], key=lambda x: x.get("clock_ts", ""), reverse=True),
             "episode_list": rec["episode_list"],
             "session_list": sorted(
@@ -1270,7 +1634,7 @@ def build_observatory_ir(
             "fresh_input": v["buckets"].fresh_input,
             "cached_read": v["buckets"].cached_read,
             "output_share_pct": round(100.0 * v["buckets"].generated_output / tot_gen, 2),
-            "api_equiv_cost_usd": round(v["cost_usd"], 2),
+            "api_equiv_cost_usd": round(v["cost_usd"], 2) if v["has_cost"] else None,
         }
         for cat, v in attr_cats.items()
     }
@@ -1291,10 +1655,15 @@ def build_observatory_ir(
                 "verified_sessions": 0,
                 "sha_meta_sessions": 0,
                 "window_sessions": 0,
+                "result_file_sessions": 0,
                 "high_burn_sessions": 0,
+                "protective_sessions": 0,
+                "control_plane_sessions": 0,
                 "generated_output": 0,
                 "verified_cost_usd": 0.0,
+                "verified_has_cost": False,
                 "high_burn_cost_usd": 0.0,
+                "high_burn_has_cost": False,
                 "ai_oids": set(),
                 "worst_loop": None,
                 "worst_loop_out": -1,
@@ -1302,17 +1671,28 @@ def build_observatory_ir(
         )
         rrec["sessions"] += 1
         rrec["generated_output"] += s.buckets.generated_output
-        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier) or 0.0
+        # Honest null: a spend with no priced session behind it stays unmeasured (None), never $0.00.
+        scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
         if s.attribution == "VERIFIED_OUTCOME":
             rrec["verified_sessions"] += 1
-            rrec["verified_cost_usd"] += scost
+            if scost is not None:
+                rrec["verified_cost_usd"] += scost
+                rrec["verified_has_cost"] = True
         elif s.attribution == "SHA_META_OUTCOME":
             rrec["sha_meta_sessions"] += 1
         elif s.attribution == "WINDOW_OUTCOME":
             rrec["window_sessions"] += 1
+        elif s.attribution == "RESULT_FILE_OUTCOME":
+            rrec["result_file_sessions"] += 1
+        elif s.attribution == "PROTECTIVE_VERDICT":
+            rrec["protective_sessions"] += 1
+        elif s.attribution == "CONTROL_PLANE":
+            rrec["control_plane_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             rrec["high_burn_sessions"] += 1
-            rrec["high_burn_cost_usd"] += scost
+            if scost is not None:
+                rrec["high_burn_cost_usd"] += scost
+                rrec["high_burn_has_cost"] = True
         rrec["ai_oids"].update(s.linked_oids)
         lw = (s.forensics or {}).get("loop_warning")
         if lw and s.buckets.generated_output > rrec["worst_loop_out"]:
@@ -1339,7 +1719,10 @@ def build_observatory_ir(
             "verified_sessions": rrec["verified_sessions"],
             "sha_meta_sessions": rrec["sha_meta_sessions"],
             "window_sessions": rrec["window_sessions"],
+            "result_file_sessions": rrec["result_file_sessions"],
             "high_burn_sessions": rrec["high_burn_sessions"],
+            "protective_sessions": rrec["protective_sessions"],
+            "control_plane_sessions": rrec["control_plane_sessions"],
             "commits": commits_per_repo_root.get(rroot, 0),
             "ai_commits": len(ai_oids_r),
             "ai_reverted": ai_rev_r,
@@ -1348,8 +1731,8 @@ def build_observatory_ir(
             "surviving_lines_30d": surv_30d,
             "line_survival_30d_pct": lsurv_r,
             "generated_output": rrec["generated_output"],
-            "verified_cost_usd": round(rrec["verified_cost_usd"], 2),
-            "high_burn_cost_usd": round(rrec["high_burn_cost_usd"], 2),
+            "verified_cost_usd": round(rrec["verified_cost_usd"], 2) if rrec["verified_has_cost"] else None,
+            "high_burn_cost_usd": round(rrec["high_burn_cost_usd"], 2) if rrec["high_burn_has_cost"] else None,
             "worst_loop": rrec["worst_loop"],
         })
     repo_leaderboard.sort(key=lambda x: (x["generated_output"], x["ai_commits"], x["commits"]), reverse=True)
@@ -1387,9 +1770,10 @@ def build_observatory_ir(
         "workspace_task_count": (workspace_ctx or {}).get("task_count", 0),
         "totals": {
             "measured_buckets": total_buckets.to_dict(),
-            "api_equiv_cost_usd": round(total_cost_usd, 2),
+            "api_equiv_cost_usd": round(total_cost_usd, 2) if total_has_cost else None,
             "cost_disclaimer": "PRICED_SUBSET_ESTIMATE_NOT_BILL_INCLUDES_ALIAS_TIERS",
             "pricing_coverage": pricing_coverage,
+            "cost_subtotals": cost_subtotals,
             "commits": len(all_commits),
             "episodes": len(episodes),
             "handoffs": len(handoffs or []),
@@ -1414,4 +1798,6 @@ def build_observatory_ir(
         "futile_burn": futile_burn[:25],
         "burden_episodes": burden_episodes[:25],
         "feed": feed_days,
+        # Two-tier telemetry over all measured 4-bucket sessions (all-time; `summary` recomputes per window)
+        **telemetry_tiers([r for fd in feed_days for r in fd["session_list"]]),
     }

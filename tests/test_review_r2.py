@@ -22,10 +22,10 @@ from unittest import mock
 
 import owner_scan
 from test_integrity import (
-    _claude_session, _commit_dict, _git, _hook_payload, _receipt, _repo_with_commit,
+    POSIX_MODES, _claude_session, _commit_dict, _git, _hook_payload, _receipt, _repo_with_commit, _symlink_or_skip,
 )
 import tokenblame
-from tokenblame import joiner, provenance, redact
+from tokenblame import joiner, provenance, redact, schema
 from tokenblame.harvesters import IncrementalCache, harvest_cache_path
 from tokenblame.joiner import build_observatory_ir
 from tokenblame.provenance import record_hook_invocation
@@ -130,12 +130,14 @@ class TestLedgerOpen(unittest.TestCase):
             victim_dir.mkdir(mode=0o755)
             os.chmod(victim_dir, 0o755)
             link = root / "spool_parent"
-            os.symlink(victim_dir, link)
+            _symlink_or_skip(self, victim_dir, link, is_dir=True)
             out = record_hook_invocation(_hook_payload(repo, oid), "claude", spool_path=link / "commit_provenance.jsonl")
             self.assertEqual(out, [])
             self.assertEqual(list(victim_dir.iterdir()), [])
-            self.assertEqual(stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
+            if os.name != "nt":  # POSIX_MODES
+                self.assertEqual(stat.S_IMODE(victim_dir.stat().st_mode), 0o755)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "no FIFOs on this OS")
     def test_fifo_ledger_is_refused_without_blocking(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -157,20 +159,22 @@ class TestLedgerOpen(unittest.TestCase):
             spool.write_text("", encoding="utf-8")
             os.chmod(spool, 0o600)
             alias = root / "alias.jsonl"
-            real_flock = provenance.fcntl.flock
+            real_lock = provenance.lock_exclusive
             fired = []
 
-            def flock(fd, op):
+            def lock(fd):
                 if not fired:
                     fired.append(1)
-                    how(spool, alias)  # an attacker acts between open() and flock()
-                return real_flock(fd, op)
+                    how(spool, alias)  # an attacker acts between open() and the lock
+                return real_lock(fd)
 
-            with mock.patch.object(provenance.fcntl, "flock", flock):
+            with mock.patch.object(provenance, "lock_exclusive", lock):
                 out = record_hook_invocation(_hook_payload(repo, oid), "claude", spool_path=spool)
             self.assertTrue(fired)
             check(out, spool, alias)
 
+    @unittest.skipIf(os.name == "nt", "Windows cannot rename a file another handle has open, so this race cannot "
+                                      "be staged there")
     def test_ledger_replaced_between_open_and_flock_is_refused(self):
         def replace(spool, alias):
             os.rename(spool, alias)
@@ -203,7 +207,7 @@ class TestLedgerOpen(unittest.TestCase):
             self.assertTrue(synced)
 
     def test_flock_is_exclusive_against_another_holder(self):
-        import fcntl
+        from tokenblame import filelock
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -212,14 +216,14 @@ class TestLedgerOpen(unittest.TestCase):
             spool.write_text("", encoding="utf-8")
             os.chmod(spool, 0o600)
             holder = os.open(spool, os.O_RDWR)
-            fcntl.flock(holder, fcntl.LOCK_EX)
+            filelock.lock_exclusive(holder)
             res: list = []
             t = threading.Thread(target=lambda: res.append(record_hook_invocation(_hook_payload(repo, oid), "claude", spool_path=spool)))
             t.start()
             time.sleep(1.5)
             blocked = t.is_alive()
             wrote_early = spool.read_text(encoding="utf-8")
-            fcntl.flock(holder, fcntl.LOCK_UN)
+            filelock.unlock(holder)
             os.close(holder)
             t.join(15)
             self.assertTrue(blocked, "recorder did not wait for the ledger lock")
@@ -242,7 +246,7 @@ class TestOwnerCouplingResidue(unittest.TestCase):
     def test_default_dir_never_hijacks_a_git_worklog_folder(self):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "Library" / "Application Support" / "git-worklog").mkdir(parents=True)
-            with mock.patch.dict(os.environ, {"HOME": td, "XDG_DATA_HOME": str(Path(td) / "xdg")}):
+            with mock.patch.dict(os.environ, {"HOME": td, "USERPROFILE": td, "XDG_DATA_HOME": str(Path(td) / "xdg")}):
                 os.environ.pop("TOKENBLAME_DIR", None)
                 got = provenance.resolve_default_observatory_dir()
             self.assertEqual(got.name, "tokenblame")
@@ -342,7 +346,8 @@ class TestPinnedRepairs(unittest.TestCase):
                 seen["db"] = cache_db
                 return [], {}
 
-            with mock.patch.dict(os.environ, {"HOME": td}), mock.patch.object(cli, "harvest_all", fake_harvest):
+            with mock.patch.dict(os.environ, {"HOME": td, "USERPROFILE": td}), \
+                    mock.patch.object(cli, "harvest_all", fake_harvest):
                 cli.build_command(None, None, out, None, None)
             self.assertEqual(seen["db"], harvest_cache_path(out))
             self.assertTrue(seen["db"].name.startswith("harvest_cache.v"))
@@ -412,6 +417,7 @@ class TestPinnedRepairs(unittest.TestCase):
         self.assertEqual(redact._public_tool_name("mcp__acme__t"), "mcp")
         self.assertEqual(redact._public_tool_name("Bash"), "Bash")
 
+    @unittest.skipIf(os.name == "nt", POSIX_MODES)
     def test_existing_world_readable_cache_is_tightened(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "harvest_cache.sqlite"
@@ -476,6 +482,10 @@ class TestCacheIntegrity(unittest.TestCase):
             self.assertEqual(late, [])
             self.assertEqual([c["oid"] for c in early], [oid])
 
+    # With no IANA tz database (Windows without the optional `tzdata`), a named zone falls back to the OS offset
+    # by design (round 3), so `Asia/Seoul` days cannot differ from UTC days on a UTC runner. The cache key still
+    # names the requested zone: test_ci5_windows.TimezoneWithoutATzDatabase covers that path on every OS.
+    @unittest.skipIf(schema._tz_database_missing(), "no IANA tz database: named zones fall back to the OS offset")
     def test_timezone_is_part_of_the_cache_key(self):
         with tempfile.TemporaryDirectory() as td:
             when = dt.datetime(2026, 11, 26, 20, 0, tzinfo=dt.timezone.utc).timestamp()  # 05:00 next day in Seoul
@@ -523,11 +533,12 @@ class TestCacheIntegrity(unittest.TestCase):
             victim = root / "victim.bin"
             victim.write_bytes(b"keep")
             link = root / "harvest_cache.sqlite"
-            os.symlink(victim, link)
+            _symlink_or_skip(self, victim, link)
             with self.assertRaises(OSError):
                 IncrementalCache(link)
             self.assertEqual(victim.read_bytes(), b"keep")
 
+    @unittest.skipIf(os.name == "nt", POSIX_MODES)
     def test_cache_parent_directory_is_owner_only(self):
         with tempfile.TemporaryDirectory() as td:
             parent = Path(td) / "obs"
@@ -569,7 +580,8 @@ class TestFailClosedAndSuspicions(unittest.TestCase):
                 write_observatory_store(db, ir, [s], [], [])
             finally:
                 os.umask(old)
-            self.assertEqual(stat.S_IMODE(db.stat().st_mode) & 0o077, 0)
+            if os.name != "nt":  # POSIX_MODES
+                self.assertEqual(stat.S_IMODE(db.stat().st_mode) & 0o077, 0)
             conn = sqlite3.connect(str(db))
             attrs = [r[0] for r in conn.execute("SELECT attribution FROM sessions_fact")]
             conn.close()
@@ -577,7 +589,7 @@ class TestFailClosedAndSuspicions(unittest.TestCase):
             victim = root / "victim.bin"
             victim.write_bytes(b"keep")
             link = root / "obs.sqlite"
-            os.symlink(victim, link)
+            _symlink_or_skip(self, victim, link)
             with self.assertRaises(OSError):
                 write_observatory_store(link, ir, [s], [], [])
             self.assertEqual(victim.read_bytes(), b"keep")

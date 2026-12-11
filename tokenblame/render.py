@@ -5,13 +5,21 @@ import base64
 import datetime as dt
 import hashlib
 import html
-from typing import Any
+from typing import Any, Optional
 
 from tokenblame import __version__
+from tokenblame.telemetry import retry_rule_text, telemetry_tiers
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 SCALE = ["#182335", "#123d52", "#126578", "#18a09e", "#75e0c2"]
+# The HTML day feed covers this many calendar days ending at the newest active day; the IR,
+# the SQLite store and `summary --days` keep every day. `build --full-feed` renders all of them.
+DEFAULT_FEED_DAYS = 30
+# Within that window a day lists its top sessions by generated output; the rest are counted, not listed.
+DEFAULT_FEED_SESSIONS_PER_DAY = 25
+# ...and its most recent commits.
+DEFAULT_FEED_COMMITS_PER_DAY = 25
 
 INTERACTION_SCRIPT = r'''(() => {
   "use strict";
@@ -56,7 +64,9 @@ INTERACTION_SCRIPT = r'''(() => {
         else idx = 4;
       }
       c.style.background = SCALE[idx];
-      const lbl = activeGrain === "cost" ? `$${v.toFixed(2)}` : fmtNum(v);
+      const lbl = activeGrain === "cost"
+        ? (c.dataset.cost === "" ? "UNMEASURED" : `$${v.toFixed(2)}`)
+        : fmtNum(v);
       c.title = `${c.dataset.day}: ${lbl} (${activeGrain})`;
       c.classList.toggle("selected", Boolean(selectedDay) && c.dataset.day === selectedDay);
     }
@@ -232,7 +242,7 @@ def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
             f'data-generated_output="{int(d.get("generated_output", 0))}" '
             f'data-fresh_input="{int(d.get("fresh_input", 0))}" '
             f'data-commits="{int(d.get("commits", 0))}" '
-            f'data-cost="{float(d.get("cost_usd", 0.0)):.2f}" '
+            f'data-cost="{"" if d.get("cost_usd") is None else format(float(d["cost_usd"]), ".2f")}" '
             f'title="{ds}"></button>'
         )
         cur += dt.timedelta(days=1)
@@ -254,6 +264,8 @@ def _pricing_badge(src: str) -> str:
         "sol_tier_alias": ("commit", "sol-tier"),
         "astra_tier_alias": ("commit", "astra-tier"),
         "tier_alias": ("commit", "tier-alias"),
+        "user_pricing_file": ("commit", "user file"),
+        "alias_estimated": ("est", "alias/estimated"),
         "unpriced": ("warn", "unpriced"),
     }
     cls, lbl = cls_map.get(src, ("", src))
@@ -265,11 +277,19 @@ def _attr_badge(attr: str) -> str:
         "VERIFIED_OUTCOME": "ok",
         "SHA_META_OUTCOME": "commit",
         "WINDOW_OUTCOME": "",
+        "RESULT_FILE_OUTCOME": "commit",
         "REPO_EXPLORATION": "commit",
         "NON_GIT_WORKSPACE": "",
         "HIGH_BURN_NO_COMMIT": "warn",
+        "PROTECTIVE_VERDICT": "ok",
+        "CONTROL_PLANE": "commit",
     }
     return f'<span class="badge {cls_map.get(attr, "")}">{_esc(attr)}</span>'
+
+
+def _cost_text(v: Any) -> str:
+    """A spend figure, or UNMEASURED when no priced session stands behind it (never a fabricated $0.00)."""
+    return "UNMEASURED" if v is None else f"${float(v):,.2f}"
 
 
 def _causality_badge(tier: str) -> str:
@@ -280,6 +300,7 @@ def _causality_badge(tier: str) -> str:
         "GIT_SHA_META": ("commit", "SHA_META"),
         "TIME_WINDOW_HEURISTIC": ("", "WINDOW_HEURISTIC"),
         "EPISODE_DAY_MATCH": ("", "DAY_EPISODE"),
+        "RESULT_FILE": ("", "RESULT_FILE"),
     }
     cls, lbl = cls_map.get(tier, ("", tier))
     return f'<span class="badge {cls}">{_esc(lbl)}</span>'
@@ -313,8 +334,116 @@ def _forensics_line(fx: Any) -> str:
     return f'<div class="fx-line">{" | ".join(parts)}</div>'
 
 
-def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> str:
-    """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view."""
+def _pct_txt(v: Any) -> str:
+    return "UNMEASURED" if v is None else f"{100.0 * float(v):.1f}%"
+
+
+def _int_txt(v: Any) -> str:
+    return "UNMEASURED" if v is None else f"{int(v):,}"
+
+
+_LIVE_BADGE = '<span class="badge warn">live</span>'
+
+
+def _tele_kpi(value: str, label: str) -> str:
+    return f'<div class="tele-kpi"><b>{_esc(value)}</b><span>{_esc(label)}</span></div>'
+
+
+def _telemetry_section(tiers: dict[str, Any]) -> str:
+    """Tier-1 Prefix Health and Tier-2 Loop Inflation as two responsive cards with KPI tiles and scrollable
+    tables (no inline styles, no script: the page CSP stays `default-src 'none'` with one hashed script)."""
+    ph = tiers.get("prefix_health") or {}
+    li = tiers.get("loop_inflation") or {}
+    head = '<section class="panel" id="telemetry"><h2>Prefix Health &amp; Loop Inflation</h2><div class="tele-grid">'
+    if "overall" not in ph or "retry_loop" not in li:
+        cards = "".join(
+            f'<div class="tele-card"><div class="tele-head"><strong>{title}</strong></div>'
+            f'<p class="tele-note">{_esc(str(d.get("missing_denominator", "UNMEASURED")))}</p></div>'
+            for title, d in (("Tier-1 Prefix Health", ph), ("Tier-2 Loop Inflation", li))
+        )
+        return head + cards + "</div></section>"
+
+    ov = ph["overall"]
+    cov = ph.get("coverage") or {}
+    short_max = ph.get("short_session_max_turns")
+    model_rows = "".join(
+        f'<tr><td><code>{_esc(model)}</code></td>'
+        f'<td class="num">{_pct_txt(v["turns_1_2"]["hit_rate"])}</td><td class="num muted">{v["turns_1_2"]["sessions"]:,}</td>'
+        f'<td class="num">{_pct_txt(v["short_sessions"]["hit_rate"])}</td><td class="num muted">{v["short_sessions"]["sessions"]:,}</td></tr>'
+        for model, v in sorted((ph.get("by_model") or {}).items(), key=lambda kv: -kv[1]["turns_1_2"]["sessions"])[:8]
+    ) or '<tr><td colspan="5" class="muted">No measured sessions.</td></tr>'
+    ph_notes = " ".join(_esc(str(c.get("missing_denominator"))) for c in (ov["turns_1_2"], ov["short_sessions"])
+                        if c.get("missing_denominator"))
+    tier1 = (
+        '<div class="tele-card">'
+        f'<div class="tele-head"><strong>Tier-1 Prefix Health</strong><span>{_esc(str(ph.get("definition", "")))}</span></div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(_pct_txt(ov["turns_1_2"]["hit_rate"]), "turns 1-2 cache hit")
+        + _tele_kpi(_pct_txt(ov["short_sessions"]["hit_rate"]), f"short sessions (<= {short_max} turns)")
+        + _tele_kpi(f'{int(cov.get("with_early_turns") or 0):,} / {int(cov.get("measured_sessions") or 0):,}',
+                    "early-turn coverage")
+        + '</div><div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th>'
+        '<th class="num">Turns 1-2</th><th class="num">n</th><th class="num">Short</th><th class="num">n</th></tr></thead>'
+        f'<tbody>{model_rows}</tbody></table></div>'
+        + (f'<p class="tele-note">Missing denominator: {ph_notes}</p>' if ph_notes else "")
+        + '</div>'
+    )
+
+    rl = li["retry_loop"]
+    flagged_rows = "".join(
+        f'<tr><td><code>{_esc(f.get("model") or "")}</code></td><td>{_esc(f.get("repo") or "-")}</td>'
+        f'<td>{_esc((f.get("kind") or "legacy").replace("_", " "))}</td>'
+        f'<td><code>{_esc(f.get("label") or "-")}</code></td><td class="num">{int(f.get("count") or 0)}</td>'
+        f'<td>{_LIVE_BADGE if f.get("live") else ""}</td></tr>'
+        for f in rl.get("top") or []
+    ) or '<tr><td colspan="6" class="muted">No session tripped the windowed RETRY_LOOP rule.</td></tr>'
+    li_note = li.get("missing_denominator")
+    tier2 = (
+        '<div class="tele-card">'
+        '<div class="tele-head"><strong>Tier-2 Loop Inflation</strong><span>cached_read per verified outcome</span></div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(_int_txt(li.get("cached_read_per_verified_session")),
+                    f'cached_read / verified session (n={int(li.get("verified_outcome_sessions") or 0):,})')
+        + _tele_kpi(_int_txt(li.get("cached_read_per_distinct_outcome")),
+                    f'cached_read / distinct outcome (n={int(li.get("distinct_verified_outcomes") or 0):,})')
+        + _tele_kpi(f'{int(rl.get("flagged_sessions") or 0):,}', "RETRY_LOOP sessions")
+        + _tele_kpi(f'{int(rl.get("live_24h_flagged") or 0):,}', "live in last 24h")
+        + '</div>'
+        f'<p class="tele-note">Rule: {_esc(retry_rule_text(rl.get("thresholds") or {}))}. Window counters on '
+        f'{int(rl.get("sessions_with_loop_counters") or 0):,} sessions'
+        + (f'; {int(rl["legacy_rows_not_evaluated"]):,} rows parsed before v2.4 not evaluated'
+           if rl.get("legacy_rows_not_evaluated") else "")
+        + '.</p>'
+        '<div class="table-scroll"><table class="tele-table"><thead><tr><th>Model</th><th>Repo</th><th>Kind</th>'
+        '<th>Tool</th><th class="num">Count</th><th>Live</th></tr></thead>'
+        f'<tbody>{flagged_rows}</tbody></table></div>'
+        + (f'<p class="tele-note">Missing denominator: {_esc(str(li_note))}</p>' if li_note else "")
+        + '</div>'
+    )
+    return head + tier1 + tier2 + "</div></section>"
+
+
+def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[dict[str, Any]]:
+    """Feed days within `feed_days` calendar days of the newest feed day (None or <= 0: all days)."""
+    if not feed_days or feed_days <= 0 or not feed:
+        return list(feed)
+    try:
+        newest = max(dt.date.fromisoformat(str(fd["day"])) for fd in feed)
+    except (KeyError, ValueError):
+        return list(feed)
+    cutoff = (newest - dt.timedelta(days=feed_days - 1)).isoformat()
+    return [fd for fd in feed if str(fd.get("day") or "") >= cutoff]
+
+
+def render_observatory_html(
+    ir: dict[str, Any], *, view_mode: str = "auto", feed_days: Optional[int] = DEFAULT_FEED_DAYS,
+) -> str:
+    """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view.
+
+    The day feed is limited to the last `feed_days` calendar days, each listing its top
+    DEFAULT_FEED_SESSIONS_PER_DAY sessions (feed_days=None: every day and every session)."""
+    per_day_cap = DEFAULT_FEED_SESSIONS_PER_DAY if feed_days else None
+    commit_cap = DEFAULT_FEED_COMMITS_PER_DAY if feed_days else None
     script_b64 = _script_sha256_b64()
     csp = (
         "default-src 'none'; style-src 'unsafe-inline'; "
@@ -362,17 +491,24 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
         ("VERIFIED_OUTCOME", ("Commit-Linked" if day_episode_n == 0 else "Verified") if is_public else "Artifact-Linked", "ok", verified_desc),
         ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in session transcript/metadata (no hook receipt)"),
         ("WINDOW_OUTCOME", "Window-Linked", "", "Commit landed near the session in time (heuristic, not proof)"),
+        ("RESULT_FILE_OUTCOME", "Result-File-Linked", "commit", "Wrote or named a deliverable under a configured results root (no commit link)"),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
-        ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit (triage queue, not waste label)"),
+        ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit or result file (triage queue, not waste label)"),
+        ("PROTECTIVE_VERDICT", "Protective", "ok", "High-burn session on a configured protective or audit/review path (path-declared, not a verified citation)"),
+        ("CONTROL_PLANE", "Control-Plane / Orchestration", "commit", "Orchestrator or agent-config sessions with no commit or result file (path-declared; kept out of the high-burn queue)"),
         ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Home, scratch, or non-repo directories"),
     ]
+    # The two opt-in categories only appear when a configured setting put a session in them.
+    optional_cards = {"RESULT_FILE_OUTCOME", "PROTECTIVE_VERDICT", "CONTROL_PLANE"}
     attr_cards_html = []
     for key, title, cls, desc in attr_cards_meta:
-        row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": 0.0}
+        row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": None}
+        if key in optional_cards and not int(row.get("sessions") or 0):
+            continue
         attr_cards_html.append(
             f'<div class="attr-card {cls}">'
             f'<div class="attr-top"><strong>{_esc(title)}</strong><span>{row["output_share_pct"]}% out</span></div>'
-            f'<div class="attr-val">{_fmt_tok(row["generated_output"])} out · ${row["api_equiv_cost_usd"]:,.2f}</div>'
+            f'<div class="attr-val">{_fmt_tok(row["generated_output"])} out · {_cost_text(row.get("api_equiv_cost_usd"))}</div>'
             f'<div class="attr-sub">{row["sessions"]:,} sessions · {_esc(desc)}</div>'
             '</div>'
         )
@@ -383,12 +519,17 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
         cost_str = f"${r['api_equiv_cost_usd']:,.2f}" if r["api_equiv_cost_usd"] is not None else "Unpriced"
         share_w = max(2, min(100, r["output_share_pct"]))
         fast_tag = ' <span class="badge warn">fast</span>' if r.get("speed_tier") == "fast" else ""
+        opt_counts = "".join(
+            f' / {int(r.get(k) or 0)}{tag}'
+            for k, tag in (("result_file_sessions", "r"), ("protective_sessions", "p"), ("control_plane_sessions", "c"))
+            if int(r.get(k) or 0)
+        )
         model_rows_html.append(
             f'<tr data-provider="{_esc(r["provider"])}">'
             f'<td><code>{_esc(r["model"])}</code>{fast_tag}</td>'
             f'<td><span class="badge prov-{_esc(r["provider"])}">{_esc(r["provider"])}</span></td>'
             f'<td>{_pricing_badge(r.get("pricing_source", "unpriced"))}</td>'
-            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r.get("sha_meta_sessions", 0)}s / {r.get("window_sessions", 0)}w / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n)</span></td>'
+            f'<td class="num">{r["sessions"]} <span class="muted">({r["verified_sessions"]}v / {r.get("sha_meta_sessions", 0)}s / {r.get("window_sessions", 0)}w / {r["explore_sessions"]}e / {r["high_burn_sessions"]}h / {r["non_git_sessions"]}n{opt_counts})</span></td>'
             f'<td class="num">{_fmt_tok(r["fresh_input"])}</td>'
             f'<td class="num muted">{_fmt_tok(r["cached_read"])}</td>'
             f'<td class="num"><strong>{_fmt_tok(r["generated_output"])}</strong></td>'
@@ -396,6 +537,29 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'<td class="num">{_esc(cost_str)}</td>'
             '</tr>'
         )
+
+    # Separate cost subtotals: official list prices, tier aliases, alias/estimated rows (never folded silently)
+    subs = totals.get("cost_subtotals") or {}
+    pc0 = totals.get("pricing_coverage") or {}
+    subtotal_rows_html = ""
+    if subs:
+        sub_meta = [
+            ("official-subtotal", "official_usd", _pricing_badge("official_snapshot"), "Official list prices (incl. fast 2x)"),
+            ("alias-subtotal", "tier_alias_usd", _pricing_badge("tier_alias"), "Tier aliases and assumed tiers"),
+            ("estimated-subtotal", "estimated_usd", _pricing_badge("alias_estimated"),
+             f'API-equivalent estimates ({int(pc0.get("estimated_sessions") or 0):,} sessions, '
+             f'{pc0.get("estimated_output_pct", 0.0)}% of output; sources in PRICING_REFERENCES)'),
+            ("user-subtotal", "user_file_usd", _pricing_badge("user_pricing_file"), "User pricing file"),
+        ]
+        subtotal_rows_html = "".join(
+            f'<tr class="subtotal" id="{rid}"><td colspan="2"><strong>Subtotal</strong></td><td>{badge}</td>'
+            f'<td colspan="5" class="muted">{_esc(desc)}</td><td class="num">{_cost_text(subs.get(key))}</td></tr>'
+            for rid, key, badge, desc in sub_meta
+            if subs.get(key) is not None
+        )
+
+    kpi_est_txt = (f" · {_cost_text(subs.get('estimated_usd'))} of it alias/estimated"
+                   if subs.get("estimated_usd") is not None else "")
 
     heat_html, week_count = _heatmap_markup(ir["heatmap"])
 
@@ -432,7 +596,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             '<div class="mini-card">'
             f'<div class="mini-top"><code>{_esc(rrow["repo_name"])}</code><span>{surv_badge}{wl_badge}</span></div>'
             f'<div class="mini-meta">{_esc(rrow.get("lane") or "Projects")} · {int(rrow.get("sessions") or 0)} sessions ({int(rrow.get("verified_sessions") or 0)} verified / {int(rrow.get("sha_meta_sessions") or 0)} sha / {int(rrow.get("window_sessions") or 0)} window / {int(rrow.get("high_burn_sessions") or 0)} high-burn) · {int(rrow.get("commits") or 0)} commits</div>'
-            f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified ${float(rrow.get("verified_cost_usd") or 0.0):,.2f} / Burn ${float(rrow.get("high_burn_cost_usd") or 0.0):,.2f}</div>'
+            f'<div class="mini-stats">Out: <b>{_fmt_tok(int(rrow.get("generated_output") or 0))}</b> · {surv_detail} · Verified {_cost_text(rrow.get("verified_cost_usd"))} / Burn {_cost_text(rrow.get("high_burn_cost_usd"))}</div>'
             '</div>'
         )
 
@@ -450,9 +614,22 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             '</div>'
         )
 
-    # Hierarchical Day Accordions Feed (recent 14 days open by default, zero truncation)
+    # Hierarchical Day Accordions Feed (recent 14 days open by default; recent window unless full feed)
+    all_feed = ir["feed"]
+    shown_feed = _feed_window(all_feed, feed_days)
     feed_html = []
-    for idx, fd in enumerate(ir["feed"]):
+    if len(shown_feed) < len(all_feed):
+        oldest = shown_feed[-1]["day"] if shown_feed else "-"
+        feed_html.append(
+            f'<p class="notice" id="feed-window">Day feed: last {int(feed_days or 0)} calendar days '
+            f'({len(shown_feed)} of {len(all_feed)} active days, back to {_esc(oldest)}), '
+            f'each listing its top {DEFAULT_FEED_SESSIONS_PER_DAY} sessions by output and '
+            f'{DEFAULT_FEED_COMMITS_PER_DAY} latest commits. '
+            'Totals, models, heatmap and leaderboard above cover every day. '
+            'Rebuild with <code>tokenblame build --full-feed</code> to list every day here, '
+            'or use <code>tokenblame summary --days N</code>.</p>'
+        )
+    for idx, fd in enumerate(shown_feed):
         open_attr = " open" if idx < 14 else ""
         def_open = "1" if idx < 14 else "0"
         sections = []
@@ -479,7 +656,8 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
 
         if fd["session_list"]:
             sess_items = []
-            for s in fd["session_list"]:
+            listed = fd["session_list"][:per_day_cap] if per_day_cap else fd["session_list"]
+            for s in listed:
                 bk = s["buckets"]
                 cost_s = f"${s['api_equiv_cost_usd']:.2f}" if s.get("api_equiv_cost_usd") is not None else "unpriced"
                 loc = s.get("repo_name") or s.get("lane") or "Unmapped"
@@ -504,13 +682,21 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
                     f'{fx_markup}'
                     '</article>'
                 )
+            rest = fd["session_list"][len(listed):]
+            if rest:
+                rest_out = sum(int((r.get("buckets") or {}).get("generated_output") or 0) for r in rest)
+                sess_items.append(
+                    f'<p class="sub muted" style="padding:6px 14px;margin:0">{len(rest):,} smaller sessions not listed '
+                    f'(Out {_fmt_tok(rest_out)} together); <code>tokenblame build --full-feed</code> lists every session.</p>'
+                )
             sections.append(
-                f'<div class="sub-group"><div class="sub-title">Agent Sessions ({len(sess_items)})</div>{"".join(sess_items)}</div>'
+                f'<div class="sub-group"><div class="sub-title">Agent Sessions ({len(fd["session_list"]):,})</div>{"".join(sess_items)}</div>'
             )
 
         if fd["commit_list"]:
             commit_items = []
-            for c in fd["commit_list"]:
+            c_listed = fd["commit_list"][:commit_cap] if commit_cap else fd["commit_list"]
+            for c in c_listed:
                 lanes = ", ".join(c["lanes"])
                 rev_badge = '<span class="badge warn">REVERTED</span>' if c.get("reverted_by") else ""
                 commit_items.append(
@@ -522,8 +708,14 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
                     f'<div class="item-subj">{_esc(c["subject"])}</div>'
                     '</article>'
                 )
+            c_rest = len(fd["commit_list"]) - len(c_listed)
+            if c_rest > 0:
+                commit_items.append(
+                    f'<p class="sub muted" style="padding:6px 14px;margin:0">{c_rest:,} earlier commits not listed; '
+                    '<code>tokenblame build --full-feed</code> lists every commit.</p>'
+                )
             sections.append(
-                f'<div class="sub-group"><div class="sub-title">Commits ({len(commit_items)})</div>{"".join(commit_items)}</div>'
+                f'<div class="sub-group"><div class="sub-title">Commits ({len(fd["commit_list"]):,})</div>{"".join(commit_items)}</div>'
             )
 
         if not sections:
@@ -540,7 +732,7 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'<span>{len(fd["session_list"])} sessions</span>'
             f'<span>Out <b>{_fmt_tok(fd["generated_output"])}</b></span>'
             f'<span>Fresh {_fmt_tok(fd["fresh_input"])}</span>'
-            f'<span>Est ${fd["cost_usd"]:,.2f}</span>'
+            f'<span>Est {_cost_text(fd.get("cost_usd"))}</span>'
             f'</div></summary>'
             f'<div class="day-items">{"".join(sections)}</div>'
             '</details>'
@@ -572,6 +764,11 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             parts.append(f"{int(c['unobserved_paths'])} paths unobserved")
         if c.get("fallback_used"):
             parts.append(f"squash-fallback used ({int(c.get('fallback_commits') or 0)} commits)")
+        if int(c.get("pending_unmerged_commits") or 0):
+            parts.append(
+                f"{int(c['pending_unmerged_commits'])} PENDING_UNMERGED commits "
+                f"({int(c.get('pending_unmerged_lines') or 0):,} lines excluded)"
+            )
         return ", ".join(parts)
 
     head_cov_d = {**(dur.get("sampled_30d_coverage") or {}), "unobserved_lines": dur.get("sampled_30d_unobserved_lines") or 0}
@@ -628,10 +825,17 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
     ]
     if not is_public or int(cb.get("EPISODE_DAY_MATCH") or 0) > 0:
         link_parts.append(f'<b>{cb.get("EPISODE_DAY_MATCH", 0)}</b> Day Episode')
+    if int(cb.get("RESULT_FILE") or 0) > 0:
+        link_parts.append(f'<b>{cb.get("RESULT_FILE", 0)}</b> Result File')
     pc = totals.get("pricing_coverage") or {}
+    user_file_n = int(pc.get("user_file_sessions") or 0)
+    user_file_txt = f" · <b>{user_file_n:,}</b> user pricing file" if user_file_n else ""
+    est_n = int(pc.get("estimated_sessions") or 0)
+    est_usd = (totals.get("cost_subtotals") or {}).get("estimated_usd")
+    est_txt = (f" · <b>{est_n:,}</b> alias/estimated ({_cost_text(est_usd)} separate subtotal)" if est_n else "")
     notice_sentences = [
         f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
-        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
+        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt}{est_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
     ]
     if int(totals.get("unexposed_sessions") or 0) > 0:
         est = totals.get("estimated_transcript") or {}
@@ -649,6 +853,28 @@ def render_observatory_html(ir: dict[str, Any], *, view_mode: str = "auto") -> s
             f'NoCheat Pre-Merge Gate: <b>{nc["total"]}</b> receipts (<b>{ncv.get("PASS", 0)}</b> PASS · <b>{ncv.get("BLOCK", 0)}</b> BLOCK · <b>{ncv.get("ABSTAIN", 0)}</b> ABSTAIN · {int(nc.get("survived_mutants_flagged") or 0)} surviving mutants caught).'
         )
     notice_html = " ".join(notice_sentences)
+
+    # Why VERIFIED is 0: only an exact 1:1 hook receipt verifies a session (an IR without the counter shows nothing)
+    receipts_n = cb.get("provenance_receipts_count")
+    verified_n = int((ab.get("VERIFIED_OUTCOME") or {}).get("sessions") or 0)
+    verified_zero_html = ""
+    if receipts_n is not None and verified_n == 0 and int(totals.get("measured_4bucket_sessions") or 0) > 0:
+        if int(receipts_n) == 0:
+            vz_txt = ('<strong>Why Verified is 0:</strong> 0 provenance receipts were recorded, so no session has an '
+                      'exact 1:1 commit link; SHA-Linked and Window-Linked are weaker evidence. To record exact links '
+                      'for Claude Code and Gemini CLI, run <code>tokenblame init</code>, then rebuild after the next '
+                      'agent commit.')
+        else:
+            vz_txt = (f'<strong>Why Verified is 0:</strong> {int(receipts_n):,} provenance receipt'
+                      f'{" was" if int(receipts_n) == 1 else "s were"} recorded but none matched a scanned commit and a '
+                      'harvested session (a rewritten commit or an unscanned repository falls back to the weaker tiers).')
+        verified_zero_html = f'<div class="notice" id="verified-zero">{vz_txt}</div>'
+
+    # Two-tier telemetry (IR keys from the joiner; recomputed from the feed for an IR built before v2.3)
+    tiers = {k: ir[k] for k in ("prefix_health", "loop_inflation") if k in ir}
+    if not tiers:
+        tiers = telemetry_tiers([s for fd in ir.get("feed", []) for s in fd.get("session_list", [])])
+    telemetry_html = _telemetry_section(tiers)
 
     right_panel_html = (
         '<div class="panel">'
@@ -704,6 +930,20 @@ table{{width:100%;border-collapse:collapse;font-size:13px}}
 th,td{{padding:10px 8px;border-bottom:1px solid #1b283c;text-align:left}}
 th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}}
 .num{{text-align:right;font-variant-numeric:tabular-nums}}
+tfoot tr.subtotal td{{background:rgba(8,14,24,.55);font-size:12px}}
+.tele-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,440px),1fr));gap:14px}}
+.tele-card{{min-width:0;padding:14px;border-radius:12px;border:1px solid var(--line);background:rgba(8,14,24,.65)}}
+.tele-head{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:6px 12px}}
+.tele-head span{{color:var(--muted);font:11px ui-monospace,monospace}}
+.tele-kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:12px 0}}
+.tele-kpi{{padding:10px 12px;border-radius:10px;border:1px solid rgba(119,167,255,.22);background:rgba(7,11,19,.55)}}
+.tele-kpi b{{display:block;font-size:18px;font-variant-numeric:tabular-nums}}
+.tele-kpi span{{color:var(--muted);font-size:11px}}
+.tele-note{{color:var(--muted);font-size:12px;margin:8px 0}}
+.table-scroll{{overflow-x:auto;-webkit-overflow-scrolling:touch}}
+.tele-table{{min-width:420px}}
+.tele-table th,.tele-table td{{padding:7px 8px}}
+tfoot tr.subtotal:first-child td{{border-top:1px solid var(--line)}}
 .muted{{color:var(--muted)}}
 .badge{{display:inline-block;padding:2px 7px;border-radius:999px;font:700 10px ui-monospace,monospace;border:1px solid var(--line);background:#111c2d}}
 .badge.ok{{color:var(--ok);border-color:rgba(80,250,123,.35);background:rgba(80,250,123,.1)}}
@@ -713,6 +953,8 @@ th{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.0
 .badge.prov-codex{{color:#75e0c2;border-color:rgba(117,224,194,.35)}}
 .badge.prov-gemini_cli{{color:#77a7ff;border-color:rgba(119,167,255,.35)}}
 .badge.prov-antigravity{{color:#ffd166;border-color:rgba(255,209,102,.35)}}
+.badge.prov-opencode{{color:#ff9ec4;border-color:rgba(255,158,196,.35)}}
+.badge.est{{color:#e7b8ff;border:1px dashed rgba(231,184,255,.75);background:repeating-linear-gradient(135deg,rgba(231,184,255,.10) 0 5px,transparent 5px 10px)}}
 .bar-wrap{{display:flex;align-items:center;gap:8px;min-width:110px}}
 .bar-fill{{height:7px;border-radius:4px;background:linear-gradient(90deg,var(--accent2),var(--accent))}}
 .panel-head{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}}
@@ -758,12 +1000,13 @@ summary.day-head::-webkit-details-marker{{display:none}}
       <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
       <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
       <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
-      <div class="kpi"><strong>${totals["api_equiv_cost_usd"]:,.2f}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast</small></div>
+      <div class="kpi"><strong>{_cost_text(totals.get("api_equiv_cost_usd"))}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast{kpi_est_txt}</small></div>
       <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
       {kpi6_html}
     </div>
     <div class="attr-strip">{"".join(attr_cards_html)}</div>
     <div class="notice">{notice_html}</div>
+    {verified_zero_html}
   </header>
 
   <section class="panel">
@@ -776,6 +1019,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
         <button type="button" class="prov-btn" data-provider="all" aria-pressed="true">All Providers</button>
         <button type="button" class="prov-btn" data-provider="claude" aria-pressed="false">Claude</button>
         <button type="button" class="prov-btn" data-provider="codex" aria-pressed="false">Codex</button>
+        <button type="button" class="prov-btn" data-provider="opencode" aria-pressed="false">OpenCode</button>
         <button type="button" class="prov-btn" data-provider="gemini_cli" aria-pressed="false">Gemini CLI</button>
         <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>
       </div>
@@ -786,6 +1030,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
           <tr><th>Model</th><th>Provider</th><th>Pricing</th><th class="num"><abbr title="Verified / SHA-linked / Window-linked / Explore / High-Burn / Non-Git">Sessions (V/S/W/E/H/N)</abbr></th><th class="num">Fresh Input</th><th class="num">Cache Read</th><th class="num">Generated Output</th><th>Output Share</th><th class="num">Est. Cost</th></tr>
         </thead>
         <tbody id="model-tbody">{"".join(model_rows_html)}</tbody>
+        <tfoot>{subtotal_rows_html}</tfoot>
       </table>
     </div>
   </section>
@@ -810,6 +1055,8 @@ summary.day-head::-webkit-details-marker{{display:none}}
     </div>
     {right_panel_html}
   </section>
+
+  {telemetry_html}
 
   <section class="panel controls">
     <div class="toolbar">

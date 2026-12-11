@@ -8,6 +8,7 @@ import shutil
 import sys
 from typing import Any
 
+from tokenblame.optin import optional_settings
 from tokenblame.provenance import resolve_default_observatory_dir
 from tokenblame.schema import resolve_local_tz
 
@@ -213,6 +214,28 @@ def init_hooks(
     }
 
 
+INIT_FIX = "tokenblame init"
+
+
+def verified_zero_hint(spool_records: int, hooks_status: dict[str, str]) -> dict[str, Any] | None:
+    """Why VERIFIED_OUTCOME is 0 when the provenance spool holds no receipt (None when it holds some).
+
+    Only an exact 1:1 hook receipt makes a session VERIFIED; without one, commits link only by a SHA
+    seen in a transcript or by the time window, which are reported as weaker tiers."""
+    if spool_records > 0:
+        return None
+    if spool_records < 0:
+        return {"cause": "SPOOL_UNREADABLE", "fix": None,
+                "why": "VERIFIED is 0: commit_provenance.jsonl exists but could not be read, so no receipt counts."}
+    if any(v == "installed" for v in hooks_status.values()):
+        return {"cause": "HOOK_INSTALLED_NO_RECEIPT_YET", "fix": None,
+                "why": "VERIFIED is 0: record-hook is installed but has written no receipt yet; "
+                       "sessions become VERIFIED after an agent with the hook makes a commit and you rebuild."}
+    return {"cause": "NO_RECEIPTS_NO_HOOK", "fix": INIT_FIX,
+            "why": "VERIFIED is 0: there are 0 provenance receipts and no record-hook is installed, so no session "
+                   "has an exact 1:1 commit link (commits link only by SHA in transcripts or by time window)."}
+
+
 def run_doctor(
     *,
     home_dir: Path | None = None,
@@ -259,6 +282,8 @@ def run_doctor(
 
     sqlite_path = obs_dir / "observatory.sqlite"
     return {
+        "verified_zero": verified_zero_hint(spool_records, hooks_status),
+        "optional_settings": optional_settings(obs_dir),
         "status": "OK" if git_path and sys.version_info >= (3, 11) else "WARN",
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "git_available": bool(git_path),

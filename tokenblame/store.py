@@ -58,7 +58,10 @@ def write_observatory_store(
                 generated_output INTEGER NOT NULL,
                 reasoning_output INTEGER NOT NULL,
                 cost_usd REAL,
-                forensics_json TEXT
+                forensics_json TEXT,
+                uncached_input INTEGER,
+                cache_write INTEGER,
+                session_json TEXT
             );
 
             CREATE TABLE commits_fact (
@@ -67,7 +70,8 @@ def write_observatory_store(
                 lanes_csv TEXT NOT NULL,
                 repos_csv TEXT NOT NULL,
                 reverted_by TEXT NOT NULL,
-                subject TEXT NOT NULL
+                subject TEXT NOT NULL,
+                diff_bytes INTEGER
             );
 
             CREATE TABLE outcomes_fact (
@@ -117,6 +121,9 @@ def write_observatory_store(
                 s.buckets.reasoning_output,
                 round(cost, 4) if cost is not None else None,
                 json.dumps(s.forensics) if s.forensics else None,
+                s.buckets.uncached_input,  # fresh_input = uncached_input + cache_write, kept for old readers
+                s.buckets.cache_write,
+                json.dumps(s.to_dict()),   # the full IR row, so window queries can recompute telemetry/columns
             ))
         conn.executemany(
             """
@@ -124,8 +131,8 @@ def write_observatory_store(
                 session_id, provider, model, speed_tier, status, bucket_fidelity,
                 day, lane, repo_name, cwd, attribution, causality_tier, outcome_durability,
                 request_count, fresh_input, cached_read, generated_output, reasoning_output,
-                cost_usd, forensics_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cost_usd, forensics_json, uncached_input, cache_write, session_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             sess_rows,
         )
@@ -138,11 +145,13 @@ def write_observatory_store(
                 ",".join(c.get("repos") or []),
                 str(c.get("reverted_by") or ""),
                 str(c.get("subject") or ""),
+                c.get("diff_bytes"),
             )
             for c in commits
         ]
         conn.executemany(
-            "INSERT OR REPLACE INTO commits_fact (oid, day, lanes_csv, repos_csv, reverted_by, subject) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO commits_fact (oid, day, lanes_csv, repos_csv, reverted_by, subject, diff_bytes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             comm_rows,
         )
 
@@ -201,6 +210,8 @@ def query_summary_from_store(
 
         if cutoff_day is None and not lane and not model_filter:
             totals = json.loads(meta.get("totals_json", "{}"))
+            if conn.execute("SELECT COUNT(cost_usd) FROM sessions_fact").fetchone()[0] == 0:
+                totals["api_equiv_cost_usd"] = None  # no priced session: unmeasured, not $0.00
             models = json.loads(meta.get("models_json", "[]"))
             burns = json.loads(meta.get("futile_burn_json", "[]"))
             conn.close()
@@ -240,7 +251,7 @@ def query_summary_from_store(
         row = conn.execute(
             f"""
             SELECT COUNT(*), COALESCE(SUM(generated_output), 0), COALESCE(SUM(fresh_input), 0),
-                   COALESCE(SUM(cached_read), 0), COALESCE(SUM(cost_usd), 0.0)
+                   COALESCE(SUM(cached_read), 0), SUM(cost_usd)
             FROM sessions_fact WHERE {s_where}
             """,
             s_params,
@@ -276,7 +287,7 @@ def query_summary_from_store(
         m_rows = conn.execute(
             f"""
             SELECT provider, model, COUNT(*) AS sess, SUM(generated_output) AS gout,
-                   SUM(fresh_input) AS fin, SUM(cached_read) AS crd, COALESCE(SUM(cost_usd), 0.0) AS cusd
+                   SUM(fresh_input) AS fin, SUM(cached_read) AS crd, SUM(cost_usd) AS cusd
             FROM sessions_fact
             WHERE {s_where}
             GROUP BY provider, model
@@ -293,7 +304,7 @@ def query_summary_from_store(
                 "generated_output": r[3],
                 "fresh_input": r[4],
                 "cached_read": r[5],
-                "api_equiv_cost_usd": round(float(r[6]), 2),
+                "api_equiv_cost_usd": round(float(r[6]), 2) if r[6] is not None else None,
             }
             for r in m_rows
         ]
@@ -333,7 +344,7 @@ def query_summary_from_store(
                 "generated_output": tot_out,
                 "fresh_input": tot_fresh,
                 "cached_read": tot_cache,
-                "api_equiv_cost_usd": round(float(tot_cost), 2),
+                "api_equiv_cost_usd": round(float(tot_cost), 2) if tot_cost is not None else None,
             },
             "top_models": top_models,
             "top_high_burn_no_commit": burns,
@@ -341,3 +352,64 @@ def query_summary_from_store(
         }
     except sqlite3.Error:
         return None
+
+
+def query_window_rows(
+    db_path: Path,
+    cutoff_day: Optional[str] = None,
+    lane: Optional[str] = None,
+    model_filter: Optional[str] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Every session row of the summary window (decoded `session_json`); None for a store built before v2.3."""
+    if not Path(db_path).is_file():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions_fact)")}
+        if "session_json" not in cols:
+            return None
+        clauses = ["day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'", "session_json IS NOT NULL"]
+        params: list[Any] = []
+        if cutoff_day:
+            clauses.append("day >= ?")
+            params.append(cutoff_day)
+        if lane:
+            clauses.append("LOWER(lane || ' ' || repo_name || ' ' || cwd) LIKE ?")
+            params.append(f"%{lane.lower()}%")
+        if model_filter:
+            clauses.append("LOWER(model) LIKE ?")
+            params.append(f"%{model_filter.lower()}%")
+        return [json.loads(r[0]) for r in
+                conn.execute("SELECT session_json FROM sessions_fact WHERE " + " AND ".join(clauses), params)]
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def query_commit_columns(db_path: Path) -> Optional[tuple[dict[str, int], list[dict[str, Any]]]]:
+    """({oid: diff_bytes}, all commits as {oid, subject, repos, day}); None for an unreadable store.
+    A store built before v2.3 has no diff_bytes column and yields an empty map."""
+    if not Path(db_path).is_file():
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(commits_fact)")}
+        has_bytes = "diff_bytes" in cols
+        sel = "oid, subject, repos_csv, day" + (", diff_bytes" if has_bytes else "")
+        diff: dict[str, int] = {}
+        commits: list[dict[str, Any]] = []
+        for row in conn.execute(f"SELECT {sel} FROM commits_fact"):
+            commits.append({"oid": row[0], "subject": row[1], "repos": [r for r in (row[2] or "").split(",") if r],
+                            "day": row[3]})
+            if has_bytes and row[4] is not None:
+                diff[row[0]] = int(row[4])
+        return diff, commits
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()

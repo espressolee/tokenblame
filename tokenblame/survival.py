@@ -8,13 +8,13 @@ import re
 import subprocess
 from typing import Any, Optional
 
-from tokenblame.gitenv import clean_git_env
+from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
 
 
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(cmd, **kw)
+    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
 
 
 REVERT_BODY_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -293,6 +293,9 @@ _COVERAGE_INT_KEYS = (
     "eligible_commits", "selected_commits", "measured_commits",
     "changed_paths", "eligible_paths", "selected_paths", "measured_paths", "unobserved_paths",
     "fallback_commits",
+    # Commit-level exclusion: selected commits not reachable from the measured snapshot and without a
+    # squash/rebase line match. They have not reached the ref, so they leave the line denominator.
+    "pending_unmerged_commits", "pending_unmerged_lines",
 )
 _EXCLUSION_KEYS = ("extension", "size", "cap")
 
@@ -335,6 +338,7 @@ def measure_30d_line_survival(
         "denominator_unknown": False,
         "per_oid": {},
         "squash_fallback_oids": [],
+        "pending_unmerged_oids": [],
         **_empty_coverage(),
     }
     if not candidate_oids or not os.path.isdir(repo_root):
@@ -357,6 +361,10 @@ def measure_30d_line_survival(
             [
                 "git",
                 "--no-optional-locks",
+                # print non-ASCII paths verbatim: under git's default (quotepath=true) a unicode path
+                # comes back octal-escaped in quotes and its lines silently leave the denominator
+                "-c",
+                "core.quotepath=false",
                 "-C",
                 repo_root,
                 "show",
@@ -462,6 +470,8 @@ def measure_30d_line_survival(
                     repo_root,
                     "blame",
                     "--porcelain",
+                    # an empty value clears blame.ignoreRevsFile / blame.ignoreRevs from the user's config
+                    "--ignore-revs-file=",
                     resolved_snap,
                     "--",
                     rel_p,
@@ -530,6 +540,20 @@ def measure_30d_line_survival(
         for oid, s_cnt in file_surviving.items():
             per_oid[oid]["surviving"] += min(s_cnt, oid_map[oid])
 
+    # PENDING_UNMERGED: a commit that is not an ancestor of the snapshot and has no squash/rebase line match is
+    # not "0% surviving"; it has not (yet) reached the measured ref, so it leaves the denominator. A squash-merged
+    # commit whose lines were all deleted later cannot be told apart here and is also kept out (not scored).
+    pending_oids: list[str] = []
+    pending_lines = 0
+    for oid in list(per_oid.keys()):
+        if per_oid[oid]["surviving"] > 0 or oid in squash_fallback_oids:
+            continue
+        if oid not in ancestor_cache:
+            ancestor_cache[oid] = _is_commit_ancestor(repo_root, oid, target_ref=resolved_snap)
+        if not ancestor_cache[oid]:
+            pending_oids.append(oid)
+            pending_lines += per_oid.pop(oid)["added"]
+
     tot_added = sum(v["added"] for v in per_oid.values())
     tot_surv = sum(v["surviving"] for v in per_oid.values())
     return {
@@ -544,6 +568,9 @@ def measure_30d_line_survival(
         "unobserved_paths": len(unobserved_files),
         "excluded_paths": dict(empty["excluded_paths"]),
         "fallback_commits": len(squash_fallback_oids),
+        "pending_unmerged_commits": len(pending_oids),
+        "pending_unmerged_lines": pending_lines,
+        "pending_unmerged_oids": sorted(pending_oids),
         "snapshot_oid": resolved_snap,
         "added_lines": tot_added,
         "surviving_lines": tot_surv,
@@ -594,6 +621,7 @@ def measure_cohort_line_survival(
                 **_empty_coverage(),
                 "fallback_used": False,
                 "coverage_schema": "v2",
+                "status": "UNMEASURED",
             }
         return out
 
@@ -641,13 +669,20 @@ def measure_cohort_line_survival(
             unobs_commits += int(res.get("unobserved_commits") or 0)
             # path totals are path-snapshot observations (one per path per evaluated snapshot)
             for k in ("measured_commits", "changed_paths", "eligible_paths", "selected_paths", "measured_paths",
-                      "unobserved_paths", "fallback_commits"):
+                      "unobserved_paths", "fallback_commits", "pending_unmerged_commits", "pending_unmerged_lines"):
                 cov[k] += int(res.get(k) or 0)
             for k in _EXCLUSION_KEYS:
                 cov["excluded_paths"][k] += int((res.get("excluded_paths") or {}).get(k) or 0)
 
+        if add_n > 0:
+            status = "MEASURED"
+        elif cov["pending_unmerged_commits"]:
+            status = "PENDING_UNMERGED"
+        else:
+            status = "UNMEASURED"
         out[f"t{h}d"] = {
             **cov,
+            "status": status,
             "fallback_used": cov["fallback_commits"] > 0,
             "coverage_schema": "v2",
             "horizon_days": h,

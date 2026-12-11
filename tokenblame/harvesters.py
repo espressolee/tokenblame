@@ -2,23 +2,30 @@
 from __future__ import annotations
 
 from collections import Counter
+import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import sqlite3
-from typing import Any, Optional
-from urllib.parse import unquote, urlparse
-from zoneinfo import ZoneInfo
+import tempfile
+from typing import Any, Iterator, Optional
+from urllib.parse import quote, unquote, urlparse
 
-from tokenblame.fsutil import open_private_file
-from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
+from tokenblame.config import looks_absolute, path_flavour, path_key
+from tokenblame.fsutil import open_private_file, sqlite_uri
+from tokenblame.telemetry import detect_retry_loop
+from tokenblame.schema import SessionRecord, TokenBuckets, is_placeholder_model, resolve_local_tz
 
-SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
-PARSER_REVISION = "v2.2"
+# v2.3: new parsed fields (result_candidates, forensics turns/early_turns/max_streak/max_repeat, Claude
+# thinking/ttl/compactions, thinking char fallback, Antigravity per-step-day split); v2.2 rows must re-parse.
+# v2.4: forensics.retry_window (windowed RETRY_LOOP from per-turn tool outcomes); v2.3 rows must re-parse.
+PARSER_REVISION = "v2.4"
 COMMIT_STDOUT_RE = re.compile(
     r"\[(?:[\w./-]+(?:\s+\(root-commit\))?|detached HEAD)\s+([0-9a-f]{7,40})\]\s+\S"
 )
@@ -119,6 +126,164 @@ def _safe_tool_label(raw_name: Any, raw_input: Any = None) -> Optional[str]:
     return f"{prefix}:{verb}" if verb else prefix
 
 
+# Deliverable files a session can be linked to (RESULT_FILE tier). The harvest keeps only these file
+# names; which directories count is the opt-in TOKENBLAME_RESULT_ROOTS setting, applied by the joiner,
+# so a settings change needs no re-parse.
+_DELIVERABLE_NAME_RE = re.compile(
+    r"^(?:REPORT\.md|[^/]+_REPORT\.md|READOUT[^/]*\.json|AUTOPSY\.md|REVIEW_[^/]+\.md)$"
+)
+_DELIVERABLE_WRITE_TOOLS = frozenset({"write", "edit", "multiedit", "notebookedit"})
+_PATCH_TARGET_RE = re.compile(r"^\*\*\* (?:Add|Update) File: (.+?)\s*$", re.M)
+_CODEX_CALL_FAILED_RE = re.compile(r"exit(?:_code|ed with code)\W{0,4}[1-9]|verification failed", re.I)
+_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "(", ")", ";;"})
+_SIMPLE_WORD_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
+REPORT_PATH_FLAG = "--report-path"
+
+
+def deliverable_target(path: Any, cwd: Optional[str] = None) -> Optional[str]:
+    """Normalized absolute path when `path` names a deliverable file (REPORT.md, *_REPORT.md, READOUT*.json,
+    AUTOPSY.md, REVIEW_*.md), else None. A relative path resolves against an absolute cwd; `~` is rejected."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    p = path.strip()
+    if p.startswith("~"):
+        return None
+    if looks_absolute(p):
+        mod = path_flavour(p)
+    else:
+        if not cwd or not looks_absolute(cwd):
+            return None
+        mod = path_flavour(cwd)
+        p = mod.join(str(cwd), p)
+    # The transcript's own path rules, never the host's: os.path on Windows would rewrite `/home/x`.
+    p = mod.normpath(p)
+    return p if _DELIVERABLE_NAME_RE.match(mod.basename(p)) else None
+
+
+def _shell_command_text(raw_input: Any) -> str:
+    inp = raw_input
+    if isinstance(inp, str):
+        s = inp.strip()
+        if not s.startswith("{"):
+            return s
+        try:
+            inp = json.loads(s)
+        except ValueError:
+            return s
+    if not isinstance(inp, dict):
+        return ""
+    for k in ("command", "cmd", "CommandLine", "script"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            return v
+        if isinstance(v, list) and v:
+            parts = [str(x) for x in v]
+            return parts[-1] if len(parts) >= 3 and parts[-2] in ("-c", "-lc") else shlex.join(parts)
+    return ""
+
+
+def _report_claim_from_segment(seg: list[str]) -> Optional[dict[str, Any]]:
+    i = 0
+    while i < len(seg) and "=" in seg[i] and not seg[i].startswith("-"):
+        i += 1  # leading VAR=value assignments
+    words: list[str] = []
+    while i < len(seg) and not seg[i].startswith("-") and len(words) < 4:
+        w = os.path.basename(seg[i]) if not words else seg[i]
+        if not _SIMPLE_WORD_RE.match(w):
+            break
+        words.append(w)
+        i += 1
+    if not words:
+        return None
+    report: Optional[str] = None
+    opts: dict[str, str] = {}
+    j = i
+    while j < len(seg):
+        t = seg[j]
+        nxt = seg[j + 1] if j + 1 < len(seg) else None
+        if t == REPORT_PATH_FLAG:
+            report = nxt
+            j += 2
+            continue
+        if t.startswith(REPORT_PATH_FLAG + "="):
+            report = t.split("=", 1)[1]
+        elif t.startswith("--") and "=" in t:
+            k, v = t.split("=", 1)
+            if _SIMPLE_WORD_RE.match(v):
+                opts[k] = v
+        elif t.startswith("--") and nxt is not None and not nxt.startswith("-"):
+            if _SIMPLE_WORD_RE.match(nxt):
+                opts[t] = nxt  # free text (bodies, subjects with spaces) is never kept
+            j += 2
+            continue
+        j += 1
+    if not report:
+        return None
+    return {"path": report, "via": "report", "words": words, "opts": opts}
+
+
+def report_path_claims(command: str) -> list[dict[str, Any]]:
+    """`--report-path <file>` claims in a shell command, one per command segment, with the segment's leading
+    command words and its simple `--flag value` options (free-text values are dropped). The joiner keeps a
+    claim only when it matches the opt-in TOKENBLAME_REPORT_COMMAND. Unbalanced quotes give no claim."""
+    if not command or REPORT_PATH_FLAG not in command:
+        return []
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        toks = list(lex)
+    except ValueError:
+        return []
+    out: list[dict[str, Any]] = []
+    seg: list[str] = []
+    for t in toks + [";"]:
+        if t in _SHELL_SEPARATORS:
+            claim = _report_claim_from_segment(seg)
+            if claim:
+                out.append(claim)
+            seg = []
+        else:
+            seg.append(t)
+    return out
+
+
+def _result_candidates_from_tool(raw_name: Any, raw_input: Any, cwd: Optional[str]) -> list[dict[str, Any]]:
+    """Deliverables a tool call writes (Write/Edit/MultiEdit/NotebookEdit target, apply_patch Add/Update
+    header) or names as the session's own report (`--report-path`). Reads, listings and mentions give []."""
+    name = str(raw_name or "").strip().lower()
+    out: list[dict[str, Any]] = []
+    if name in _DELIVERABLE_WRITE_TOOLS and isinstance(raw_input, dict):
+        t = deliverable_target(raw_input.get("file_path") or raw_input.get("notebook_path"), cwd)
+        if t:
+            out.append({"path": t, "via": "write"})
+    elif name == "apply_patch":
+        if isinstance(raw_input, str):
+            text = raw_input
+        elif isinstance(raw_input, dict):
+            text = str(raw_input.get("input") or raw_input.get("patch") or "")
+        else:
+            text = ""
+        for c in _PATCH_TARGET_RE.findall(text):
+            t = deliverable_target(c, cwd)
+            if t:
+                out.append({"path": t, "via": "write"})
+    elif name in _SHELL_TOOL_NAMES:
+        for claim in report_path_claims(_shell_command_text(raw_input)):
+            t = deliverable_target(claim["path"], cwd)
+            if t:
+                out.append({**claim, "path": t})
+    uniq: list[dict[str, Any]] = []
+    for c in out:
+        if c not in uniq:
+            uniq.append(c)
+    return uniq
+
+
+def _add_result_candidate(rec: SessionRecord, cand: dict[str, Any]) -> None:
+    if cand not in rec.result_candidates:
+        rec.result_candidates.append(cand)
+
+
 _EXIT_CODE_RE = re.compile(r"(?:exit(?:ed with)? code|exit_code|returncode)\s*[:=]?\s*(-?\d+)", re.IGNORECASE)
 
 
@@ -189,20 +354,84 @@ def _extract_nonzero_exit(text_or_obj: Any) -> bool:
     return _classify_tool_outcome(text_or_obj, explicit_result_present=True) == "error"
 
 
+def _fingerprint(obj: Any) -> Optional[str]:
+    """Short in-memory hash of a tool call's arguments or result, used only to tell 'the same command' and 'the
+    same result' apart inside one parse; it is never stored in a record, the cache or any report."""
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        s = obj
+    else:
+        try:
+            s = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            s = str(obj)
+    return hashlib.blake2b(s.encode("utf-8", "replace"), digest_size=8).hexdigest()
+
+
+# Parts of a tool result that change on every run of the same command without saying anything about its outcome:
+# timestamps, clock times, durations (`Wall time: 0.31 seconds`, `1 failed in 0.12s`), process / session / chunk
+# ids and memory addresses. They are masked before a result is hashed, so a re-run that only took a different
+# time is "the same result".
+_VOLATILE_RESULT_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b"
+    r"|\b\d+(?:[.,]\d+)?\s?(?:ns|us|µs|ms|s|sec|secs|seconds?|mins?|minutes?)\b"
+    r"|\b(?:chunk|session|process)\s+id:?\s*[\w-]+"
+    r"|\bpid[:= ]\s*\d+"
+    r"|\b0x[0-9a-f]{6,}\b",
+    re.IGNORECASE,
+)
+
+
+def _result_fingerprint(obj: Any) -> Optional[str]:
+    """`_fingerprint` of a tool result with its volatile parts masked (in memory only, never stored)."""
+    if obj is None:
+        return None
+    if isinstance(obj, str):
+        s = obj
+    else:
+        try:
+            s = json.dumps(obj, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            s = str(obj)
+    return _fingerprint(_VOLATILE_RESULT_RE.sub("#", s))
+
+
+def _turn_calls(
+    call_ids: list[str],
+    id_to_label: dict[str, str],
+    paired: dict[str, tuple[str, str]],
+    cmd_fp: dict[str, Optional[str]],
+    res_fp: dict[str, Optional[str]],
+) -> list[tuple[str, str, Optional[str], str]]:
+    """One turn's calls as (label, command fp, result fp, outcome) for the windowed RETRY_LOOP detector."""
+    out = []
+    for cid in call_ids:
+        lbl = id_to_label.get(cid)
+        if lbl:
+            out.append((lbl, cmd_fp.get(cid) or "", res_fp.get(cid), paired.get(cid, (lbl, "unknown"))[1]))
+    return out
+
+
 def _build_forensics(
     turns: list[tuple[int, int, int, int, list[str]]],
     rec: SessionRecord,
     tool_errors: Optional[Counter[str]] = None,
     tool_successes: Optional[Counter[str]] = None,
     observed_results: int = 0,
+    turn_calls: Optional[list[list[tuple[str, str, Optional[str], str]]]] = None,
 ) -> Optional[dict[str, Any]]:
     """Summarize top 3 turn spikes, safe tool-basename counts, and observed-outcome loop classifications.
 
     Strict pipeline: paired call-ID outcomes -> deduplicated error/success/unknown counts -> classification.
-    Never treats missing/unknown outcomes as success and never claims productivity.
+    Never treats missing/unknown outcomes as success and never claims productivity. `turn_calls[i]` lists turn
+    i's calls as (label, command fp, result fp, outcome) for the windowed RETRY_LOOP detector; None falls back to
+    bare labels (every call of a label counts as the same command, outcomes unknown).
     """
     if not turns:
         return None
+    retry_window = detect_retry_loop(turn_calls if turn_calls is not None else [t[4] for t in turns])
     tool_counter: Counter[str] = Counter()
     max_streak: Counter[str] = Counter()
     cur_streak: Counter[str] = Counter()
@@ -255,8 +484,12 @@ def _build_forensics(
             loop_kind = "iteration"
             loop_warning = f"ITERATION_LOOP({lbl} x{best_loop[0]}, ok={obs_ok}/{tot_calls})"
         else:
+            # Whole-session repetition alone is not a retry loop (a long healthy session repeats tools too):
+            # the RETRY_LOOP label is given only when the windowed detector fires, below.
             loop_kind = "unclassified"
-            loop_warning = f"RETRY_LOOP({lbl} x{best_loop[0]})"
+    if retry_window["fired"] and loop_kind in (None, "unclassified"):
+        loop_kind = "unclassified"
+        loop_warning = f"RETRY_LOOP({retry_window['label']} x{retry_window['count']})"
 
     ranked = sorted(turns, key=lambda t: (t[3], t[1]), reverse=True)[:3]
     top_spikes = [
@@ -271,10 +504,21 @@ def _build_forensics(
     ]
     top_tools = dict(tool_counter.most_common(6))
     err_summary = {k: int(v) for k, v in (tool_errors or Counter()).most_common(6) if v > 0}
+    early = turns[:2]
     out_fx: dict[str, Any] = {
         "top_spikes": top_spikes,
         "tool_counts": top_tools,
         "loop_warning": loop_warning,
+        # Telemetry inputs: turn count, turns 1-2 prefix buckets, loop counters T (streak) and x (repeat)
+        "turns": len(turns),
+        "early_turns": {
+            "n": len(early),
+            "fresh_input": int(sum(t[1] for t in early)),
+            "cached_read": int(sum(t[2] for t in early)),
+        },
+        "max_streak": int(max(max_streak.values(), default=0)),
+        "max_repeat": int(max(tool_counter.values(), default=0)),
+        "retry_window": retry_window,
     }
     if loop_kind is not None:
         out_fx["loop_kind"] = loop_kind
@@ -545,6 +789,7 @@ def _record_to_cache_dict(r: SessionRecord) -> dict[str, Any]:
         "estimated_output_tokens": r.estimated_output_tokens,
         "parent_session_id": r.parent_session_id,
         "transcript_oids": r.transcript_oids,
+        "result_candidates": r.result_candidates,
         "forensics": r.forensics,
     }
 
@@ -578,6 +823,7 @@ def _cache_dict_to_record(d: dict[str, Any]) -> SessionRecord:
         estimated_output_tokens=int(d.get("estimated_output_tokens", 0)),
         parent_session_id=d.get("parent_session_id"),
         transcript_oids=list(d.get("transcript_oids") or []),
+        result_candidates=[c for c in (d.get("result_candidates") or []) if isinstance(c, dict)],
         forensics=d.get("forensics"),
     )
 
@@ -590,6 +836,17 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
     tool_id_to_label: dict[str, str] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
+    # Per-request first line / first time / thinking text, and compact boundaries (line indexes)
+    extra: dict[str, dict[str, Any]] = {}
+    boundaries: list[int] = []
+    # (requestId, tool_use id, candidate); kept only when that tool_use got a tool_result that is not an error
+    rf_cands: list[tuple[str, str, dict[str, Any]]] = []
+    result_ids: set[str] = set()
+    error_ids: set[str] = set()
+    req_tool_ids: dict[str, list[str]] = {}  # requestId -> tool_use ids (per-turn calls for RETRY_LOOP)
+    call_cmd_fp: dict[str, Optional[str]] = {}  # tool_use id -> argument hash (in memory only)
+    call_res_fp: dict[str, Optional[str]] = {}  # tool_use id -> result hash (in memory only)
+    req_anon_calls: dict[str, list[tuple[str, str, Optional[str], str]]] = {}  # tool_use blocks without an id
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -600,6 +857,14 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                             transcript_oids.append(oid)
                 has_usage = '"usage"' in line
                 has_tool_res = '"tool_result"' in line
+                if '"compact_boundary"' in line and not has_usage:
+                    try:
+                        cb = json.loads(line)
+                    except ValueError:
+                        cb = None
+                    if isinstance(cb, dict) and cb.get("subtype") == "compact_boundary":
+                        boundaries.append(idx)
+                        continue
                 if not has_usage and not has_tool_res:
                     continue
                 try:
@@ -615,10 +880,20 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                         for blk in content:
                             if isinstance(blk, dict) and blk.get("type") == "tool_result":
                                 tid = str(blk.get("tool_use_id") or "")
+                                if tid:
+                                    result_ids.add(tid)
+                                    call_res_fp[tid] = _result_fingerprint(blk.get("content"))
+                                    if blk.get("is_error") is True or blk.get("isError") is True:
+                                        error_ids.add(tid)
                                 lbl = tool_id_to_label.get(tid) if tid else None
                                 if not tid or not lbl:
                                     continue
                                 outcome = _classify_tool_outcome(blk, explicit_result_present=True)
+                                if outcome == "unknown" and "is_error" not in blk and "isError" not in blk:
+                                    # Claude Code marks every failed tool_result `is_error: true` and omits the key
+                                    # on success for non-Bash tools (Read, Edit, Write, WebFetch, Agent, MCP, ...):
+                                    # a paired result without it is an observed success, not an unknown outcome.
+                                    outcome = "success"
                                 if outcome in ("error", "success"):
                                     # Deduplicate repeated tool_result blocks by call ID; error dominates if conflicting
                                     prev = paired_outcomes.get(tid)
@@ -646,8 +921,29 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
                                 tid = str(blk.get("id") or "")
                                 if tid:
                                     tool_id_to_label[tid] = lbl
+                                    call_cmd_fp[tid] = _fingerprint(blk.get("input"))
+                                    ids = req_tool_ids.setdefault(req_id, [])
+                                    if tid not in ids:
+                                        ids.append(tid)
+                                elif lbl not in prev_tools:
+                                    # a call with no id cannot be paired with a result: outcome unknown
+                                    req_anon_calls.setdefault(req_id, []).append(
+                                        (lbl, _fingerprint(blk.get("input")) or "", None, "unknown"))
                                 if lbl not in cur_tools:
                                     cur_tools.append(lbl)
+                            rf_tid = str(blk.get("id") or "")
+                            if rf_tid:
+                                for cand in _result_candidates_from_tool(blk.get("name"), blk.get("input"), d.get("cwd")):
+                                    rf_cands.append((req_id, rf_tid, cand))
+                ex = extra.setdefault(req_id, {"first_idx": idx, "first_ts": d.get("timestamp") or "",
+                                               "think_chars": 0, "think_blocks": 0, "lines": set()})
+                line_id = d.get("uuid") or f"line-{idx}"
+                if line_id not in ex["lines"] and isinstance(content, list):
+                    ex["lines"].add(line_id)
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "thinking":
+                            ex["think_blocks"] += 1
+                            ex["think_chars"] += len(blk.get("thinking") or "")
                 dedup[req_id] = (
                     model,
                     speed_tier,
@@ -666,9 +962,15 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
-    for model, speed_tier, usage, ts, cwd, branch, is_side, req_tools in dedup.values():
+    outcomes_by_key: dict[tuple[str, str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
+    # Per-key thinking counters and per-request timing rows for the TTL cliff / compaction windows
+    think_by_key: dict[tuple[str, str, str], dict[str, int]] = {}
+    req_rows: list[dict[str, Any]] = []
+    req_key: dict[str, tuple[str, str, str]] = {}
+    for req_id, (model, speed_tier, usage, ts, cwd, branch, is_side, req_tools) in dedup.items():
         day, iso_ts, epoch_sec = _to_seoul_time(ts)
         key = (model, day, speed_tier)
+        req_key[req_id] = key
         rec = grouped.get(key)
         if rec is None:
             rec = SessionRecord(
@@ -700,10 +1002,33 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
         rec.buckets.uncached_input += u_in
         rec.buckets.cache_write += c_wr
         rec.buckets.cached_read += c_rd
+        # thinking_tokens stays the only reasoning source when reported. Only when a request carries
+        # thinking text but no thinking_tokens is ~chars/4 (capped at output_tokens) moved from visible to
+        # reasoning, and the request is counted as CHAR_FALLBACK; generated_output is unchanged.
+        ex = extra.get(req_id) or {}
+        th = think_by_key.setdefault(key, {"blocks": 0, "token_count_requests": 0, "char_fallback_requests": 0,
+                                           "char_fallback_chars": 0, "char_fallback_est_tokens": 0})
+        th["blocks"] += int(ex.get("think_blocks") or 0)
+        if reas > 0:
+            th["token_count_requests"] += 1
+        elif ex.get("think_chars"):
+            est = min(outp, -(-int(ex["think_chars"]) // 4))
+            reas = est
+            th["char_fallback_requests"] += 1
+            th["char_fallback_chars"] += int(ex["think_chars"])
+            th["char_fallback_est_tokens"] += est
         # Anthropic usage.output_tokens already includes thinking_tokens; avoid double-counting.
         rec.buckets.visible_output += max(0, outp - reas)
         rec.buckets.reasoning_output += reas
         turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, max(outp, reas), req_tools))
+        outcomes_by_key.setdefault(key, []).append(
+            _turn_calls(req_tool_ids.get(req_id, []), tool_id_to_label, paired_outcomes, call_cmd_fp, call_res_fp)
+            + req_anon_calls.get(req_id, []))
+        cc = usage.get("cache_creation") if isinstance(usage.get("cache_creation"), dict) else {}
+        req_rows.append({"key": key, "idx": int(ex.get("first_idx", 0)),
+                         "start": _to_seoul_time(ex.get("first_ts") or ts)[2], "end": epoch_sec, "cw": c_wr,
+                         "cw5": int(cc.get("ephemeral_5m_input_tokens") or 0),
+                         "cw1h": int(cc.get("ephemeral_1h_input_tokens") or 0), "read": "Read" in req_tools})
         if cwd and not rec.cwd:
             rec.cwd = cwd
         if branch and not rec.git_branch:
@@ -717,6 +1042,9 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
         elif outcome == "success":
             tool_successes[lbl] += 1
 
+    req_rows.sort(key=lambda r: r["idx"])
+    ttl_by_key = _claude_ttl_gaps(req_rows)
+    comp_by_key = _claude_compactions(req_rows, boundaries)
     for key, rec in grouped.items():
         rec.forensics = _build_forensics(
             turns_by_key[key],
@@ -724,11 +1052,73 @@ def parse_claude_jsonl(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
+            turn_calls=outcomes_by_key.get(key),
         )
+        if rec.forensics is not None:
+            rec.forensics["thinking"] = think_by_key.get(key)
+            rec.forensics["ttl"] = ttl_by_key.get(key)
+            rec.forensics["compactions"] = comp_by_key.get(
+                key, {"boundaries": 0, "reads_before": 0, "reads_after": 0, "read_spike": 0})
+    for req_id, tool_id, cand in rf_cands:
+        rec = grouped.get(req_key.get(req_id))  # type: ignore[arg-type]
+        if rec is not None and tool_id in result_ids and tool_id not in error_ids:
+            _add_result_candidate(rec, cand)
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
     return out_recs
+
+
+TTL_GAP_SEC = 300.0  # Anthropic 5-minute cache TTL
+TTL_1H_SEC = 3600.0
+COMPACTION_WINDOW = 10
+
+
+def _claude_ttl_gaps(req_rows: list[dict[str, Any]]) -> dict[Any, dict[str, int]]:
+    """Per (model, day, speed) key: inter-request gaps > 300 s (5m TTL) and the cache_write of the request
+    that follows each gap (the cliff re-write estimate), split at 3600 s (1h TTL)."""
+    out: dict[Any, dict[str, int]] = {}
+    last: dict[Any, dict[str, Any]] = {}
+    for r in req_rows:
+        k = r["key"]
+        t = out.setdefault(k, {"cache_write_total": 0, "cache_write_5m": 0, "cache_write_1h": 0, "gaps_gt_300s": 0,
+                               "gaps_300_3600s": 0, "gaps_gt_3600s": 0, "spike_cache_write_after_gap": 0,
+                               "spike_cache_write_300_3600s": 0})
+        t["cache_write_total"] += r["cw"]
+        t["cache_write_5m"] += r["cw5"]
+        t["cache_write_1h"] += r["cw1h"]
+        prev = last.get(k)
+        if prev is not None and prev["end"] > 0 and r["start"] > 0:
+            gap = r["start"] - prev["end"]
+            if gap > TTL_GAP_SEC:
+                t["gaps_gt_300s"] += 1
+                t["spike_cache_write_after_gap"] += r["cw"]
+                if gap <= TTL_1H_SEC:
+                    t["gaps_300_3600s"] += 1
+                    t["spike_cache_write_300_3600s"] += r["cw"]
+                else:
+                    t["gaps_gt_3600s"] += 1
+        last[k] = r
+    return out
+
+
+def _claude_compactions(req_rows: list[dict[str, Any]], boundaries: list[int]) -> dict[Any, dict[str, int]]:
+    """Read calls in the 10 requests before vs after each compact_boundary line (attributed to the key of
+    the first request after the boundary)."""
+    out: dict[Any, dict[str, int]] = {}
+    for b in boundaries:
+        pos = next((i for i, r in enumerate(req_rows) if r["idx"] > b), None)
+        if pos is None:
+            continue
+        before = sum(1 for r in req_rows[max(0, pos - COMPACTION_WINDOW):pos] if r["read"])
+        after = sum(1 for r in req_rows[pos:pos + COMPACTION_WINDOW] if r["read"])
+        c = out.setdefault(req_rows[pos]["key"], {"boundaries": 0, "reads_before": 0, "reads_after": 0,
+                                                  "read_spike": 0})
+        c["boundaries"] += 1
+        c["reads_before"] += before
+        c["reads_after"] += after
+        c["read_spike"] += after - before
+    return out
 
 
 def parse_codex_rollout(path: Path) -> list[SessionRecord]:
@@ -744,10 +1134,20 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
     pending_tools: list[str] = []
+    pending_cids: list[str] = []
+    cids_by_key: dict[tuple[str, str], list[list[str]]] = {}
+    codex_cmd_fp: dict[str, Optional[str]] = {}
+    codex_res_fp: dict[str, Optional[str]] = {}
     call_id_to_label: dict[str, str] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
+    # [call_id, candidate, (model, day) key or None until the next token_count]; kept only when the call has
+    # an output that does not report a failure
+    rf_cands: list[list[Any]] = []
+    rf_pending: list[list[Any]] = []
+    call_ok: dict[str, bool] = {}
+    last_key: Optional[tuple[str, str]] = None
 
     try:
         with path.open("r", encoding="utf-8", errors="replace") as f:
@@ -783,8 +1183,30 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                         cid = str(payload.get("call_id") or payload.get("id") or "")
                         if cid:
                             call_id_to_label[cid] = lbl
+                            pending_cids.append(cid)
+                            codex_cmd_fp[cid] = _fingerprint(payload.get("arguments") or payload.get("input"))
+                    rf_cid = str(payload.get("call_id") or "")
+                    if rf_cid:
+                        raw_in = payload.get("input") if payload.get("type") == "custom_tool_call" else payload.get("arguments")
+                        if isinstance(raw_in, str) and raw_in.lstrip().startswith("{"):
+                            try:
+                                raw_in = json.loads(raw_in)
+                            except ValueError:
+                                pass
+                        for cand in _result_candidates_from_tool(payload.get("name"), raw_in, cwd):
+                            entry: list[Any] = [rf_cid, cand, None]
+                            rf_cands.append(entry)
+                            rf_pending.append(entry)
                 elif ev_type == "response_item" and payload.get("type") in ("function_call_output", "custom_tool_call_output"):
                     cid = str(payload.get("call_id") or "")
+                    if cid:
+                        out_val = payload.get("output")
+                        codex_res_fp[cid] = _result_fingerprint(out_val)
+                        out_txt = out_val if isinstance(out_val, str) else json.dumps(out_val)
+                        call_ok[cid] = (
+                            _classify_tool_outcome(payload, explicit_result_present=True) != "error"
+                            and not _CODEX_CALL_FAILED_RE.search(out_txt or "")
+                        )
                     lbl = call_id_to_label.get(cid) if cid else None
                     if cid and lbl:
                         outcome = _classify_tool_outcome(payload, explicit_result_present=True)
@@ -851,7 +1273,13 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
                     rec.buckets.visible_output += max(0, outp - reas)
                     rec.buckets.reasoning_output += reas
                     turns_by_key[key].append((rec.request_count, u_in + cwrite, cached, max(outp, reas), list(pending_tools)))
+                    cids_by_key.setdefault(key, []).append(list(pending_cids))
                     pending_tools.clear()
+                    pending_cids.clear()
+                    for entry in rf_pending:
+                        entry[2] = key
+                    rf_pending.clear()
+                    last_key = key
     except OSError:
         return []
 
@@ -870,7 +1298,13 @@ def parse_codex_rollout(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
+            turn_calls=[_turn_calls(ids, call_id_to_label, paired_outcomes, codex_cmd_fp, codex_res_fp)
+                        for ids in cids_by_key.get(key, [])],
         )
+    for call_id, cand, cand_key in rf_cands:
+        rec = grouped.get(cand_key or last_key)  # type: ignore[arg-type]
+        if rec is not None and call_ok.get(call_id):
+            _add_result_candidate(rec, cand)
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
         out_recs[-1].transcript_oids = transcript_oids
@@ -890,6 +1324,10 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
+    gem_id_to_label: dict[str, str] = {}
+    gem_cmd_fp: dict[str, Optional[str]] = {}
+    gem_res_fp: dict[str, Optional[str]] = {}
+    ids_by_key: dict[tuple[str, str], list[list[str]]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
 
@@ -937,11 +1375,18 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
         rec.buckets.visible_output += outp + tool
         rec.buckets.reasoning_output += thoughts
         t_labels: list[str] = []
+        t_ids: list[str] = []
         for tc_idx, tc in enumerate(m.get("toolCalls") or []):
             if isinstance(tc, dict):
                 lbl = _safe_tool_label(tc.get("name"), tc.get("args"))
                 if lbl and lbl not in t_labels:
                     t_labels.append(lbl)
+                if lbl:
+                    any_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
+                    gem_id_to_label[any_id] = lbl
+                    gem_cmd_fp[any_id] = _fingerprint(tc.get("args"))
+                    gem_res_fp[any_id] = _result_fingerprint(tc.get("result"))
+                    t_ids.append(any_id)
                 if lbl and ("status" in tc or "result" in tc):
                     tc_id = str(tc.get("id") or tc.get("callId") or f"msg-{rec.request_count}-tc-{tc_idx}")
                     outcome = _classify_tool_outcome(tc, explicit_result_present=True)
@@ -953,6 +1398,7 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
                             paired_outcomes[tc_id] = (lbl, outcome)
                         observed_results = len(paired_outcomes)
         turns_by_key[key].append((rec.request_count, u_in, cached, gen_out, t_labels))
+        ids_by_key.setdefault(key, []).append(t_ids)
 
     tool_errors: Counter[str] = Counter()
     tool_successes: Counter[str] = Counter()
@@ -969,6 +1415,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
             tool_errors=tool_errors,
             tool_successes=tool_successes,
             observed_results=observed_results,
+            turn_calls=[_turn_calls(ids, gem_id_to_label, paired_outcomes, gem_cmd_fp, gem_res_fp)
+                        for ids in ids_by_key.get(key, [])],
         )
     out_recs = list(grouped.values())
     if out_recs and transcript_oids:
@@ -982,8 +1430,11 @@ def _decode_file_uri(uri: str) -> Optional[str]:
     u = uri.strip()
     if u.startswith("file://"):
         parsed = urlparse(u)
-        return unquote(parsed.path).rstrip("/") or "/"
-    if u.startswith("/"):
+        path = unquote(parsed.path)
+        if len(path) >= 4 and path[0] == "/" and path[1].isalpha() and path[2] == ":" and path[3] == "/":
+            path = path[1:]  # file:///C:/x -> C:/x
+        return path.rstrip("/") or "/"
+    if looks_absolute(u):
         return u.rstrip("/") or "/"
     return None
 
@@ -992,57 +1443,60 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
     """Load Antigravity workspace_uris and parent-subagent hierarchy read-only."""
     if not db_path or not db_path.exists():
         return {}
-    home_str = str(Path.home()).rstrip("/")
+    home_key = path_key(str(Path.home()))  # Windows: a decoded `C:/<profile>` must equal `C:\<profile>`
+
+    def _is_home(p: Optional[str]) -> bool:
+        return bool(p) and path_key(p) == home_key
     raw_meta: dict[str, dict[str, Any]] = {}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-        rows = conn.execute(
-            "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, step_count, agent_name "
-            "FROM conversation_summaries"
-        ).fetchall()
-        for cid, ws_raw, parent_id, depth, steps, agent_name in rows:
-            ws_paths: list[str] = []
-            if ws_raw:
-                try:
-                    ws_arr = json.loads(ws_raw)
-                    if isinstance(ws_arr, list):
-                        for item in ws_arr:
-                            dec = _decode_file_uri(str(item))
-                            if dec:
-                                ws_paths.append(dec)
-                except ValueError:
-                    pass
-            non_home = [p for p in ws_paths if p != home_str]
-            picked_cwd = non_home[0] if non_home else (ws_paths[0] if ws_paths else None)
-            raw_meta[str(cid)] = {
-                "cwd": picked_cwd,
-                "parent_id": str(parent_id or ""),
-                "nesting_depth": int(depth or 0),
-                "step_count": int(steps or 0),
-                "agent_name": str(agent_name or ""),
-            }
-        try:
-            for cid, pid in conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall():
-                cid_s, pid_s = str(cid), str(pid or "")
-                if cid_s in raw_meta and not raw_meta[cid_s]["parent_id"] and pid_s:
-                    raw_meta[cid_s]["parent_id"] = pid_s
-                elif cid_s not in raw_meta and pid_s:
-                    raw_meta[cid_s] = {"cwd": None, "parent_id": pid_s, "nesting_depth": 1, "step_count": 0, "agent_name": ""}
-        except sqlite3.Error:
-            pass
-        conn.close()
-    except sqlite3.Error:
+        with _sqlite_snapshot(db_path) as conn:
+            rows = conn.execute(
+                "SELECT conversation_id, workspace_uris, parent_conversation_id, nesting_depth, step_count, "
+                "agent_name FROM conversation_summaries"
+            ).fetchall()
+            try:
+                parent_rows = conn.execute("SELECT conversation_id, parent_id FROM conversation_parents").fetchall()
+            except sqlite3.Error:
+                parent_rows = []
+    except (sqlite3.Error, OSError):
         return {}
+    for cid, ws_raw, parent_id, depth, steps, agent_name in rows:
+        ws_paths: list[str] = []
+        if ws_raw:
+            try:
+                ws_arr = json.loads(ws_raw)
+                if isinstance(ws_arr, list):
+                    for item in ws_arr:
+                        dec = _decode_file_uri(str(item))
+                        if dec:
+                            ws_paths.append(dec)
+            except ValueError:
+                pass
+        non_home = [p for p in ws_paths if not _is_home(p)]
+        picked_cwd = non_home[0] if non_home else (ws_paths[0] if ws_paths else None)
+        raw_meta[str(cid)] = {
+            "cwd": picked_cwd,
+            "parent_id": str(parent_id or ""),
+            "nesting_depth": int(depth or 0),
+            "step_count": int(steps or 0),
+            "agent_name": str(agent_name or ""),
+        }
+    for cid, pid in parent_rows:
+        cid_s, pid_s = str(cid), str(pid or "")
+        if cid_s in raw_meta and not raw_meta[cid_s]["parent_id"] and pid_s:
+            raw_meta[cid_s]["parent_id"] = pid_s
+        elif cid_s not in raw_meta and pid_s:
+            raw_meta[cid_s] = {"cwd": None, "parent_id": pid_s, "nesting_depth": 1, "step_count": 0, "agent_name": ""}
 
     # Inherit workspace path from parent conversations for subagents anchored at $HOME/empty
     for cid, meta in raw_meta.items():
-        if meta["cwd"] and meta["cwd"] != home_str:
+        if meta["cwd"] and not _is_home(meta["cwd"]):
             continue
         cur_pid = meta.get("parent_id") or ""
         hops = 0
         while cur_pid and cur_pid in raw_meta and hops < 8:
             pcwd = raw_meta[cur_pid].get("cwd")
-            if pcwd and pcwd != home_str:
+            if pcwd and not _is_home(pcwd):
                 meta["cwd"] = pcwd
                 break
             cur_pid = raw_meta[cur_pid].get("parent_id") or ""
@@ -1067,6 +1521,7 @@ def parse_antigravity_transcript(
     seen_tok_steps: set[tuple[Any, Any, int, int, int]] = set()
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    calls_by_key: dict[tuple[str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
@@ -1094,6 +1549,8 @@ def parse_antigravity_transcript(
                         continue
                     seen_tok_steps.add(step_sig)
                     mod = str(d.get("model") or "antigravity-ide")
+                    if is_placeholder_model(mod):
+                        mod = "antigravity-ide"
                     day, iso_ts, epoch_sec = _to_seoul_time(d.get("created_at") or first_ts)
                     key = (mod, day)
                     rec = grouped.get(key)
@@ -1121,12 +1578,17 @@ def parse_antigravity_transcript(
                     rec.buckets.cached_read += cr_t
                     rec.buckets.visible_output += out_t
                     t_labels: list[str] = []
+                    t_calls: list[tuple[str, str, Optional[str], str]] = []
                     for tc in d.get("tool_calls") or []:
                         if isinstance(tc, dict):
-                            lbl = _safe_tool_label(tc.get("name") or tc.get("tool_name"), tc.get("args") or tc.get("arguments"))
+                            tc_args = tc.get("args") or tc.get("arguments")
+                            lbl = _safe_tool_label(tc.get("name") or tc.get("tool_name"), tc_args)
                             if lbl:
                                 t_labels.append(lbl)
+                                # no paired results in this transcript: arguments only, outcome unknown
+                                t_calls.append((lbl, _fingerprint(tc_args) or "", None, "unknown"))
                     turns_by_key[key].append((rec.request_count, in_t, cr_t, out_t, t_labels))
+                    calls_by_key.setdefault(key, []).append(t_calls)
     except OSError:
         return []
 
@@ -1147,7 +1609,7 @@ def parse_antigravity_transcript(
 
     if grouped:
         for key, rec in grouped.items():
-            rec.forensics = _build_forensics(turns_by_key[key], rec)
+            rec.forensics = _build_forensics(turns_by_key[key], rec, turn_calls=calls_by_key.get(key, []))
         out_recs = list(grouped.values())
         if transcript_oids:
             out_recs[-1].transcript_oids = transcript_oids
@@ -1157,6 +1619,11 @@ def parse_antigravity_transcript(
     vol_path = full_path if full_path.exists() else path
     in_bytes = 0
     out_bytes = 0
+    # A token-less transcript used to be stamped as ONE record at its first line's time, so a conversation
+    # spanning several days landed wholly on its first day. Bytes are grouped by each step's own created_at
+    # day, with the latest step time per day: the same (day, latest step) anchor the token parsers use.
+    per_day: dict[str, list[Any]] = {}  # day -> [in_bytes, out_bytes, latest_epoch, iso_ts, lines]
+    cur_ts = first_ts
     try:
         with vol_path.open("r", encoding="utf-8", errors="replace") as vf:
             for line in vf:
@@ -1164,25 +1631,70 @@ def parse_antigravity_transcript(
                     d = json.loads(line)
                 except ValueError:
                     continue
+                if not isinstance(d, dict):
+                    continue
                 if first_ts is None:
                     first_ts = d.get("created_at")
+                if d.get("created_at"):
+                    cur_ts = d.get("created_at")
+                s_day, s_iso, s_ep = _to_seoul_time(cur_ts if cur_ts is not None else first_ts)
+                slot = per_day.setdefault(s_day, [0, 0, 0.0, s_iso, 0])
+                slot[4] += 1
+                if s_ep > slot[2]:
+                    slot[2], slot[3] = s_ep, s_iso
                 ev_type = d.get("type")
                 if ev_type in ("PLANNER_RESPONSE", "CHECKPOINT") or d.get("thinking") or d.get("tool_calls"):
                     for k in ("content", "thinking"):
                         val = d.get(k)
                         if isinstance(val, str) and val:
-                            out_bytes += len(val.encode("utf-8", errors="replace"))
+                            n = len(val.encode("utf-8", errors="replace"))
+                            out_bytes += n
+                            slot[1] += n
                     tc = d.get("tool_calls")
                     if tc:
-                        out_bytes += len(json.dumps(tc, ensure_ascii=False).encode("utf-8", errors="replace"))
+                        n = len(json.dumps(tc, ensure_ascii=False).encode("utf-8", errors="replace"))
+                        out_bytes += n
+                        slot[1] += n
                 else:
                     val = d.get("content")
                     if isinstance(val, str) and val:
-                        in_bytes += len(val.encode("utf-8", errors="replace"))
+                        n = len(val.encode("utf-8", errors="replace"))
+                        in_bytes += n
+                        slot[0] += n
     except OSError:
         pass
 
+    if len(per_day) > 1 and (in_bytes + out_bytes) > 0:
+        day_recs: list[SessionRecord] = []
+        for s_day in sorted(per_day):
+            d_in, d_out, d_ep, d_iso, d_lines = per_day[s_day]
+            if d_in + d_out == 0:
+                continue
+            day_recs.append(SessionRecord(
+                session_id=conv_id,
+                provider="antigravity",
+                model="antigravity-ide",
+                status="UNEXPOSED_LOCALLY",
+                bucket_fidelity="estimated_transcript",
+                day=s_day,
+                timestamp=d_iso,
+                epoch_sec=d_ep,
+                cwd=cwd,
+                is_sidechain=is_sidechain,
+                parent_session_id=parent_id,
+                request_count=d_lines,
+                estimated_input_tokens=max(1, d_in // 4) if d_in else 0,
+                estimated_output_tokens=max(1, d_out // 4) if d_out else 0,
+            ))
+        if day_recs:
+            day_recs[-1].transcript_oids = transcript_oids
+            return day_recs
+
     day, iso_ts, epoch_sec = _to_seoul_time(first_ts)
+    if len(per_day) == 1:
+        ((only_day, only_slot),) = per_day.items()
+        if only_slot[2] > 0:
+            day, iso_ts, epoch_sec = only_day, only_slot[3], only_slot[2]
     if (in_bytes + out_bytes) > 0:
         fidelity = "estimated_transcript"
         est_in = max(1, in_bytes // 4) if in_bytes else 0
@@ -1213,6 +1725,192 @@ def parse_antigravity_transcript(
     ]
 
 
+OPENCODE_STATUS_OUTCOME = {"completed": "success", "error": "error"}
+
+
+# Files beside a SQLite database whose content belongs to the database (a WAL, or a hot rollback journal).
+_SQLITE_SIDE_FILES = ("-wal", "-journal")
+_SNAPSHOT_ATTEMPTS = 5
+
+
+def _sqlite_source_state(p: Path) -> tuple[Any, ...]:
+    """What must not change while a snapshot is copied: the DB file's mtime and size, and each side file's
+    header (a WAL header changes when a checkpoint restarts the WAL; plain appends of new frames keep it)."""
+    st = p.stat()
+    sides: list[Optional[bytes]] = []
+    for suf in _SQLITE_SIDE_FILES:
+        sp = p.with_name(p.name + suf)
+        head: Optional[bytes] = None
+        if sp.exists():
+            try:
+                with sp.open("rb") as f:
+                    head = f.read(32)
+            except OSError:
+                head = None
+        sides.append(head)
+    return (st.st_mtime_ns, st.st_size, tuple(sides))
+
+
+@contextlib.contextmanager
+def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Read a SQLite store from a private copy, never in place.
+
+    Opening the store itself, even `mode=ro`, can make SQLite create a `-shm` beside it (a `-wal` with no `-shm`),
+    and `immutable=1` is blind to a WAL that appears after the check. So the DB and its `-wal` / `-journal` are
+    copied into a new private temp directory (mode 0700), and only the copy is opened (`PRAGMA query_only`). A copy
+    counts only when the DB file and the side-file headers are unchanged across it, so a checkpoint mid-copy is
+    retried; frames appended to the WAL during the copy are safe (SQLite ignores an incomplete trailing
+    transaction). Nothing is created or modified next to the store. The copy is deleted on exit."""
+    src = Path(db_path).resolve()
+    tmp = Path(tempfile.mkdtemp(prefix="tokenblame-sqlite-"))
+    try:
+        dst = tmp / src.name
+        for _ in range(_SNAPSHOT_ATTEMPTS):
+            for old in tmp.iterdir():
+                old.unlink()
+            before = _sqlite_source_state(src)
+            shutil.copyfile(src, dst)
+            for suf in _SQLITE_SIDE_FILES:
+                sp = src.with_name(src.name + suf)
+                if sp.exists():
+                    try:
+                        shutil.copyfile(sp, dst.with_name(dst.name + suf))
+                    except FileNotFoundError:
+                        pass
+            if _sqlite_source_state(src) == before:
+                break
+        else:
+            raise sqlite3.OperationalError("database kept changing while it was copied")
+        conn = sqlite3.connect(sqlite_uri(dst), uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        finally:
+            conn.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _opencode_tool_input(raw: Any) -> dict[str, Any]:
+    inp = dict(raw) if isinstance(raw, dict) else {}
+    if "file_path" not in inp:
+        for k in ("filePath", "path"):
+            if isinstance(inp.get(k), str):
+                inp["file_path"] = inp[k]
+                break
+    return inp
+
+
+def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
+    """Parse OpenCode's SQLite store (`session_v2` / `session_message` / `session_part`) read-only.
+
+    One record per (session, model, local day); one turn per assistant message. Token buckets come from the
+    message's `tokens` (`input` = uncached input, `cache.read`, `cache.write`, `output`, `reasoning`). Only model
+    ids, token counts, times, the session directory and privacy-safe tool labels/statuses are read; prompt,
+    reply, reasoning and tool-output text never are. An unrecognised schema gives []."""
+    sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    parts: dict[str, list[tuple[str, str, Any, Optional[str]]]] = {}
+    try:
+        with _sqlite_snapshot(db_path) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"session_v2", "session_message", "session_part"} <= tables:
+                return []
+            for sid, directory, parent in conn.execute("SELECT id, directory, parent_id FROM session_v2"):
+                sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
+            for mid, pdata in conn.execute(
+                "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
+            ):
+                try:
+                    pd = json.loads(pdata)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(pd, dict):
+                    continue
+                state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+                result = state.get("output") if "output" in state else state.get("content")
+                parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
+                                                       str(state.get("status") or ""), state.get("input"),
+                                                       _result_fingerprint(result)))
+            msgs = conn.execute(
+                "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
+                "ORDER BY session_id, seq, time_created"
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+
+    grouped: dict[tuple[str, str, str], SessionRecord] = {}
+    turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
+    outs_by_key: dict[tuple[str, str, str], list[list[tuple[str, str, Optional[str], str]]]] = {}
+    # Observed tool outcomes per session (a whole-store counter stamped one session's errors on every other)
+    errors: dict[str, Counter[str]] = {}
+    successes: dict[str, Counter[str]] = {}
+    for mid, sid, t_created, raw in msgs:
+        try:
+            d = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        model_obj = d.get("model") if isinstance(d.get("model"), dict) else {}
+        model = str(model_obj.get("id") or d.get("modelID") or "opencode-unknown")
+        tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else None
+        if tok is None:
+            continue
+        cache = tok.get("cache") if isinstance(tok.get("cache"), dict) else {}
+        ts = (d.get("time") or {}).get("created") if isinstance(d.get("time"), dict) else None
+        day, iso_ts, epoch_sec = _to_seoul_time(ts or t_created)
+        sid = str(sid)
+        cwd, parent = sessions.get(sid, (None, None))
+        key = (sid, model, day)
+        rec = grouped.get(key)
+        if rec is None:
+            rec = SessionRecord(session_id=sid, provider="opencode", model=model, status="MEASURED",
+                                bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                                cwd=cwd, is_sidechain=bool(parent), parent_session_id=parent)
+            grouped[key] = rec
+            turns_by_key[key] = []
+            outs_by_key[key] = []
+        if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
+            rec.epoch_sec = epoch_sec
+            rec.timestamp = iso_ts
+        rec.request_count += 1
+        u_in = int(tok.get("input") or 0)
+        c_rd = int(cache.get("read") or 0)
+        c_wr = int(cache.get("write") or 0)
+        outp = int(tok.get("output") or 0)
+        reas = int(tok.get("reasoning") or 0)
+        rec.buckets.uncached_input += u_in
+        rec.buckets.cache_write += c_wr
+        rec.buckets.cached_read += c_rd
+        rec.buckets.visible_output += outp
+        rec.buckets.reasoning_output += reas
+        labels: list[str] = []
+        t_calls: list[tuple[str, str, Optional[str], str]] = []
+        for name, status, inp, res_fp in parts.get(str(mid), []):
+            tool_in = _opencode_tool_input(inp)
+            lbl = _safe_tool_label(name, tool_in)
+            if not lbl:
+                continue
+            if lbl not in labels:
+                labels.append(lbl)
+            o = OPENCODE_STATUS_OUTCOME.get(status, "unknown")
+            t_calls.append((lbl, _fingerprint(inp) or "", res_fp, o))
+            if o == "error":
+                errors.setdefault(sid, Counter())[lbl] += 1
+            elif o == "success":
+                successes.setdefault(sid, Counter())[lbl] += 1
+                for cand in _result_candidates_from_tool(name, tool_in, cwd):
+                    _add_result_candidate(rec, cand)
+        turns_by_key[key].append((rec.request_count, u_in + c_wr, c_rd, outp + reas, labels))
+        outs_by_key[key].append(t_calls)
+    for key, rec in grouped.items():
+        s_err, s_ok = errors.get(key[0], Counter()), successes.get(key[0], Counter())
+        rec.forensics = _build_forensics(turns_by_key[key], rec, tool_errors=s_err, tool_successes=s_ok,
+                                         observed_results=sum(s_err.values()) + sum(s_ok.values()),
+                                         turn_calls=outs_by_key[key])
+    return list(grouped.values())
+
+
 def harvest_all(
     cache_db: Path,
     claude_root: Optional[Path] = None,
@@ -1221,18 +1919,34 @@ def harvest_all(
     agy_root: Optional[Path] = None,
     agy_db: Optional[Path] = None,
     use_default_roots: bool = True,
+    agy_cli_root: Optional[Path] = None,
+    agy_cli_db: Optional[Path] = None,
+    opencode_db: Optional[Path] = None,
 ) -> tuple[list[SessionRecord], dict[str, Any]]:
-    """Harvest local agent stores using retention-safe incremental archive."""
+    """Harvest local agent stores using retention-safe incremental archive.
+
+    Antigravity has two independent stores with disjoint conversation ids: the IDE
+    (`~/.gemini/antigravity/brain`) and the CLI (`~/.gemini/antigravity-cli/brain`). Both are read-only
+    (files opened for reading, SQLite in `mode=ro`). OpenCode (`~/.local/share/opencode/opencode.db`) is read
+    with a `file:...?mode=ro` URI on every build; it is never written or migrated."""
     if use_default_roots:
+        opencode_db = opencode_db or Path.home() / ".local" / "share" / "opencode" / "opencode.db"
         claude_root = claude_root or Path.home() / ".claude" / "projects"
         codex_root = codex_root or Path.home() / ".codex"
         gemini_root = gemini_root or Path.home() / ".gemini" / "tmp"
         agy_root = agy_root or Path.home() / ".gemini" / "antigravity" / "brain"
         agy_db = agy_db or Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
-    elif agy_root and agy_db is None:
-        cand_db = agy_root.parent / "conversation_summaries.db"
-        if cand_db.exists():
-            agy_db = cand_db
+        agy_cli_root = agy_cli_root or Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        agy_cli_db = agy_cli_db or Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    else:
+        if agy_root and agy_db is None:
+            cand_db = agy_root.parent / "conversation_summaries.db"
+            if cand_db.exists():
+                agy_db = cand_db
+        if agy_cli_root and agy_cli_db is None:
+            cand_db = agy_cli_root.parent / "conversation_summaries.db"
+            if cand_db.exists():
+                agy_cli_db = cand_db
 
     cache = IncrementalCache(cache_db)
     records: list[SessionRecord] = []
@@ -1242,6 +1956,7 @@ def harvest_all(
         "codex_sqlite_only": 0,
         "retained_purged_files": 0,
         "retained_purged_records": 0,
+        "opencode_sessions": 0,
     }
 
     def _collect(root_kind: str, files: list[Path], parser_fn) -> list[SessionRecord]:
@@ -1281,7 +1996,7 @@ def harvest_all(
         codex_db = codex_root / "state_5.sqlite"
         if codex_db.exists():
             try:
-                conn = sqlite3.connect(f"file:{codex_db}?mode=ro", uri=True)
+                conn = sqlite3.connect(sqlite_uri(codex_db, "mode=ro"), uri=True)
                 rows = conn.execute(
                     "SELECT id, model, tokens_used, created_at, cwd, git_sha, git_branch, git_origin_url FROM threads"
                 ).fetchall()
@@ -1315,12 +2030,19 @@ def harvest_all(
     if gemini_root and gemini_root.exists():
         _collect("gemini_cli", sorted(gemini_root.glob("*/chats/*.json")), parse_gemini_cli_chat)
 
-    if agy_root and agy_root.exists():
-        agy_meta = load_antigravity_summaries(agy_db)
+    if opencode_db and Path(opencode_db).is_file():
+        oc_recs = parse_opencode_db(Path(opencode_db))
+        stats["opencode_sessions"] = len({r.session_id for r in oc_recs})
+        records.extend(oc_recs)
+
+    for kind, a_root, a_db in (("antigravity", agy_root, agy_db), ("antigravity_cli", agy_cli_root, agy_cli_db)):
+        if not a_root or not a_root.exists():
+            continue
+        agy_meta = load_antigravity_summaries(a_db)
         agy_recs = _collect(
-            "antigravity",
-            sorted(agy_root.glob("*/.system_generated/logs/transcript.jsonl")),
-            lambda p: parse_antigravity_transcript(p, agy_meta),
+            kind,
+            sorted(a_root.glob("*/.system_generated/logs/transcript.jsonl")),
+            lambda p, _meta=agy_meta: parse_antigravity_transcript(p, _meta),
         )
         if agy_meta:
             for r in agy_recs:
