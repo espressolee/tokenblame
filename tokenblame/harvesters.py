@@ -17,7 +17,8 @@ from typing import Any, Iterator, Optional
 from urllib.parse import quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
-from tokenblame.fsutil import open_private_file
+from tokenblame.config import looks_absolute
+from tokenblame.fsutil import open_private_file, sqlite_uri
 from tokenblame.telemetry import detect_retry_loop
 from tokenblame.schema import SessionRecord, TokenBuckets, is_placeholder_model, resolve_local_tz
 
@@ -149,8 +150,8 @@ def deliverable_target(path: Any, cwd: Optional[str] = None) -> Optional[str]:
     p = path.strip()
     if p.startswith("~"):
         return None
-    if not p.startswith("/"):
-        if not cwd or not str(cwd).startswith("/"):
+    if not looks_absolute(p):
+        if not cwd or not looks_absolute(cwd):
             return None
         p = os.path.join(str(cwd), p)
     p = os.path.normpath(p)
@@ -1427,8 +1428,11 @@ def _decode_file_uri(uri: str) -> Optional[str]:
     u = uri.strip()
     if u.startswith("file://"):
         parsed = urlparse(u)
-        return unquote(parsed.path).rstrip("/") or "/"
-    if u.startswith("/"):
+        path = unquote(parsed.path)
+        if len(path) >= 4 and path[0] == "/" and path[1].isalpha() and path[2] == ":" and path[3] == "/":
+            path = path[1:]  # file:///C:/x -> C:/x
+        return path.rstrip("/") or "/"
+    if looks_absolute(u):
         return u.rstrip("/") or "/"
     return None
 
@@ -1772,7 +1776,7 @@ def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
                 break
         else:
             raise sqlite3.OperationalError("database kept changing while it was copied")
-        conn = sqlite3.connect(f"file:{quote(str(dst))}", uri=True)
+        conn = sqlite3.connect(sqlite_uri(dst), uri=True)
         try:
             conn.execute("PRAGMA query_only = ON")
             yield conn
@@ -1987,7 +1991,7 @@ def harvest_all(
         codex_db = codex_root / "state_5.sqlite"
         if codex_db.exists():
             try:
-                conn = sqlite3.connect(f"file:{codex_db}?mode=ro", uri=True)
+                conn = sqlite3.connect(sqlite_uri(codex_db, "mode=ro"), uri=True)
                 rows = conn.execute(
                     "SELECT id, model, tokens_used, created_at, cwd, git_sha, git_branch, git_origin_url FROM threads"
                 ).fetchall()

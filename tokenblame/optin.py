@@ -11,6 +11,7 @@ import shlex
 import sqlite3
 from typing import Any, Iterable, Optional
 
+from tokenblame.fsutil import sqlite_uri
 from tokenblame.harvesters import harvest_cache_path
 
 ENABLES = {
@@ -38,7 +39,7 @@ def _candidates(out_dir: Path) -> list[dict[str, Any]]:
     if not db.is_file():
         return []
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_uri(db, "mode=ro"), uri=True)
         try:
             rows = conn.execute("SELECT records_json FROM file_cache").fetchall()
         finally:

@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
-from typing import Optional
+from typing import Any, Optional
 
 # Generic scan directories under $HOME (documented in README).
 DEFAULT_SCAN_DIRS = ("projects", "code", "dev", "src", "work", "repos", "GitHub")
@@ -46,18 +46,26 @@ def path_patterns(name: str) -> list[str]:
     return out
 
 
+def looks_absolute(path: Any) -> bool:
+    """True for a POSIX absolute path, a Windows drive path (`C:\\x`, `C:/x`) or a UNC path. Pure string test."""
+    s = str(path or "")
+    if s.startswith("/") or s.startswith("\\\\"):
+        return True
+    return len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in "\\/"
+
+
 def matches_path_pattern(path: Optional[str], patterns: list[str], strictly_below: bool = False) -> bool:
     """True when `path` (or one of its ancestors) matches one of `patterns` (fnmatch; `*` may span `/`).
 
     With `strictly_below`, only proper ancestors count, so the matching directory itself is excluded.
     """
-    if not path or not patterns or not str(path).startswith("/"):
+    if not path or not patterns or not looks_absolute(path):
         return False
     p = Path(os.path.normpath(str(path)))
     cands = list(p.parents) if strictly_below else [p, *p.parents]
     for anc in cands:
         a = str(anc)
-        if a == "/":
+        if anc.parent == anc:  # filesystem root ("/" or "C:\\")
             break
         if any(fnmatch.fnmatchcase(a, pat) for pat in patterns):
             return True

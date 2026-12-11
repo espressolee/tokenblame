@@ -24,6 +24,7 @@ from tokenblame.config import (
 )
 from tokenblame.config import report_command as _config_report_command
 from tokenblame.config import scan_roots as _config_scan_roots
+from tokenblame.fsutil import sqlite_uri
 from tokenblame.gitenv import clean_git_env
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
@@ -122,7 +123,7 @@ def load_workspace_context(workspace_dir: Optional[Path]) -> dict[str, Any]:
     bw_db = workspace_dir / db_name if db_name else None
     if bw_db is not None and bw_db.exists():
         try:
-            conn = sqlite3.connect(f"file:{bw_db}?mode=ro", uri=True)
+            conn = sqlite3.connect(sqlite_uri(bw_db, "mode=ro"), uri=True)
             rows = conn.execute("SELECT task_id FROM bot_work").fetchall()
             conn.close()
             ctx["task_count"] = len(rows)
