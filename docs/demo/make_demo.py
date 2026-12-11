@@ -137,8 +137,34 @@ def _sessions(rng: random.Random, repo_map: dict, commits: list[dict]) -> tuple[
     return sessions, receipts
 
 
+_PINNED_ENV = ("TOKENBLAME_TZ", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+               "TOKENBLAME_DIR", "TOKENBLAME_SCAN_ROOTS")
+
+
 def build_demo_html() -> str:
-    os.environ["TOKENBLAME_TZ"] = "UTC"
+    """Build the page with a pinned environment, restored afterwards.
+
+    Survival runs read-only `git` children that drop `GIT_*` variables but still read the user's
+    `~/.gitconfig` (e.g. `diff.algorithm=histogram` changes the sampled-line count), so HOME and
+    the XDG dirs point at an empty temporary directory while the page is built.
+    """
+    saved = {k: os.environ.get(k) for k in _PINNED_ENV}
+    try:
+        with tempfile.TemporaryDirectory() as home:
+            os.environ.update({"HOME": home, "USERPROFILE": home, "XDG_CONFIG_HOME": str(Path(home) / "xdg-config"),
+                               "XDG_DATA_HOME": str(Path(home) / "xdg-data"), "TOKENBLAME_TZ": "UTC"})
+            os.environ.pop("TOKENBLAME_DIR", None)
+            os.environ.pop("TOKENBLAME_SCAN_ROOTS", None)
+            return _build_demo_html()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _build_demo_html() -> str:
     rng = random.Random(20261201)
     rates = {m: r for _p, m, r in MODELS if r is not None}
     with tempfile.TemporaryDirectory() as td:

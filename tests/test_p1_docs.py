@@ -3,6 +3,7 @@ shareable demo is reproducible, small, and carries no real path or model name.""
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -71,6 +72,31 @@ class TestSyntheticDemo(unittest.TestCase):
             fresh = (Path(td) / mod.OUT_NAME).read_bytes()
         self.assertEqual(fresh, self.DEMO.read_bytes(),
                          "docs/demo is stale: run `python docs/demo/make_demo.py` and commit the result")
+
+    def test_demo_ignores_ambient_git_config_and_env(self):
+        """CI run 48712319128: a user-level `diff.algorithm=histogram` changed the sampled-line count
+        (1441 vs 1439) because survival's git children read $HOME/.gitconfig. The demo must not."""
+        mod = self._builder()
+        keys = ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "TOKENBLAME_TZ")
+        saved = {k: os.environ.get(k) for k in keys}
+        try:
+            outputs = []
+            for body in ("", "[diff]\n\talgorithm = histogram\n[core]\n\tautocrlf = input\n"):
+                with tempfile.TemporaryDirectory() as home:
+                    (Path(home) / ".gitconfig").write_text(body, encoding="utf-8")
+                    os.environ["HOME"] = os.environ["USERPROFILE"] = home
+                    os.environ["XDG_CONFIG_HOME"] = str(Path(home) / "xdg")
+                    os.environ["TOKENBLAME_TZ"] = "America/Los_Angeles"
+                    outputs.append(mod.build_demo_html())
+                    self.assertEqual(os.environ["TOKENBLAME_TZ"], "America/Los_Angeles",
+                                     "build_demo_html must not leave its fixed timezone in the environment")
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(outputs[0], outputs[1], "demo output depends on the ambient git config")
 
     def test_readme_links_the_demo(self):
         self.assertIn("docs/demo/shareable-observatory.html", (ROOT / "README.md").read_text(encoding="utf-8"))
