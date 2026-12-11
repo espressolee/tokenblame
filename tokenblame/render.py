@@ -423,6 +423,57 @@ def _telemetry_section(tiers: dict[str, Any]) -> str:
     return head + tier1 + tier2 + "</div></section>"
 
 
+def _quota_section(q: Any) -> str:
+    """Opt-in Subscription Quota & Runway gauge panel (omitted cleanly when unconfigured)."""
+    if not isinstance(q, dict) or not q:
+        return ""
+    status = str(q.get("status") or "UNCALIBRATED")
+    runway_status = str(q.get("runway_status") or status)
+    badge_cls = "ok" if runway_status == "CLEARS_RESET" else ("warn" if status == "CALIBRATED" else "")
+    plan_txt = f' <span class="badge commit">{_esc(q["plan"])}</span>' if q.get("plan") else ""
+    used_pct = q.get("used_pct")
+    rem_pct = q.get("remaining_pct")
+    fill_w = max(0.0, min(100.0, float(used_pct))) if isinstance(used_pct, (int, float)) else 0.0
+    used_s = "UNMEASURED" if used_pct is None else f"{float(used_pct):.1f}%"
+    rem_s = "UNMEASURED" if rem_pct is None else f"{float(rem_pct):.1f}%"
+    est100_s = _cost_text(q.get("estimated_100pct_usd"))
+    rem_usd_s = _cost_text(q.get("remaining_api_equiv_usd"))
+    win_usd_s = _cost_text(q.get("window_api_equiv_usd"))
+    burn_v = q.get("burn_rate_24h_usd_per_hour")
+    burn_s = "UNMEASURED" if burn_v is None else f"${float(burn_v):,.2f}/hr"
+    proj = q.get("projected_exhaustion_at")
+    rh = q.get("runway_hours")
+    if proj == "CLEARS_RESET":
+        runway_s = f"CLEARS_RESET ({float(q.get('hours_to_reset') or 0.0):.1f}h to reset)"
+    elif proj:
+        runway_s = f"{float(rh):.1f}h ({proj})" if rh is not None else str(proj)
+    else:
+        runway_s = "UNCALIBRATED"
+    bk = q.get("window_buckets") or {}
+    return (
+        '<section class="panel" id="quota-runway">'
+        '<div class="panel-head">'
+        f'<div><h2>Subscription Quota &amp; Runway{plan_txt}</h2>'
+        f'<div class="sub">Window {_esc(q.get("window_start") or "-")} &rarr; {_esc(q.get("next_reset") or "-")} · '
+        f'Window API-equiv {_esc(win_usd_s)} ({int(q.get("window_sessions") or 0):,} sessions)</div></div>'
+        f'<span class="badge {badge_cls}">{_esc(runway_status)}</span>'
+        '</div>'
+        f'<div class="bar-wrap"><div class="bar-fill" style="width:{fill_w:.1f}%"></div>'
+        f'<span>{_esc(used_s)} used · {_esc(rem_s)} remaining</span></div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(est100_s, "calibrated 100% capacity")
+        + _tele_kpi(rem_usd_s, "remaining API-equiv")
+        + _tele_kpi(burn_s, "24h burn rate")
+        + _tele_kpi(runway_s, "projected runway")
+        + '</div>'
+        f'<p class="tele-note">4-bucket window tokens: in {_fmt_tok(int(bk.get("uncached_input") or 0))} · '
+        f'cw {_fmt_tok(int(bk.get("cache_write") or 0))} · cr {_fmt_tok(int(bk.get("cache_read") or 0))} · '
+        f'out {_fmt_tok(int(bk.get("generated_output") or 0))}. '
+        f'{_esc(q.get("lower_bound_note") or "")}</p>'
+        '</section>'
+    )
+
+
 def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[dict[str, Any]]:
     """Feed days within `feed_days` calendar days of the newest feed day (None or <= 0: all days)."""
     if not feed_days or feed_days <= 0 or not feed:
@@ -437,6 +488,7 @@ def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[d
 
 def render_observatory_html(
     ir: dict[str, Any], *, view_mode: str = "auto", feed_days: Optional[int] = DEFAULT_FEED_DAYS,
+    quota: Optional[dict[str, Any]] = None,
 ) -> str:
     """Render standalone offline Observatory HTML with strict CSP hash and adaptive public/workbench view.
 
@@ -875,6 +927,8 @@ def render_observatory_html(
     if not tiers:
         tiers = telemetry_tiers([s for fd in ir.get("feed", []) for s in fd.get("session_list", [])])
     telemetry_html = _telemetry_section(tiers)
+    quota_sec = _quota_section(quota if quota is not None else ir.get("quota"))
+    quota_html = f"\n\n  {quota_sec}" if quota_sec else ""
 
     right_panel_html = (
         '<div class="panel">'
@@ -1056,7 +1110,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     {right_panel_html}
   </section>
 
-  {telemetry_html}
+  {telemetry_html}{quota_html}
 
   <section class="panel controls">
     <div class="toolbar">

@@ -69,6 +69,10 @@ tokenblame open --shareable
 tokenblame summary --days 7
 tokenblame summary --days 30 --lane my-repo --json
 
+# Calibrate weekly subscription capacity & project runway (see docs/quota-calibration.md):
+tokenblame quota --reset-anchor "Sat 18:00 +08:00" --used-pct 42 --save
+tokenblame build --quota-file ~/.local/share/tokenblame/quota_calibration.json
+
 # Check environment, detected agent logs, timezone, and hook status:
 tokenblame doctor
 
@@ -81,6 +85,8 @@ tokenblame init --uninstall
 # Override local OS timezone when needed:
 tokenblame summary --days 7 --tz America/New_York
 ```
+
+For weekly subscription capacity calibration and runway projection (`tokenblame quota`), see [docs/quota-calibration.md](docs/quota-calibration.md).
 
 **Platform support:** macOS and Linux are the primary supported platforms. Windows support is currently experimental (`continue-on-error` in CI while remaining Windows path edge cases are tracked separately).
 
