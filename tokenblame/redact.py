@@ -238,5 +238,12 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
     for f in ((out.get("loop_inflation") or {}).get("retry_loop") or {}).get("top") or []:
         f["session_id"] = _hash_token("sess", str(f.get("session_id") or ""), eff_salt, 8)
         f["repo"] = map_repo(f.get("repo"))
+        # v2.4 windowed RETRY_LOOP: the tool label is allowlisted and the reason is rebuilt from safe parts
+        if "label" in f or "kind" in f:
+            lbl = (_public_tool_name(f.get("label")) or _CUSTOM_PUBLIC_NAME) if f.get("label") else None
+            f["label"] = lbl
+            cnt = int(f.get("count") or 0)
+            f["reason"] = (f"{cnt} consecutive {lbl} failures in window" if f.get("kind") == "consecutive_failures"
+                           else f"burst {lbl} x{cnt} in window, no success or edit" if lbl else None)
 
     return out

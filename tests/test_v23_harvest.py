@@ -215,7 +215,7 @@ class TestCacheAndRevision(unittest.TestCase):
         self.assertEqual(_cache_dict_to_record(d).result_candidates, [])
 
     def test_parser_revision_is_the_next_tokenblame_revision(self):
-        self.assertEqual(harvesters.PARSER_REVISION, "v2.3")
+        self.assertEqual(harvesters.PARSER_REVISION, "v2.4")
 
     def test_candidates_never_reach_the_ir_row(self):
         s = SessionRecord(session_id="c", provider="claude", model="m", status="MEASURED", bucket_fidelity="4_bucket",

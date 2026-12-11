@@ -40,8 +40,10 @@ CONTROL = "/home/dev/.agents/control-bot"
 
 
 def _trow(model, turns, early_fresh, early_cached, fresh, cached, attribution="REPO_EXPLORATION",
-          streak=1, repeat=1, epoch=0.0, early=True):
-    fx = {"turns": turns, "max_streak": streak, "max_repeat": repeat}
+          streak=1, repeat=1, epoch=0.0, early=True, fired=False):
+    fx = {"turns": turns, "max_streak": streak, "max_repeat": repeat,
+          "retry_window": {"fired": fired, "kind": "burst" if fired else None, "label": "Bash:pytest" if fired else None,
+                           "count": 9 if fired else 0, "reason": "burst Bash:pytest in 9/16 turns" if fired else None}}
     if early:
         fx["early_turns"] = {"n": min(2, turns), "fresh_input": early_fresh, "cached_read": early_cached}
     return {"session_id": f"{model}-{turns}-{fresh}", "model": model, "status": "MEASURED",
@@ -81,9 +83,11 @@ class TestTier2LoopInflation(unittest.TestCase):
     def test_cached_read_per_verified_outcome_and_retry_loop_flag(self):
         now = dt.datetime(2026, 12, 9, 12, tzinfo=dt.timezone.utc).timestamp()
         rows = [
-            _trow("opus", 25, 0, 0, 10, 1_000_000, attribution="VERIFIED_OUTCOME", streak=20, repeat=20, epoch=now - 3600),
-            _trow("opus", 25, 0, 0, 10, 3_000_000, streak=19, repeat=31, epoch=now - 3 * 86400),
-            _trow("opus", 25, 0, 0, 10, 2_000_000, attribution="VERIFIED_OUTCOME", streak=19, repeat=30, epoch=now),
+            _trow("opus", 25, 0, 0, 10, 1_000_000, attribution="VERIFIED_OUTCOME", streak=20, repeat=20, epoch=now - 3600,
+                  fired=True),
+            _trow("opus", 25, 0, 0, 10, 3_000_000, streak=19, repeat=31, epoch=now - 3 * 86400, fired=True),
+            # v2.4: whole-session size alone (x=300) is not a retry loop
+            _trow("opus", 25, 0, 0, 10, 2_000_000, attribution="VERIFIED_OUTCOME", streak=40, repeat=300, epoch=now),
         ]
         rows[0]["linked_oids"] = ["a" * 40]
         rows[2]["linked_oids"] = ["a" * 40, "b" * 40]
@@ -93,24 +97,26 @@ class TestTier2LoopInflation(unittest.TestCase):
         self.assertEqual(li["cached_read_per_verified_session"], 3_000_000)
         self.assertEqual(li["distinct_verified_outcomes"], 2)
         rl = li["retry_loop"]
-        self.assertEqual(rl["thresholds"], {"T_gt": 19, "x_gt": 30})
+        self.assertEqual(rl["thresholds"], {"window_turns": 16, "burst_min_turns": 8, "consecutive_failures_min": 5})
         self.assertEqual(rl["flagged_sessions"], 2)
         self.assertEqual(rl["live_24h_flagged"], 1)
-        self.assertEqual(sorted(f["reason"] for f in rl["top"]), ["T=20>19", "x=31>30"])
+        self.assertEqual({f["label"] for f in rl["top"]}, {"Bash:pytest"})
 
     def test_zero_verified_outcomes_names_denominator(self):
         li = loop_inflation([_trow("opus", 3, 0, 0, 1, 50)], now_epoch=0)
         self.assertIsNone(li["cached_read_per_verified_session"])
         self.assertIn("VERIFIED_OUTCOME", li["missing_denominator"])
 
-    def test_legacy_loop_labels_count_as_repeat_only(self):
+    def test_legacy_rows_are_not_evaluated(self):
+        # v2.4: rows parsed before the windowed detector carry whole-session counters only; they are counted,
+        # never flagged (the old x>30 rule flagged long healthy sessions).
         for label in ("RETRY_LOOP(Bash:grep x31)", "FAILURE_LOOP(Bash:pytest x31, err=9/12)",
                       "ITERATION_LOOP(Bash:pytest x31, ok=9/9)"):
             r = _trow("opus", 50, 0, 0, 1, 1)
-            r["forensics"] = {"loop_warning": label}
+            r["forensics"] = {"loop_warning": label, "max_repeat": 31}
             li = loop_inflation([r], now_epoch=0)
-            self.assertEqual(li["retry_loop"]["flagged_sessions"], 1, label)
-            self.assertEqual(li["retry_loop"]["legacy_loop_warning_basis"], 1, label)
+            self.assertEqual(li["retry_loop"]["flagged_sessions"], 0, label)
+            self.assertEqual(li["retry_loop"]["legacy_rows_not_evaluated"], 1, label)
 
 
 def _crow(model="claude-opus-5-5", cost=1.0, cwd="/home/dev/projects/demo", provider="claude", **fx):
@@ -265,6 +271,8 @@ class TestStoreAndSummary(unittest.TestCase):
             s.forensics = {"turns": 2, "early_turns": {"n": 2, "fresh_input": 1000, "cached_read": 3000},
                            "max_streak": 25, "max_repeat": 25, "top_spikes": [], "tool_counts": {},
                            "loop_warning": None,
+                           "retry_window": {"fired": True, "kind": "burst", "label": "mcp__acme__lookup",
+                                            "count": 9, "reason": "burst mcp__acme__lookup in 9/16 turns"},
                            "ttl": {"cache_write_total": 1000, "cache_write_5m": 1000, "cache_write_1h": 0,
                                    "spike_cache_write_after_gap": 200, "spike_cache_write_300_3600s": 200,
                                    "gaps_gt_300s": 1, "gaps_300_3600s": 1, "gaps_gt_3600s": 0}}
@@ -300,6 +308,8 @@ class TestStoreAndSummary(unittest.TestCase):
         top = sh["loop_inflation"]["retry_loop"]["top"][0]
         self.assertTrue(top["session_id"].startswith("sess-"))
         self.assertNotEqual(top["repo"], "demo")
+        self.assertEqual(top["label"], "mcp")  # a custom tool name never reaches the shareable report
+        self.assertNotIn("acme", json.dumps(sh["loop_inflation"]))
 
 
 if __name__ == "__main__":

@@ -106,13 +106,13 @@ class TestVersionMatchesParser(unittest.TestCase):
     def test_package_version_is_the_parser_revision(self):
         major_minor = ".".join(tokenblame.__version__.split(".")[:2])
         self.assertEqual(f"v{major_minor}", PARSER_REVISION)
-        self.assertEqual(tokenblame.__version__, "2.3.0")
+        self.assertEqual(tokenblame.__version__, "2.4.0")
         py = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.3.0"', py)
+        self.assertIn('version = "2.4.0"', py)
 
     def test_html_title_names_the_parser_version(self):
         ir = _ir([_repo_session("s-x", "claude-opus-5-5", 2_000)])
-        self.assertIn("<title>TokenBlame v2.3.0 ", render_observatory_html(ir))
+        self.assertIn("<title>TokenBlame v2.4.0 ", render_observatory_html(ir))
 
 
 # --------------------------------------------------------------------------- claim 3
