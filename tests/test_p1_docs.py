@@ -6,10 +6,13 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 CORE = {"TOKENBLAME_DIR", "TOKENBLAME_TZ", "TOKENBLAME_OPEN_COMMAND", "TOKENBLAME_SCAN_ROOTS"}
 
 
@@ -100,6 +103,28 @@ class TestSyntheticDemo(unittest.TestCase):
 
     def test_readme_links_the_demo(self):
         self.assertIn("docs/demo/shareable-observatory.html", (ROOT / "README.md").read_text(encoding="utf-8"))
+
+
+class TestWindowsExperimentalSupport(unittest.TestCase):
+    def test_ci_workflow_marks_only_windows_continue_on_error(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        m_os = re.search(r"^\s*os:\s*\[([^\]]+)\]", ci, re.M)
+        self.assertIsNotNone(m_os, "CI matrix os list missing")
+        os_legs = [item.strip().strip("'\"") for item in m_os.group(1).split(",")]
+        self.assertEqual(os_legs, ["ubuntu-latest", "macos-latest", "windows-latest"])
+        coe = re.findall(r"^\s*continue-on-error:\s*(.+?)\s*$", ci, re.M)
+        self.assertEqual(
+            coe,
+            ["${{ matrix.os == 'windows-latest' }}"],
+            "continue-on-error must apply solely to windows-latest while ubuntu-latest and macos-latest remain blocking",
+        )
+        self.assertNotIn("os.fchmod", ci)
+        self.assertRegex(ci, r"(?i)#.*windows.*experimental")
+
+    def test_readme_documents_macos_linux_primary_and_windows_experimental(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertRegex(readme, r"(?is)macOS\s+and\s+Linux\s+are\s+(?:the\s+)?primary\s+supported\s+platforms")
+        self.assertRegex(readme, r"(?is)Windows\s+support\s+is\s+(?:currently\s+)?experimental")
 
 
 if __name__ == "__main__":

@@ -82,6 +82,8 @@ tokenblame init --uninstall
 tokenblame summary --days 7 --tz America/New_York
 ```
 
+**Platform support:** macOS and Linux are the primary supported platforms. Windows support is currently experimental (`continue-on-error` in CI while remaining Windows path edge cases are tracked separately).
+
 By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `~/dev`, `~/src`, `~/work`, `~/repos`, and `~/GitHub` (plus repeatable `--scan-root /custom/dir`) and writes all local artifacts with `0600` permissions to:
 - **macOS:** `~/Library/Application Support/tokenblame/`
 - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/tokenblame/`
