@@ -14,7 +14,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from tokenblame import __version__
-from tokenblame.config import env_path
+from tokenblame.config import board_root, default_wb_root, env_path
 from tokenblame.harvesters import harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
@@ -57,6 +57,13 @@ DEFAULT_WL_ROOT = env_path("TOKENBLAME_WL_ROOT")
 DEFAULT_WB_ROOT = env_path("TOKENBLAME_WB_ROOT")
 DEFAULT_WORKSPACE_DIR = env_path("TOKENBLAME_WORKSPACE_DIR")
 DEFAULT_OUT_DIR = resolve_default_observatory_dir()
+
+
+def resolve_wb_root(explicit: Optional[Path]) -> Optional[Path]:
+    """Board root for the gate_dwell column: the given/explicit root (a `.../board/handoff` path is read as its
+    board root), else TOKENBLAME_WB_ROOT, else the built-in default board when it exists. Only an explicitly set
+    root also feeds handoffs into the build as outcomes; the default is used for gate_dwell alone."""
+    return board_root(explicit) or board_root(env_path("TOKENBLAME_WB_ROOT")) or default_wb_root()
 
 
 def nocheat_verdicts_for(out_dir: Path) -> list:
@@ -139,6 +146,7 @@ def _build_once(
     sessions, harvest_stats = harvest_all(cache_db=cache_db)
     commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
     episodes = load_episodes(wl_root if wl_root and wl_root.exists() else None)
+    wb_root = board_root(wb_root)  # explicit only: the built-in default board is read for gate_dwell alone
     handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
     workspace_ctx = load_workspace_context(workspace_dir if workspace_dir and workspace_dir.exists() else None)
     provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
@@ -351,7 +359,7 @@ def summary_command(
         payload.update(telemetry_tiers(window_rows))
         since = (dt.datetime.fromisoformat(cutoff_day).replace(tzinfo=resolve_local_tz()).timestamp()
                  if cutoff_day else None)
-        payload.update(column_report(window_rows, diff_map, all_commits, wb_root, since))
+        payload.update(column_report(window_rows, diff_map, all_commits, resolve_wb_root(wb_root), since))
     else:
         missing = "session rows (observatory.sqlite was built before v2.3; rebuild)"
         payload["prefix_health"] = {"status": "UNMEASURED", "missing_denominator": missing}

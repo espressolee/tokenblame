@@ -262,7 +262,7 @@ class SessionRecord:
     lane: Optional[str] = None
     repo_name: Optional[str] = None
     # VERIFIED_OUTCOME | SHA_META_OUTCOME | WINDOW_OUTCOME | RESULT_FILE_OUTCOME | PROTECTIVE_VERDICT
-    # | HIGH_BURN_NO_COMMIT | REPO_EXPLORATION | NON_GIT_WORKSPACE | UNEXPOSED
+    # | CONTROL_PLANE | HIGH_BURN_NO_COMMIT | REPO_EXPLORATION | NON_GIT_WORKSPACE | UNEXPOSED
     attribution: str = "UNATTRIBUTED"
     linked_oids: list[str] = field(default_factory=list)
     linked_episodes: list[str] = field(default_factory=list)

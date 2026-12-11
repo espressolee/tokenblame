@@ -281,6 +281,7 @@ def _attr_badge(attr: str) -> str:
         "NON_GIT_WORKSPACE": "",
         "HIGH_BURN_NO_COMMIT": "warn",
         "PROTECTIVE_VERDICT": "ok",
+        "CONTROL_PLANE": "commit",
     }
     return f'<span class="badge {cls_map.get(attr, "")}">{_esc(attr)}</span>'
 
@@ -404,10 +405,11 @@ def render_observatory_html(
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
         ("HIGH_BURN_NO_COMMIT", "High-Burn No-Commit", "warn", ">=25K out or >=$5 without linked commit or result file (triage queue, not waste label)"),
         ("PROTECTIVE_VERDICT", "Protective", "ok", "High-burn session on a configured protective or audit/review path (path-declared, not a verified citation)"),
+        ("CONTROL_PLANE", "Control-Plane / Orchestration", "commit", "Orchestrator or agent-config sessions with no commit or result file (path-declared; kept out of the high-burn queue)"),
         ("NON_GIT_WORKSPACE", "Non-Git Workspace", "", "Home, scratch, or non-repo directories"),
     ]
     # The two opt-in categories only appear when a configured setting put a session in them.
-    optional_cards = {"RESULT_FILE_OUTCOME", "PROTECTIVE_VERDICT"}
+    optional_cards = {"RESULT_FILE_OUTCOME", "PROTECTIVE_VERDICT", "CONTROL_PLANE"}
     attr_cards_html = []
     for key, title, cls, desc in attr_cards_meta:
         row = ab.get(key) or {"sessions": 0, "generated_output": 0, "output_share_pct": 0.0, "api_equiv_cost_usd": None}
@@ -429,7 +431,7 @@ def render_observatory_html(
         fast_tag = ' <span class="badge warn">fast</span>' if r.get("speed_tier") == "fast" else ""
         opt_counts = "".join(
             f' / {int(r.get(k) or 0)}{tag}'
-            for k, tag in (("result_file_sessions", "r"), ("protective_sessions", "p"))
+            for k, tag in (("result_file_sessions", "r"), ("protective_sessions", "p"), ("control_plane_sessions", "c"))
             if int(r.get(k) or 0)
         )
         model_rows_html.append(

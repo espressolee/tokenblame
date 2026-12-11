@@ -17,6 +17,7 @@ from tokenblame.config import (
     WORKSPACE_LANE,
     lane_labels,
     matches_path_pattern,
+    control_plane_paths,
     protective_paths,
     protective_tokens,
     result_roots,
@@ -1016,6 +1017,7 @@ def build_observatory_ir(
     eff_report_cmd = _config_report_command()
     eff_protect_paths = protective_paths()
     eff_protect_tokens = protective_tokens()
+    eff_control_plane = control_plane_paths()
 
     for s in sessions:
         linked_oids: set[str] = set()
@@ -1109,6 +1111,12 @@ def build_observatory_ir(
         result_attr = attribution_for_tier("RESULT_FILE")
         if linked_oids or linked_eps:
             s.attribution = linked_attr
+        elif not has_result and eff_control_plane and (
+                matches_path_pattern(s.cwd, eff_control_plane)
+                or matches_path_pattern(s.canonical_repo_root, eff_control_plane)):
+            # Orchestrator / agent-config spend with no outcome: its own bucket, never the HIGH_BURN_NO_COMMIT
+            # triage queue (a result file or a commit link still wins).
+            s.attribution = "CONTROL_PLANE"
         elif s.canonical_repo_root is None:
             s.attribution = result_attr if has_result else "NON_GIT_WORKSPACE"
         elif s.model != "codex-auto-review" and (s.buckets.generated_output >= 25_000 or scost >= 5.0):
@@ -1351,6 +1359,7 @@ def build_observatory_ir(
         for cat in (
             "VERIFIED_OUTCOME", "SHA_META_OUTCOME", "WINDOW_OUTCOME", "RESULT_FILE_OUTCOME",
             "REPO_EXPLORATION", "NON_GIT_WORKSPACE", "HIGH_BURN_NO_COMMIT", "PROTECTIVE_VERDICT",
+            "CONTROL_PLANE",
         )
     }
 
@@ -1449,6 +1458,7 @@ def build_observatory_ir(
                 "explore_sessions": 0,
                 "high_burn_sessions": 0,
                 "protective_sessions": 0,
+                "control_plane_sessions": 0,
                 "non_git_sessions": 0,
             }
         m_rec = by_model[m_key]
@@ -1470,6 +1480,8 @@ def build_observatory_ir(
             m_rec["high_burn_sessions"] += 1
         elif s.attribution == "PROTECTIVE_VERDICT":
             m_rec["protective_sessions"] += 1
+        elif s.attribution == "CONTROL_PLANE":
+            m_rec["control_plane_sessions"] += 1
         elif s.attribution == "NON_GIT_WORKSPACE":
             m_rec["non_git_sessions"] += 1
         else:
@@ -1519,6 +1531,7 @@ def build_observatory_ir(
             "explore_sessions": m["explore_sessions"],
             "high_burn_sessions": m["high_burn_sessions"],
             "protective_sessions": m["protective_sessions"],
+            "control_plane_sessions": m["control_plane_sessions"],
             "non_git_sessions": m["non_git_sessions"],
         })
     model_rows.sort(key=lambda r: (r["generated_output"], r["fresh_input"]), reverse=True)
@@ -1612,6 +1625,7 @@ def build_observatory_ir(
                 "result_file_sessions": 0,
                 "high_burn_sessions": 0,
                 "protective_sessions": 0,
+                "control_plane_sessions": 0,
                 "generated_output": 0,
                 "verified_cost_usd": 0.0,
                 "verified_has_cost": False,
@@ -1639,6 +1653,8 @@ def build_observatory_ir(
             rrec["result_file_sessions"] += 1
         elif s.attribution == "PROTECTIVE_VERDICT":
             rrec["protective_sessions"] += 1
+        elif s.attribution == "CONTROL_PLANE":
+            rrec["control_plane_sessions"] += 1
         elif s.attribution == "HIGH_BURN_NO_COMMIT":
             rrec["high_burn_sessions"] += 1
             if scost is not None:
@@ -1673,6 +1689,7 @@ def build_observatory_ir(
             "result_file_sessions": rrec["result_file_sessions"],
             "high_burn_sessions": rrec["high_burn_sessions"],
             "protective_sessions": rrec["protective_sessions"],
+            "control_plane_sessions": rrec["control_plane_sessions"],
             "commits": commits_per_repo_root.get(rroot, 0),
             "ai_commits": len(ai_oids_r),
             "ai_reverted": ai_rev_r,
