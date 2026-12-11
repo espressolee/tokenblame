@@ -49,6 +49,12 @@ from tokenblame.store import (
 from tokenblame.changes import changes_line, load_changes, record_build
 from tokenblame.columns import column_report, columns_headline
 from tokenblame.optin import optional_settings_lines
+from tokenblame.quota import (
+    calibrate_quota,
+    format_quota_table,
+    load_quota_file,
+    save_quota_file,
+)
 from tokenblame.telemetry import telemetry_markdown, telemetry_tiers
 
 # Optional integrations: unset (None) unless the matching TOKENBLAME_* variable is exported.
@@ -103,6 +109,40 @@ def pricing_file_report(
     }
 
 
+def _resolve_quota_opts(
+    quota_file: Optional[Path] = None,
+    quota_opts: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """Merge opt-in quota JSON file and explicit CLI/API overrides; returns None if neither given."""
+    opts = dict(quota_opts or {})
+    has_explicit = any(opts.get(k) is not None for k in ("reset_anchor", "used_pct", "usd_per_pct"))
+    if quota_file is None and not has_explicit:
+        return None
+    loaded = load_quota_file(quota_file) if quota_file else {}
+    reset_anchor = opts.get("reset_anchor") or loaded.get("reset_anchor")
+    if not reset_anchor:
+        raise ValueError("quota requires --reset-anchor (or a quota file containing reset_anchor)")
+    usd_per_pct = opts.get("usd_per_pct")
+    if usd_per_pct is None and loaded.get("usd_per_1pct") is not None and opts.get("used_pct") is None:
+        usd_per_pct = float(loaded["usd_per_1pct"])
+    elif usd_per_pct is None and loaded.get("usd_per_pct") is not None and opts.get("used_pct") is None:
+        usd_per_pct = float(loaded["usd_per_pct"])
+    used_pct = opts.get("used_pct")
+    if used_pct is None and usd_per_pct is None and loaded.get("used_pct") is not None:
+        used_pct = float(loaded["used_pct"])
+    filters = loaded.get("filters") if isinstance(loaded.get("filters"), dict) else {}
+    return {
+        "reset_anchor": str(reset_anchor),
+        "used_pct": used_pct,
+        "usd_per_pct": usd_per_pct,
+        "next_reset": opts.get("next_reset") or loaded.get("next_reset"),
+        "as_of": opts.get("as_of"),
+        "provider": opts.get("provider") if opts.get("provider") is not None else filters.get("provider"),
+        "model": opts.get("model") if opts.get("model") is not None else filters.get("model"),
+        "plan": opts.get("plan") if opts.get("plan") is not None else loaded.get("plan"),
+    }
+
+
 def build_command(
     gwl_dir: Optional[Path] = DEFAULT_GWL_CURRENT,
     wl_root: Optional[Path] = DEFAULT_WL_ROOT,
@@ -114,13 +154,16 @@ def build_command(
     view_mode: str = "auto",
     full_feed: bool = False,
     pricing_file: Optional[Path] = None,
+    quota_file: Optional[Path] = None,
+    quota_opts: Optional[dict[str, Any]] = None,
 ) -> dict:
     """Harvest, join and render. A `pricing_file` (no default) prices models for this build only;
     it raises ValueError before anything is written when the file is malformed."""
     rates = load_pricing_file(pricing_file) if pricing_file else None
+    resolved_quota = _resolve_quota_opts(quota_file=quota_file, quota_opts=quota_opts)
     with user_pricing(rates):
         result, sessions = _build_once(gwl_dir, wl_root, out_dir, wb_root, workspace_dir, shareable,
-                                       extra_scan_roots, view_mode, full_feed)
+                                       extra_scan_roots, view_mode, full_feed, quota_opts=resolved_quota)
     if rates is not None and pricing_file is not None:
         result["pricing_file"] = pricing_file_report(pricing_file, rates, sessions)
     return result
@@ -136,6 +179,7 @@ def _build_once(
     extra_scan_roots: list[Path] | None,
     view_mode: str,
     full_feed: bool,
+    quota_opts: Optional[dict[str, Any]] = None,
 ) -> tuple[dict, list[SessionRecord]]:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
@@ -164,6 +208,11 @@ def _build_once(
         discover_repos=True,
         nocheat_verdicts=nocheat_verdicts,
     )
+    if quota_opts is not None:
+        ir["quota"] = calibrate_quota(
+            [s.to_dict() for s in sessions],
+            **quota_opts,
+        )
     feed_days = None if full_feed else DEFAULT_FEED_DAYS
     html_out = render_observatory_html(ir, view_mode=view_mode, feed_days=feed_days)
 
@@ -694,6 +743,96 @@ def burn_alert_text_ko(p: dict, top: dict, defer_ack: bool) -> str:
     return "\n".join(lines)
 
 
+def _load_quota_rows(
+    out_dir: Path,
+    gwl_dir: Optional[Path],
+    wl_root: Optional[Path],
+    *,
+    no_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    db_path = out_dir / "observatory.sqlite"
+    ir_path = out_dir / "observatory-ir.json"
+    if db_path.is_file() and (not ir_path.is_file() or db_path.stat().st_mtime >= ir_path.stat().st_mtime):
+        rows = query_window_rows(db_path)
+        if rows is not None:
+            return rows
+    if ir_path.is_file():
+        ir = json.loads(ir_path.read_text(encoding="utf-8"))
+        return [s for fd in ir.get("feed", []) for s in fd.get("session_list", [])]
+    if no_refresh:
+        raise ValueError(f"no observatory-ir.json or observatory.sqlite in {out_dir}")
+    build_command(gwl_dir, wl_root, out_dir)
+    ir = json.loads(ir_path.read_text(encoding="utf-8"))
+    return [s for fd in ir.get("feed", []) for s in fd.get("session_list", [])]
+
+
+def quota_command(
+    out_dir: Path,
+    gwl_dir: Optional[Path],
+    wl_root: Optional[Path],
+    *,
+    reset_anchor: Optional[str] = None,
+    used_pct: Optional[float] = None,
+    usd_per_pct: Optional[float] = None,
+    next_reset: Optional[str] = None,
+    quota_file: Optional[Path] = None,
+    save: bool = False,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    plan: Optional[str] = None,
+    as_of: Optional[str] = None,
+    no_refresh: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Calibrate weekly subscription capacity and project runway to next reset."""
+    cal_path = quota_file or (out_dir / "quota_calibration.json")
+    stored: dict[str, Any] = {}
+    if quota_file is not None:
+        stored = load_quota_file(quota_file)
+    elif cal_path.is_file():
+        stored = load_quota_file(cal_path)
+
+    eff_anchor = reset_anchor or stored.get("reset_anchor")
+    if not eff_anchor:
+        print("tokenblame quota: --reset-anchor is required (no saved quota_calibration.json found)", file=sys.stderr)
+        return 2
+
+    eff_usd_per_pct = usd_per_pct
+    if eff_usd_per_pct is None and used_pct is None:
+        if stored.get("usd_per_1pct") is not None:
+            eff_usd_per_pct = float(stored["usd_per_1pct"])
+        elif stored.get("usd_per_pct") is not None:
+            eff_usd_per_pct = float(stored["usd_per_pct"])
+
+    filters = stored.get("filters") if isinstance(stored.get("filters"), dict) else {}
+    eff_provider = provider if provider is not None else filters.get("provider")
+    eff_model = model if model is not None else filters.get("model")
+    eff_plan = plan if plan is not None else stored.get("plan")
+    eff_next = next_reset or (stored.get("next_reset") if reset_anchor is None else None)
+
+    try:
+        rows = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=no_refresh)
+        payload = calibrate_quota(
+            rows,
+            reset_anchor=str(eff_anchor),
+            used_pct=used_pct,
+            usd_per_pct=eff_usd_per_pct,
+            next_reset=eff_next,
+            as_of=as_of,
+            provider=eff_provider,
+            model=eff_model,
+            plan=eff_plan,
+        )
+    except ValueError as exc:
+        print(f"tokenblame quota: {exc}", file=sys.stderr)
+        return 2
+
+    if save:
+        save_quota_file(out_dir / "quota_calibration.json", payload)
+    print(json.dumps(payload, indent=2) if as_json else format_quota_table(payload))
+    return 0
+
+
 def record_hook_command(
     provider: str,
     spool_file: Path,
@@ -733,6 +872,16 @@ def main(argv=None) -> int:
                         '"cache_read", "output"}}}; overrides or adds to the built-in card (no default file)')
     b.add_argument("--full-feed", action="store_true",
                    help=f"List every day in the HTML day feed (default: last {DEFAULT_FEED_DAYS} days; IR/SQLite keep all)")
+    b.add_argument("--quota-file", type=Path, default=None, metavar="JSON",
+                   help="Opt-in quota calibration JSON for rendering the dashboard fuel/runway card")
+    b.add_argument("--reset-anchor", type=str, default=None,
+                   help="Opt-in reset anchor (ISO-8601 or 'Sat 18:00 +08:00') to render dashboard quota card")
+    b.add_argument("--used-pct", type=float, default=None, help="Current used quota percentage (0..100) for dashboard card")
+    b.add_argument("--usd-per-pct", type=float, default=None, help="Calibrated API-equiv USD per 1%% quota for dashboard card")
+    b.add_argument("--next-reset", type=str, default=None, help="Optional next reset timestamp for dashboard card")
+    b.add_argument("--quota-provider", type=str, default=None, help="Optional provider filter for dashboard quota card")
+    b.add_argument("--quota-model", type=str, default=None, help="Optional model filter for dashboard quota card")
+    b.add_argument("--quota-plan", type=str, default=None, help="Optional plan label for dashboard quota card")
 
     s = sub.add_parser("summary", help="Print sub-10ms summary from observatory.sqlite / observatory-ir.json")
     s.add_argument("--days", type=int, default=None, help="Limit summary to last N days")
@@ -790,6 +939,27 @@ def main(argv=None) -> int:
     doc.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
     doc.add_argument("--json", action="store_true", dest="as_json")
 
+    q = sub.add_parser("quota", help="Calibrate subscription 100%% capacity from 4-bucket telemetry and project runway")
+    q.add_argument("--reset-anchor", type=str, default=None,
+                   help="Window reset timestamp (ISO-8601 or weekday+HH:MM+offset like 'Sat 18:00 +08:00')")
+    q.add_argument("--next-reset", type=str, default=None,
+                   help="Optional next reset timestamp (defaults to 7 days after --reset-anchor)")
+    q.add_argument("--used-pct", type=float, default=None, help="Reported used subscription quota percentage (0..100)")
+    q.add_argument("--usd-per-pct", type=float, default=None, help="Stored/known API-equivalent USD per 1%% quota (>0)")
+    q.add_argument("--quota-file", type=Path, default=None, metavar="JSON",
+                   help="Load saved calibration JSON (defaults to <out-dir>/quota_calibration.json if present)")
+    q.add_argument("--save", action="store_true", help="Save calibration result to <out-dir>/quota_calibration.json (0600)")
+    q.add_argument("--provider", type=str, default=None, help="Filter sessions by provider (e.g. claude, codex)")
+    q.add_argument("--model", type=str, default=None, help="Filter sessions by model substring")
+    q.add_argument("--plan", type=str, default=None, help="Optional subscription plan label (e.g. 'Claude Max')")
+    q.add_argument("--as-of", type=str, default=None, help="Reference ISO-8601 timestamp (default: now)")
+    q.add_argument("--no-refresh", action="store_true", help="Do not run build if observatory data is missing")
+    q.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    q.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    q.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    q.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
+    q.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
+
     args = parser.parse_args(argv)
     tz_override = getattr(args, "tz", None)
     if tz_override:
@@ -805,6 +975,15 @@ def main(argv=None) -> int:
         summary_command(DEFAULT_OUT_DIR, DEFAULT_GWL_CURRENT, DEFAULT_WL_ROOT, days=30)
         return 0
     if args.cmd == "build":
+        q_opts = {
+            "reset_anchor": args.reset_anchor,
+            "used_pct": args.used_pct,
+            "usd_per_pct": args.usd_per_pct,
+            "next_reset": args.next_reset,
+            "provider": args.quota_provider,
+            "model": args.quota_model,
+            "plan": args.quota_plan,
+        }
         try:
             res = build_command(
                 args.gwl_dir,
@@ -817,9 +996,11 @@ def main(argv=None) -> int:
                 view_mode=args.view,
                 full_feed=args.full_feed,
                 pricing_file=args.pricing_file,
+                quota_file=args.quota_file,
+                quota_opts=q_opts if any(v is not None for v in q_opts.values()) else None,
             )
         except ValueError as exc:
-            if args.pricing_file is None:
+            if args.pricing_file is None and args.quota_file is None and args.reset_anchor is None and args.used_pct is None and args.usd_per_pct is None:
                 raise
             print(f"tokenblame: {exc}", file=sys.stderr)
             return 2
@@ -912,6 +1093,24 @@ def main(argv=None) -> int:
             if rep.get("optional_settings"):
                 print("\n".join(optional_settings_lines(rep["optional_settings"])))
         return 0 if rep["status"] == "OK" else 1
+    if args.cmd == "quota":
+        return quota_command(
+            args.out_dir,
+            args.gwl_dir,
+            args.wl_root,
+            reset_anchor=args.reset_anchor,
+            used_pct=args.used_pct,
+            usd_per_pct=args.usd_per_pct,
+            next_reset=args.next_reset,
+            quota_file=args.quota_file,
+            save=args.save,
+            provider=args.provider,
+            model=args.model,
+            plan=args.plan,
+            as_of=args.as_of,
+            no_refresh=args.no_refresh,
+            as_json=args.as_json,
+        )
     return 2
 
 
