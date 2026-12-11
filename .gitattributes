@@ -1,0 +1,6 @@
+# Checked-in text is LF on every OS: the committed demo page is compared byte-for-byte with a regenerated one,
+# and a Windows checkout with core.autocrlf=true would otherwise turn it into CRLF.
+* text=auto eol=lf
+*.html text eol=lf
+*.png binary
+*.gif binary

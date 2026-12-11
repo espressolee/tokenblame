@@ -6,16 +6,44 @@ import datetime as dt
 import os
 import re
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
+import sys
+import zoneinfo
 
 SCHEMA_VERSION = "gwl-token-ledger/2.0"
 
+_TZ_NOTE_SHOWN = False
+
+
+def _tz_database_missing() -> bool:
+    """True when the platform has no IANA tz database at all (e.g. Windows without tzdata)."""
+    try:
+        zoneinfo.ZoneInfo("Etc/UTC")
+    except Exception:
+        return True
+    return False
+
 
 def resolve_local_tz(tz_name: str | None = None) -> dt.tzinfo:
-    """Resolve effective timezone: explicit arg > TOKENBLAME_TZ env > OS local tz > UTC."""
+    """Resolve effective timezone: explicit arg > TOKENBLAME_TZ env > OS local tz > UTC.
+
+    Zero runtime dependencies: UTC never needs a tz database, and when the platform has none
+    (Windows without the optional tzdata package) a named zone falls back to the OS local
+    offset with a one-line stderr note instead of failing. A genuinely invalid name still raises.
+    """
+    global _TZ_NOTE_SHOWN
     chosen = (tz_name or os.environ.get("TOKENBLAME_TZ") or "").strip()
     if chosen:
-        return ZoneInfo(chosen)
+        if chosen.upper() in ("UTC", "ETC/UTC", "Z"):
+            return dt.timezone.utc
+        try:
+            return zoneinfo.ZoneInfo(chosen)
+        except Exception:
+            if not _tz_database_missing():
+                raise
+            if not _TZ_NOTE_SHOWN:
+                _TZ_NOTE_SHOWN = True
+                print(f"tokenblame: no IANA tz database (install 'tzdata' to use {chosen!r}); "
+                      "using the OS local offset", file=sys.stderr)
     local_tz = dt.datetime.now().astimezone().tzinfo
     return local_tz if local_tz is not None else dt.timezone.utc
 

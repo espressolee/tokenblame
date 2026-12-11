@@ -62,10 +62,13 @@ class SurvivalIgnoresUserDiffConfig(unittest.TestCase):
             _git(repo, env, "init", "-q")
             _git(repo, env, "config", "user.email", "t@example.com")
             _git(repo, env, "config", "user.name", "t")
-            (repo / "f.c").write_text(a, encoding="utf-8")
+            # Windows: Git for Windows ships a system-level core.autocrlf=true, and text-mode write_text
+            # would turn "\n" into "\r\n". Pin both so the fixture is byte-identical on every OS.
+            _git(repo, env, "config", "core.autocrlf", "false")
+            (repo / "f.c").write_bytes(a.encode("utf-8"))
             _git(repo, env, "add", ".")
             _git(repo, env, "commit", "-qm", "one")
-            (repo / "f.c").write_text(b, encoding="utf-8")
+            (repo / "f.c").write_bytes(b.encode("utf-8"))
             _git(repo, env, "add", ".")
             _git(repo, env, "commit", "-qm", "two")
             oid = _git(repo, env, "rev-parse", "HEAD").strip()

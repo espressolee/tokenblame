@@ -11,7 +11,6 @@ import re
 import sqlite3
 import subprocess
 from typing import Any, Optional
-from zoneinfo import ZoneInfo
 
 from tokenblame.config import (
     WORKSPACE_LANE,

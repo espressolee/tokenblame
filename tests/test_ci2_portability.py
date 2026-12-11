@@ -14,14 +14,22 @@ from tokenblame import fsutil
 class FchmodMissing(unittest.TestCase):
     def test_private_helpers_work_without_fchmod(self):
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(os, "fchmod", create=True):
-                del os.fchmod  # mock.patch restores it afterwards
+            # Manual save/restore: on Windows os.fchmod never exists, and mock.patch.object(create=True)
+            # then fails on exit trying to delete the attribute this test already removed.
+            had = hasattr(os, "fchmod")
+            saved = getattr(os, "fchmod", None)
+            if had:
+                del os.fchmod
+            try:
                 self.assertFalse(hasattr(os, "fchmod"))
                 d = Path(td) / "sub"
                 fsutil.ensure_private_dir(d)
                 fd = fsutil.open_private_file(d / "f.txt")
                 os.close(fd)
                 self.assertTrue((d / "f.txt").is_file())
+            finally:
+                if had:
+                    os.fchmod = saved
 
 
 class SqliteUri(unittest.TestCase):

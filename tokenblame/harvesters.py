@@ -15,14 +15,12 @@ import sqlite3
 import tempfile
 from typing import Any, Iterator, Optional
 from urllib.parse import quote, unquote, urlparse
-from zoneinfo import ZoneInfo
 
 from tokenblame.config import looks_absolute
 from tokenblame.fsutil import open_private_file, sqlite_uri
 from tokenblame.telemetry import detect_retry_loop
 from tokenblame.schema import SessionRecord, TokenBuckets, is_placeholder_model, resolve_local_tz
 
-SEOUL_TZ = ZoneInfo("Asia/Seoul")
 CACHE_SCHEMA_VERSION = 2
 # v2.3: new parsed fields (result_candidates, forensics turns/early_turns/max_streak/max_repeat, Claude
 # thinking/ttl/compactions, thinking char fallback, Antigravity per-step-day split); v2.2 rows must re-parse.
