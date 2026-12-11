@@ -14,7 +14,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from tokenblame import __version__
-from tokenblame.config import board_root, default_wb_root, env_path
+from tokenblame.config import board_root, env_path, wb_root as env_wb_root
 from tokenblame.harvesters import harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
@@ -54,16 +54,14 @@ from tokenblame.telemetry import telemetry_markdown, telemetry_tiers
 # Optional integrations: unset (None) unless the matching TOKENBLAME_* variable is exported.
 DEFAULT_GWL_CURRENT = env_path("TOKENBLAME_GWL_DIR")
 DEFAULT_WL_ROOT = env_path("TOKENBLAME_WL_ROOT")
-DEFAULT_WB_ROOT = env_path("TOKENBLAME_WB_ROOT")
 DEFAULT_WORKSPACE_DIR = env_path("TOKENBLAME_WORKSPACE_DIR")
 DEFAULT_OUT_DIR = resolve_default_observatory_dir()
 
 
 def resolve_wb_root(explicit: Optional[Path]) -> Optional[Path]:
-    """Board root for the gate_dwell column: the given/explicit root (a `.../board/handoff` path is read as its
-    board root), else TOKENBLAME_WB_ROOT, else the built-in default board when it exists. Only an explicitly set
-    root also feeds handoffs into the build as outcomes; the default is used for gate_dwell alone."""
-    return board_root(explicit) or board_root(env_path("TOKENBLAME_WB_ROOT")) or default_wb_root()
+    """Handoff board root: the given root (a `.../board/handoff` path is read as its board root), else
+    TOKENBLAME_WB_ROOT read now, not at import (`none` or unset -> None). There is no built-in default board."""
+    return board_root(explicit) if explicit is not None else env_wb_root()
 
 
 def nocheat_verdicts_for(out_dir: Path) -> list:
@@ -109,7 +107,7 @@ def build_command(
     gwl_dir: Optional[Path] = DEFAULT_GWL_CURRENT,
     wl_root: Optional[Path] = DEFAULT_WL_ROOT,
     out_dir: Path = DEFAULT_OUT_DIR,
-    wb_root: Optional[Path] = DEFAULT_WB_ROOT,
+    wb_root: Optional[Path] = None,
     workspace_dir: Optional[Path] = DEFAULT_WORKSPACE_DIR,
     shareable: bool = False,
     extra_scan_roots: list[Path] | None = None,
@@ -146,7 +144,7 @@ def _build_once(
     sessions, harvest_stats = harvest_all(cache_db=cache_db)
     commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
     episodes = load_episodes(wl_root if wl_root and wl_root.exists() else None)
-    wb_root = board_root(wb_root)  # explicit only: the built-in default board is read for gate_dwell alone
+    wb_root = resolve_wb_root(wb_root)
     handoffs = load_wb_handoffs(wb_root if wb_root and wb_root.exists() else None)
     workspace_ctx = load_workspace_context(workspace_dir if workspace_dir and workspace_dir.exists() else None)
     provenance_records = load_commit_provenance(out_dir / "commit_provenance.jsonl")
@@ -224,7 +222,7 @@ def summary_command(
     lane: str | None = None,
     model_filter: str | None = None,
     as_json: bool = False,
-    wb_root: Optional[Path] = DEFAULT_WB_ROOT,
+    wb_root: Optional[Path] = None,
 ) -> dict:
     cutoff_day = None
     ir: Optional[dict] = None
@@ -712,7 +710,7 @@ def main(argv=None) -> int:
     b = sub.add_parser("build", help="Harvest local agent logs, join Git survival, and build offline HTML dashboard")
     b.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
     b.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
-    b.add_argument("--wb-root", type=Path, default=DEFAULT_WB_ROOT, help=argparse.SUPPRESS)
+    b.add_argument("--wb-root", type=Path, default=None, help=argparse.SUPPRESS)
     b.add_argument("--workspace-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
     b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")

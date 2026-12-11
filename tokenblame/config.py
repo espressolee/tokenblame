@@ -1,5 +1,4 @@
-"""Optional, environment-driven settings. Every integration is OFF unless its variable is set, except the three
-built-in fallbacks below (control plane, result roots, handoff board), which apply only when their directory exists."""
+"""Optional, environment-driven settings. Every integration is OFF unless its variable is set."""
 from __future__ import annotations
 
 import fnmatch
@@ -65,40 +64,12 @@ def matches_path_pattern(path: Optional[str], patterns: list[str], strictly_belo
     return False
 
 
-# Built-in fallbacks (v2.4), used only while the matching variable is unset and the directory exists. Each is a
-# tuple of path parts below $HOME. A set variable always wins; `none` turns the fallback off.
-DEFAULT_CONTROL_PLANE_PARTS = (".orca", "bots")  # each bot directory below it is control plane
-DEFAULT_RESULT_ROOT_PARTS = ("lanes", "results-*")
-DEFAULT_WB_HANDOFF_PARTS = ("projects", "research-workbench", "board", "handoff")
+# The value `none` (any case) turns a setting off, the same as leaving it unset; it is never read as a path.
 _OFF = "none"
-
-
-def _home() -> Path:
-    return Path(os.path.expanduser("~"))
 
 
 def _env_off(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() == _OFF
-
-
-def default_control_plane_paths() -> list[str]:
-    """Each directory below `~/<DEFAULT_CONTROL_PLANE_PARTS>` when that directory exists, else []."""
-    base = _home().joinpath(*DEFAULT_CONTROL_PLANE_PARTS)
-    return [str(base / "*")] if base.is_dir() else []
-
-
-def default_result_roots() -> list[str]:
-    """`~/lanes/results-*` when at least one such directory exists, else []."""
-    pat = _home().joinpath(*DEFAULT_RESULT_ROOT_PARTS)
-    return [str(pat)] if any(p.is_dir() for p in pat.parent.glob(pat.name)) else []
-
-
-def default_wb_root() -> Optional[Path]:
-    """The board root of `~/<DEFAULT_WB_HANDOFF_PARTS>` when that handoff directory exists, else None."""
-    if _env_off("TOKENBLAME_WB_ROOT"):
-        return None
-    hdir = _home().joinpath(*DEFAULT_WB_HANDOFF_PARTS)
-    return hdir.parent.parent if hdir.is_dir() else None
 
 
 def board_root(path: Optional[Path]) -> Optional[Path]:
@@ -109,7 +80,15 @@ def board_root(path: Optional[Path]) -> Optional[Path]:
     return p.parent.parent if p.name == "handoff" and p.parent.name == "board" else p
 
 
-# Opt-in settings. Each is read at call time, so a change applies to the next build.
+# Opt-in settings with no default value. Each is read at call time, so a change applies to the next build.
+def wb_root() -> Optional[Path]:
+    """`TOKENBLAME_WB_ROOT`: the handoff board root (its `board/handoff` directory may be given instead);
+    None when unset or `none`."""
+    if _env_off("TOKENBLAME_WB_ROOT"):
+        return None
+    return board_root(env_path("TOKENBLAME_WB_ROOT"))
+
+
 def protective_paths() -> list[str]:
     """`TOKENBLAME_PROTECTIVE_PATHS`: high-burn sessions under these paths are PROTECTIVE_VERDICT."""
     return path_patterns("TOKENBLAME_PROTECTIVE_PATHS")
@@ -122,18 +101,18 @@ def protective_tokens() -> list[str]:
 
 def control_plane_paths() -> list[str]:
     """`TOKENBLAME_CONTROL_PLANE_PATHS`: sessions under these paths count as control-plane spend (the
-    CONTROL_PLANE bucket); unset -> `default_control_plane_paths()`."""
+    CONTROL_PLANE bucket); [] when unset or `none`."""
     if _env_off("TOKENBLAME_CONTROL_PLANE_PATHS"):
         return []
-    return path_patterns("TOKENBLAME_CONTROL_PLANE_PATHS") or default_control_plane_paths()
+    return path_patterns("TOKENBLAME_CONTROL_PLANE_PATHS")
 
 
 def result_roots() -> list[str]:
     """`TOKENBLAME_RESULT_ROOTS`: directories (patterns) whose deliverable files count as linked work;
-    unset -> `default_result_roots()`."""
+    [] when unset or `none`."""
     if _env_off("TOKENBLAME_RESULT_ROOTS"):
         return []
-    return path_patterns("TOKENBLAME_RESULT_ROOTS") or default_result_roots()
+    return path_patterns("TOKENBLAME_RESULT_ROOTS")
 
 
 def report_command() -> list[str]:

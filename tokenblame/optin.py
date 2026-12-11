@@ -11,11 +11,7 @@ import shlex
 import sqlite3
 from typing import Any, Iterable, Optional
 
-from tokenblame.config import default_control_plane_paths, default_result_roots
 from tokenblame.harvesters import harvest_cache_path
-
-_FALLBACKS = {"TOKENBLAME_RESULT_ROOTS": default_result_roots,
-              "TOKENBLAME_CONTROL_PLANE_PATHS": default_control_plane_paths}
 
 ENABLES = {
     "TOKENBLAME_RESULT_ROOTS": "RESULT_FILE_OUTCOME: a session with no commit link that wrote a report "
@@ -147,12 +143,7 @@ def optional_settings(out_dir: Path) -> dict[str, dict[str, Any]]:
     for name in ENABLES:
         val = os.environ.get(name, "").strip()
         row: dict[str, Any] = {"set": bool(val), "value": val or None, "enables": ENABLES[name],
-                               "export": None, "evidence_files": 0, "example": EXAMPLES[name],
-                               "default_in_effect": None}
-        if not val:
-            fallback = _FALLBACKS.get(name)
-            pats = fallback() if fallback else []
-            row["default_in_effect"] = os.pathsep.join(_display(p, str(home)) for p in pats) or None
+                               "export": None, "evidence_files": 0, "example": EXAMPLES[name]}
         if not val and name != "TOKENBLAME_CONTROL_PLANE_PATHS":
             if cands is None:
                 cands = _candidates(out_dir)
@@ -172,10 +163,6 @@ def optional_settings_lines(report: dict[str, dict[str, Any]]) -> list[str]:
     for name, r in report.items():
         if r["set"]:
             lines.append(f"  - {name}: set ({r['value']})")
-            continue
-        if r.get("default_in_effect"):
-            lines.append(f"  - {name}: not set; built-in default in effect ({r['default_in_effect']}). "
-                         f"Set it to `none` to turn the default off.")
             continue
         lines.append(f"  - {name}: not set. Turns on {r['enables']}.")
         if r["export"]:

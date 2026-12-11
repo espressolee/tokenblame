@@ -76,49 +76,87 @@ def _bash(i: int, cmd: str) -> dict:
     return {"type": "tool_use", "id": f"t-{i}", "name": "Bash", "input": {"command": cmd}}
 
 
-# ---------------------------------------------------------------- 1. control plane + default roots
-class TestControlPlaneAndDefaults(unittest.TestCase):
-    def test_default_control_plane_is_each_bot_directory_when_present(self):
+# ---------------------------------------------------------------- 1. control plane + env-only roots
+# Owner decision 2026-12-11 (item 302 fix round 1): the three settings are environment-variable only. Directories
+# that a built-in fallback once read (an agent bots directory, a results-lane pattern, a handoff board) activate
+# nothing while the variable is unset.
+_ONCE_DEFAULT_DIRS = ((".orca", "bots", "bot-a"), ("lanes", "results-20261211"),
+                      ("projects", "research-workbench", "board", "handoff"))
+
+
+def _handoff_rows(hdir: Path) -> None:
+    rows = [{"id": "1", "event": "open", "at": "2026-12-10T00:00:00+00:00"},
+            {"id": "1", "event": "blocked", "at": "2026-12-10T01:00:00+00:00"},
+            {"id": "1", "event": "claim", "at": "2026-12-10T03:00:00+00:00"},
+            {"id": "1", "event": "done", "at": "2026-12-10T04:00:00+00:00"}]
+    hdir.mkdir(parents=True, exist_ok=True)
+    (hdir / "line.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+
+class TestControlPlaneAndEnvOnlyRoots(unittest.TestCase):
+    def test_no_built_in_fallback_even_when_the_directories_exist(self):
         with tempfile.TemporaryDirectory() as td, fake_home(td) as home:
+            for parts in _ONCE_DEFAULT_DIRS:
+                home.joinpath(*parts).mkdir(parents=True)
+            _handoff_rows(home.joinpath(*_ONCE_DEFAULT_DIRS[2]))
             self.assertEqual(config.control_plane_paths(), [])
-            (home.joinpath(*config.DEFAULT_CONTROL_PLANE_PARTS) / "bot-a").mkdir(parents=True)
-            pats = config.control_plane_paths()
-            self.assertEqual(len(pats), 1)
-            self.assertTrue(config.matches_path_pattern(
-                str(home.joinpath(*config.DEFAULT_CONTROL_PLANE_PARTS) / "bot-a" / "sub"), pats))
-            self.assertFalse(config.matches_path_pattern(str(home / "projects" / "app"), pats))
-        with tempfile.TemporaryDirectory() as td, fake_home(td, TOKENBLAME_CONTROL_PLANE_PATHS="/srv/ctl") as home:
-            home.joinpath(*config.DEFAULT_CONTROL_PLANE_PARTS).mkdir(parents=True)
-            self.assertEqual(config.control_plane_paths(), ["/srv/ctl"])  # an explicit value wins
-
-    def test_default_result_roots_and_wb_root(self):
-        with tempfile.TemporaryDirectory() as td, fake_home(td) as home:
             self.assertEqual(config.result_roots(), [])
-            self.assertIsNone(config.default_wb_root())
-            (home / "lanes" / "results-20261211").mkdir(parents=True)
-            self.assertEqual(config.result_roots(), [str(home / "lanes" / "results-*")])
-            hdir = home.joinpath(*config.DEFAULT_WB_HANDOFF_PARTS)
-            hdir.mkdir(parents=True)
-            self.assertEqual(config.default_wb_root(), hdir.parent.parent)
-            self.assertEqual(cli.resolve_wb_root(None), hdir.parent.parent)
-            # An explicit handoff directory is read as its board root, not as `<it>/board/handoff`
-            self.assertEqual(cli.resolve_wb_root(hdir), hdir.parent.parent)
+            self.assertIsNone(config.wb_root())
+            self.assertIsNone(cli.resolve_wb_root(None))
+            self.assertIsNone(gate_dwell_share(cli.resolve_wb_root(None))["gate_dwell_share"])
+        for name in ("DEFAULT_CONTROL_PLANE_PARTS", "DEFAULT_RESULT_ROOT_PARTS", "DEFAULT_WB_HANDOFF_PARTS",
+                     "default_control_plane_paths", "default_result_roots", "default_wb_root"):
+            self.assertFalse(hasattr(config, name), name)
 
-    def test_gate_dwell_is_measured_from_the_default_board(self):
-        with tempfile.TemporaryDirectory() as td, fake_home(td) as home:
-            hdir = home.joinpath(*config.DEFAULT_WB_HANDOFF_PARTS)
-            hdir.mkdir(parents=True)
-            rows = [{"id": "1", "event": "open", "at": "2026-12-10T00:00:00+00:00"},
-                    {"id": "1", "event": "blocked", "at": "2026-12-10T01:00:00+00:00"},
-                    {"id": "1", "event": "claim", "at": "2026-12-10T03:00:00+00:00"},
-                    {"id": "1", "event": "done", "at": "2026-12-10T04:00:00+00:00"}]
-            (hdir / "line.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    def test_each_variable_still_works_and_none_turns_it_off(self):
+        with tempfile.TemporaryDirectory() as td, fake_home(
+                td, TOKENBLAME_CONTROL_PLANE_PATHS="/srv/agents/*", TOKENBLAME_RESULT_ROOTS="~/work/results-*",
+                TOKENBLAME_WB_ROOT=str(Path(td) / "board-root" / "board" / "handoff")) as home:
+            self.assertEqual(config.control_plane_paths(), ["/srv/agents/*"])
+            self.assertEqual(config.result_roots(), [str(home / "work" / "results-*")])
+            # a handoff directory is read as its board root, not as `<it>/board/handoff`
+            self.assertEqual(config.wb_root(), home / "board-root")
+            self.assertEqual(cli.resolve_wb_root(None), home / "board-root")
+            self.assertEqual(cli.resolve_wb_root(home / "x" / "board" / "handoff"), home / "x")
+        with tempfile.TemporaryDirectory() as td, fake_home(
+                td, TOKENBLAME_CONTROL_PLANE_PATHS="none", TOKENBLAME_RESULT_ROOTS="NONE", TOKENBLAME_WB_ROOT="none"):
+            self.assertEqual(config.control_plane_paths(), [])
+            self.assertEqual(config.result_roots(), [])
+            self.assertIsNone(config.wb_root())
+
+    def test_gate_dwell_is_measured_from_the_configured_board(self):
+        with tempfile.TemporaryDirectory() as td, fake_home(td, TOKENBLAME_WB_ROOT=str(Path(td) / "wb")) as home:
+            _handoff_rows(home / "wb" / "board" / "handoff")
             gd = gate_dwell_share(cli.resolve_wb_root(None))
             self.assertAlmostEqual(gd["gate_dwell_share"], 0.5)
 
+    def test_wb_root_none_is_off_not_a_relative_path(self):
+        # Review F6 (2026-12-11): TOKENBLAME_WB_ROOT=none resolved to Path('none'), so ./none/board/handoff in the
+        # working directory was read as the board.
+        with tempfile.TemporaryDirectory() as td, fake_home(td, TOKENBLAME_WB_ROOT="none"):
+            _handoff_rows(Path(td) / "none" / "board" / "handoff")
+            old = os.getcwd()
+            os.chdir(td)
+            try:
+                self.assertIsNone(cli.resolve_wb_root(None))
+                self.assertIsNone(gate_dwell_share(cli.resolve_wb_root(None))["gate_dwell_share"])
+            finally:
+                os.chdir(old)
+
+    def test_build_reads_wb_root_from_the_environment_at_call_time(self):
+        # Review F6: DEFAULT_WB_ROOT was read once at import, so a later TOKENBLAME_WB_ROOT (or `none`) was ignored.
+        for value, expect in (("wb", "wb"), ("none", None)):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as td, fake_home(
+                    td, TOKENBLAME_WB_ROOT=str(Path(td) / value) if value != "none" else value) as home:
+                _handoff_rows(home / "wb" / "board" / "handoff")
+                with mock.patch.object(cli, "load_wb_handoffs", return_value=[]) as spy:
+                    cli.build_command(out_dir=home / "out", extra_scan_roots=[])
+                self.assertEqual(spy.call_args[0][0], home / expect if expect else None)
+
     def test_control_plane_session_leaves_the_high_burn_queue(self):
-        with tempfile.TemporaryDirectory() as td, fake_home(td) as home:
-            bots = home.joinpath(*config.DEFAULT_CONTROL_PLANE_PARTS) / "bot-a"
+        with tempfile.TemporaryDirectory() as td, fake_home(
+                td, TOKENBLAME_CONTROL_PLANE_PATHS=str(Path(td) / "agents" / "*")) as home:
+            bots = home / "agents" / "bot-a"
             bots.mkdir(parents=True)
             app = home / "projects" / "app"
             repo_map = {str(bots): ("Projects", "bot-a"), str(app): ("Projects", "app")}
@@ -138,9 +176,10 @@ class TestControlPlaneAndDefaults(unittest.TestCase):
                     "host_short": socket.gethostname().split(".")[0]}
         canaries = {k: v for k, v in canaries.items() if v and len(v) >= 4}
         self.assertIn("home", canaries)
-        with tempfile.TemporaryDirectory() as td, fake_home(td) as home:
+        with tempfile.TemporaryDirectory() as td, fake_home(
+                td, TOKENBLAME_CONTROL_PLANE_PATHS=str(Path(td) / "agents" / "*")) as home:
             planted = f"{real_home}/projects/{canaries.get('user', 'u')}-{canaries.get('host_short', 'h')}-svc"
-            bots = home.joinpath(*config.DEFAULT_CONTROL_PLANE_PARTS) / canaries.get("user", "bot")
+            bots = home / "agents" / canaries.get("user", "bot")
             bots.mkdir(parents=True)
             cdir = home / ".claude" / "projects" / "p"
             cdir.mkdir(parents=True)

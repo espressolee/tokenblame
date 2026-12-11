@@ -16,12 +16,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 
 # (file, substring): one narrowly allowed line, e.g. the read-only legacy ledger field name.
-ALLOW_LINES = (
-    ("tokenblame/provenance.py", "orca_pane_key"),
-    # v2.4 built-in fallbacks adopted by the owner (item 302): exactly these two constant lines.
-    ("tokenblame/config.py", 'DEFAULT_CONTROL_PLANE_PARTS = (".orca", "bots")'),
-    ("tokenblame/config.py", 'DEFAULT_WB_HANDOFF_PARTS = ("projects", "research-workbench", "board", "handoff")'),
-)
+ALLOW_LINES = (("tokenblame/provenance.py", "orca_pane_key"),)
 
 # Shipped files: anything owner-specific is a hit.
 SHIPPED_BANNED = re.compile(
