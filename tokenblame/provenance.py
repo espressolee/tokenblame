@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -16,6 +15,7 @@ import sys
 import time
 from typing import Any, Mapping, Optional
 
+from tokenblame.filelock import lock_exclusive, unlock
 from tokenblame.fsutil import open_private_file, same_file_as_name
 from tokenblame.gitenv import clean_git_env
 
@@ -289,14 +289,14 @@ def _write_all(fd: int, payload: bytes) -> None:
 
 
 def _read_all(fd: int) -> bytes:
+    # lseek + read, not os.pread (absent on Windows). The fd is O_APPEND, so writes still go to the end.
     chunks: list[bytes] = []
-    off = 0
+    os.lseek(fd, 0, os.SEEK_SET)
     while True:
-        chunk = os.pread(fd, 1 << 20, off)
+        chunk = os.read(fd, 1 << 20)
         if not chunk:
             break
         chunks.append(chunk)
-        off += len(chunk)
     return b"".join(chunks)
 
 
@@ -418,11 +418,13 @@ def record_hook_invocation(
     if fd is None:
         return []  # symlinked parent / symlink / hardlink / non-regular ledger: never write through it
     written: list[dict[str, Any]] = []
+    locked = False
 
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_exclusive(fd)
+        locked = True
         if not same_file_as_name(fd, out_path):
-            return []  # replaced or hard-linked between open() and flock()
+            return []  # replaced or hard-linked between open() and lock
         existing = _read_all(fd)
         recent = _keys_from_ledger_bytes(existing)
         records = _build_receipts(
@@ -440,7 +442,10 @@ def record_hook_invocation(
         return []
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if locked:
+                unlock(fd)
+        except OSError:
+            pass  # closing the fd below releases the lock anyway
         finally:
             os.close(fd)
     return written

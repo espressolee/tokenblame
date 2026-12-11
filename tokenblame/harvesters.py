@@ -16,7 +16,7 @@ import tempfile
 from typing import Any, Iterator, Optional
 from urllib.parse import quote, unquote, urlparse
 
-from tokenblame.config import looks_absolute
+from tokenblame.config import looks_absolute, path_flavour, path_key
 from tokenblame.fsutil import open_private_file, sqlite_uri
 from tokenblame.telemetry import detect_retry_loop
 from tokenblame.schema import SessionRecord, TokenBuckets, is_placeholder_model, resolve_local_tz
@@ -148,12 +148,16 @@ def deliverable_target(path: Any, cwd: Optional[str] = None) -> Optional[str]:
     p = path.strip()
     if p.startswith("~"):
         return None
-    if not looks_absolute(p):
+    if looks_absolute(p):
+        mod = path_flavour(p)
+    else:
         if not cwd or not looks_absolute(cwd):
             return None
-        p = os.path.join(str(cwd), p)
-    p = os.path.normpath(p)
-    return p if _DELIVERABLE_NAME_RE.match(os.path.basename(p)) else None
+        mod = path_flavour(cwd)
+        p = mod.join(str(cwd), p)
+    # The transcript's own path rules, never the host's: os.path on Windows would rewrite `/home/x`.
+    p = mod.normpath(p)
+    return p if _DELIVERABLE_NAME_RE.match(mod.basename(p)) else None
 
 
 def _shell_command_text(raw_input: Any) -> str:
@@ -1439,7 +1443,10 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
     """Load Antigravity workspace_uris and parent-subagent hierarchy read-only."""
     if not db_path or not db_path.exists():
         return {}
-    home_str = str(Path.home()).rstrip("/")
+    home_key = path_key(str(Path.home()))  # Windows: a decoded `C:/<profile>` must equal `C:\<profile>`
+
+    def _is_home(p: Optional[str]) -> bool:
+        return bool(p) and path_key(p) == home_key
     raw_meta: dict[str, dict[str, Any]] = {}
     try:
         with _sqlite_snapshot(db_path) as conn:
@@ -1465,7 +1472,7 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
                             ws_paths.append(dec)
             except ValueError:
                 pass
-        non_home = [p for p in ws_paths if p != home_str]
+        non_home = [p for p in ws_paths if not _is_home(p)]
         picked_cwd = non_home[0] if non_home else (ws_paths[0] if ws_paths else None)
         raw_meta[str(cid)] = {
             "cwd": picked_cwd,
@@ -1483,13 +1490,13 @@ def load_antigravity_summaries(db_path: Optional[Path]) -> dict[str, dict[str, A
 
     # Inherit workspace path from parent conversations for subagents anchored at $HOME/empty
     for cid, meta in raw_meta.items():
-        if meta["cwd"] and meta["cwd"] != home_str:
+        if meta["cwd"] and not _is_home(meta["cwd"]):
             continue
         cur_pid = meta.get("parent_id") or ""
         hops = 0
         while cur_pid and cur_pid in raw_meta and hops < 8:
             pcwd = raw_meta[cur_pid].get("cwd")
-            if pcwd and pcwd != home_str:
+            if pcwd and not _is_home(pcwd):
                 meta["cwd"] = pcwd
                 break
             cur_pid = raw_meta[cur_pid].get("parent_id") or ""

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import ntpath
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import posixpath
 import shlex
 from typing import Any, Optional
 
@@ -54,20 +56,42 @@ def looks_absolute(path: Any) -> bool:
     return len(s) >= 3 and s[0].isalpha() and s[1] == ":" and s[2] in "\\/"
 
 
+def is_windows_path(path: Any) -> bool:
+    """True for a Windows drive (`C:...`) or UNC (`\\\\host\\share`) path. Pure string test, host-independent."""
+    s = str(path or "")
+    return s.startswith("\\\\") or (len(s) >= 2 and s[0].isalpha() and s[1] == ":")
+
+
+def path_flavour(path: Any):
+    """`ntpath` for a Windows-shaped path, else `posixpath`. A path recorded in a transcript keeps the rules
+    of the OS that wrote it, whatever OS reads it: `os.path` would turn `/home/x` into `\\home\\x` on Windows."""
+    return ntpath if is_windows_path(path) else posixpath
+
+
+def path_key(path: Any) -> str:
+    """Comparison key: normalized in the path's own flavour; a Windows path is also case- and slash-folded."""
+    mod = path_flavour(path)
+    return mod.normcase(mod.normpath(str(path)))
+
+
 def matches_path_pattern(path: Optional[str], patterns: list[str], strictly_below: bool = False) -> bool:
     """True when `path` (or one of its ancestors) matches one of `patterns` (fnmatch; `*` may span `/`).
 
     With `strictly_below`, only proper ancestors count, so the matching directory itself is excluded.
+    A Windows-shaped path is compared case-insensitively and with `/` and `\\` as equals, as Windows does.
     """
     if not path or not patterns or not looks_absolute(path):
         return False
-    p = Path(os.path.normpath(str(path)))
+    mod = path_flavour(path)
+    pure = PureWindowsPath if mod is ntpath else PurePosixPath
+    p = pure(mod.normpath(str(path)))
+    pats = [ntpath.normcase(pat) for pat in patterns] if mod is ntpath else patterns
     cands = list(p.parents) if strictly_below else [p, *p.parents]
     for anc in cands:
-        a = str(anc)
+        a = mod.normcase(str(anc))
         if anc.parent == anc:  # filesystem root ("/" or "C:\\")
             break
-        if any(fnmatch.fnmatchcase(a, pat) for pat in patterns):
+        if any(fnmatch.fnmatchcase(a, pat) for pat in pats):
             return True
     return False
 

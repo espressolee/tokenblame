@@ -308,7 +308,8 @@ class TestAntigravityCliStore(unittest.TestCase):
                  "model": "gemini-3-pro-preview", "input_tokens": 100, "cache_read_tokens": 50, "output_tokens": 20},
             ])
             before = (p.stat().st_mtime_ns, p.read_bytes())
-            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            # Path.home() reads USERPROFILE on Windows and HOME elsewhere.
+            with mock.patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
                 recs, _stats = harvest_all(home / "cache.sqlite")
             agy = [r for r in recs if r.provider == "antigravity"]
             self.assertEqual(len(agy), 1)

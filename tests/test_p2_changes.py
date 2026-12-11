@@ -41,7 +41,8 @@ class TestSinceLastBuild(unittest.TestCase):
             self.assertIsNone(first["since_last_build"]["delta"])
             self.assertEqual(first["since_last_build"]["current"]["sessions"], 1)
             p = out / changes.SNAPSHOT_NAME
-            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
+            if os.name != "nt":  # Windows has no group/other mode bits (ACLs instead)
+                self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
             second = _build(out, [_sess("a"), _sess("b", out=3_000), _sess("c", model="unpriced-x", out=40_000)])
         d = second["since_last_build"]["delta"]
         self.assertEqual(d["sessions"], 2)

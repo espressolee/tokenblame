@@ -40,9 +40,10 @@ TB_VARS = ("TOKENBLAME_CONTROL_PLANE_PATHS", "TOKENBLAME_RESULT_ROOTS", "TOKENBL
 
 @contextlib.contextmanager
 def fake_home(td: str, **env: str):
-    """HOME (so Path.home() and `~`) points at `td`; every TOKENBLAME_* setting is unset unless given."""
+    """HOME and USERPROFILE (so Path.home() and `~`, on POSIX and Windows) point at `td`; every TOKENBLAME_*
+    setting is unset unless given."""
     clean = {k: v for k, v in os.environ.items() if not k.startswith("TOKENBLAME_")}
-    clean.update({"HOME": td, "TOKENBLAME_TZ": "UTC", **env})
+    clean.update({"HOME": td, "USERPROFILE": td, "TOKENBLAME_TZ": "UTC", **env})
     with mock.patch.dict(os.environ, clean, clear=True):
         yield Path(td)
 

@@ -31,6 +31,11 @@ def _versions() -> tuple[str, str]:
     return "\n".join(a) + "\n", "\n".join(b) + "\n"
 
 
+def _gitconfig_value(s: str) -> str:
+    """`s` as a double-quoted git-config value (backslash and quote escaped)."""
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _git(repo: Path, env: dict, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], env=env, capture_output=True, text=True, check=True).stdout
 
@@ -56,7 +61,8 @@ class SurvivalIgnoresUserDiffConfig(unittest.TestCase):
         a, b = _versions()
         with tempfile.TemporaryDirectory() as td:
             env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            env["HOME"] = td  # empty global config for fixture creation
+            env["HOME"] = env["USERPROFILE"] = td  # empty global config for fixture creation
+            env["GIT_CONFIG_NOSYSTEM"] = "1"  # Git for Windows' system config (autocrlf, ...) stays out of the fixture
             repo = Path(td) / "r"
             repo.mkdir()
             _git(repo, env, "init", "-q")
@@ -73,11 +79,15 @@ class SurvivalIgnoresUserDiffConfig(unittest.TestCase):
             _git(repo, env, "commit", "-qm", "two")
             oid = _git(repo, env, "rev-parse", "HEAD").strip()
 
-            ignore = Path(td) / "ignore-revs"
+            # A backslash in the directory name (one directory on POSIX, two on Windows) keeps the config
+            # escaping below exercised on every OS: an unescaped `C:\Users\...` value is a "bad config line"
+            # for git, which then fails every command (Windows CI, 2026-12-11).
+            ignore = Path(td) / "cfg\\Users" / "ignore-revs"
+            ignore.parent.mkdir(parents=True)
             ignore.write_text(oid + "\n", encoding="utf-8")  # would reattribute every added line away from `oid`
             empty = self._measure(repo, oid, "")
             hist = self._measure(repo, oid, "[diff]\n\talgorithm = histogram\n\tindentHeuristic = false\n"
-                                            f"[blame]\n\tignoreRevsFile = {ignore}\n")
+                                            f"[blame]\n\tignoreRevsFile = {_gitconfig_value(str(ignore))}\n")
             keys = ("added_lines", "surviving_lines", "unobserved_lines", "per_oid")
             self.assertEqual({k: empty[k] for k in keys}, {k: hist[k] for k in keys})
             self.assertGreater(empty["added_lines"], 0)

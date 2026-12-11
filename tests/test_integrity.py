@@ -36,6 +36,14 @@ from tokenblame.schema import SessionRecord, TokenBuckets
 PKG = Path(__file__).resolve().parent.parent / "tokenblame"
 
 
+def _symlink_or_skip(tc: unittest.TestCase, target: Path, link: Path, is_dir: bool = False) -> None:
+    """os.symlink, or skip the test where the OS refuses (Windows without the symlink privilege)."""
+    try:
+        os.symlink(target, link, target_is_directory=is_dir)
+    except (OSError, NotImplementedError) as e:
+        tc.skipTest(f"cannot create a symlink here: {e}")
+
+
 def _session(sid: str, epoch: float, repo_root: str) -> SessionRecord:
     return SessionRecord(
         session_id=sid, provider="claude", model="claude-opus-5-5",
@@ -105,6 +113,10 @@ class TestShareableKeepsLoopNames(unittest.TestCase):
         self.assertNotIn("/Users/me", str(out["loop_warning"]))
 
 
+POSIX_MODES = "POSIX mode bits: Windows has no group/other bits (ACLs instead)"
+
+
+@unittest.skipIf(os.name == "nt", POSIX_MODES)
 class TestCachePermissions(unittest.TestCase):
     """Claim 3: README says artifacts are 0600; harvest_cache.sqlite is created with the umask."""
 
@@ -194,7 +206,7 @@ class TestRecorderRepairs(unittest.TestCase):
             victim.write_text("keep\n", encoding="utf-8")
             spool = root / "ledger" / "commit_provenance.jsonl"
             spool.parent.mkdir()
-            os.symlink(victim, spool)
+            _symlink_or_skip(self, victim, spool)
             out = record_hook_invocation(_hook_payload(repo, oid), "claude", spool_path=spool)
             self.assertEqual(out, [])
             self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
@@ -286,6 +298,7 @@ class TestRecorderRepairs(unittest.TestCase):
             self.assertIsNotNone(env, cmd)
             self.assertFalse([k for k in env if k.startswith("GIT_")], cmd)
 
+    @unittest.skipIf(os.name == "nt", POSIX_MODES)
     def test_existing_parent_directory_is_tightened_to_0700(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

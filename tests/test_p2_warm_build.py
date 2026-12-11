@@ -106,7 +106,8 @@ class TestParallelRepoProbe(unittest.TestCase):
             calls = []
             real = joiner._probe_one_repo
             env = {k: v for k, v in os.environ.items() if k != "TOKENBLAME_SCAN_ROOTS"}
-            env["HOME"] = str(Path(td) / "empty-home")  # discovery must not see the real home's repos
+            # discovery must not see the real home's repos (Path.home() reads USERPROFILE on Windows)
+            env["HOME"] = env["USERPROFILE"] = str(Path(td) / "empty-home")
             with mock.patch.dict(os.environ, env, clear=True), \
                     mock.patch.object(joiner, "_probe_one_repo", side_effect=lambda r: calls.append(r) or real(r)):
                 ir = joiner.build_observatory_ir([], [], [], {r: ("Projects", Path(r).name) for r in roots}, {},

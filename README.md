@@ -85,6 +85,7 @@ tokenblame summary --days 7 --tz America/New_York
 By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `~/dev`, `~/src`, `~/work`, `~/repos`, and `~/GitHub` (plus repeatable `--scan-root /custom/dir`) and writes all local artifacts with `0600` permissions to:
 - **macOS:** `~/Library/Application Support/tokenblame/`
 - **Linux:** `${XDG_DATA_HOME:-~/.local/share}/tokenblame/`
+- **Windows:** `%XDG_DATA_HOME%\tokenblame\` if set, else `%USERPROFILE%\.local\share\tokenblame\`. Windows has no POSIX mode bits, so these files take the access list of your user profile directory instead of `0600`.
 - **Override:** `TOKENBLAME_DIR=/path/to/dir`
 
 ## Environment variables
