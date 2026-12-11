@@ -25,7 +25,7 @@ from tokenblame.config import (
 from tokenblame.config import report_command as _config_report_command
 from tokenblame.config import scan_roots as _config_scan_roots
 from tokenblame.fsutil import sqlite_uri
-from tokenblame.gitenv import clean_git_env
+from tokenblame.gitenv import DIFF_ALGORITHM, clean_git_env, pin_diff_config
 from tokenblame.harvesters import IncrementalCache
 from tokenblame.provenance import resolve_main_from_git_file as _resolve_main_from_git_file
 from tokenblame.schema import (
@@ -54,7 +54,7 @@ SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(cmd, **kw)
+    return subprocess.run(pin_diff_config(cmd), **kw)
 
 # Evidence stage -> attribution name. Only an exact hook receipt (or a same-day episode record)
 # is "VERIFIED_OUTCOME"; SHA-in-transcript and time-window links keep their own names so a
@@ -1239,7 +1239,7 @@ def build_observatory_ir(
                 oids_digest = hashlib.sha256(oids_sig_src.encode("utf-8")).hexdigest()[:12]
                 # reverts may land on any ref or linked worktree, not only on this checkout's HEAD
                 ref_key = _repo_cache_key(rroot, head_oid, _worktree_heads(rroot))
-                surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}"
+                surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}|diff:{DIFF_ALGORITHM}"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
                 # historical_v4 adds PENDING_UNMERGED (v3: coverage counters); older cached entries are
                 # recomputed, not guessed (they scored unmerged-branch commits as 0% surviving)
@@ -1324,6 +1324,7 @@ def build_observatory_ir(
         "pending_unmerged_commits": int(head_cov.get("pending_unmerged_commits") or 0),
         "pending_unmerged_lines": int(head_cov.get("pending_unmerged_lines") or 0),
         "line_retention_metric_scope": "current_head_retention_of_recent_30d_commits",
+        "diff_algorithm": DIFF_ALGORITHM,
         "cohorts": cohort_agg,
     }
 

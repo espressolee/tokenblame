@@ -5,6 +5,30 @@ import os
 from typing import Mapping, Optional
 
 
+#: Diff algorithm pinned for every read-only git child, so survival, blame and numstat counts never depend on
+#: the user's `diff.algorithm` (recorded in the IR as `durability.diff_algorithm`).
+DIFF_ALGORITHM = "myers"
+
+_PINNED_CONFIG = (
+    f"diff.algorithm={DIFF_ALGORITHM}",
+    "diff.indentHeuristic=true",  # git's default; a user value changes which duplicate-line run a hunk takes
+    "diff.renames=false",
+    # (a user's blame.ignoreRevsFile is cleared at the blame call site with `--ignore-revs-file=`; `-c` cannot)
+    "blame.markIgnoredLines=false",
+    "blame.markUnblamableLines=false",
+)
+
+
+def pin_diff_config(cmd: list[str]) -> list[str]:
+    """Return `cmd` with `-c key=value` diff/blame settings inserted right after a leading `git`."""
+    if not cmd or cmd[0] != "git":
+        return list(cmd)
+    pins: list[str] = []
+    for kv in _PINNED_CONFIG:
+        pins += ["-c", kv]
+    return [cmd[0], *pins, *cmd[1:]]
+
+
 def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
     """Copy of the environment without any `GIT_*` variable.
 
