@@ -101,9 +101,7 @@ def write_observatory_store(
         for s in sessions:
             if s.status != "MEASURED" or s.bucket_fidelity != "4_bucket":
                 continue
-            cost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
-            if cost is None and s.imported_cost_usd is not None:
-                cost = s.imported_cost_usd
+            cost = s.session_cost_usd()
             sess_rows.append((
                 s.session_id,
                 s.provider,

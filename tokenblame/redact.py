@@ -112,6 +112,24 @@ def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
 # A plain model id (`claude-opus-5-5`, `gemini-2.5-pro`, `qwen3:8b`, `x@2025`). Anything else, such as a local model
 # file path, a URL or a `vendor/name` id, can carry a user, host or directory name and is replaced when shared.
 _PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+# Shapes that a plain id regex still lets through but that carry personal or secret bytes:
+# an email address, or a credential with a well-known vendor prefix (`sk-...`, `ghp_...`, a JWT, ...).
+_EMAIL_LIKE_RE = re.compile(r"[^@\s]+@[^@\s]*\.[A-Za-z]{2,}")
+_SECRET_LIKE_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]"
+    r"|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|AIza[0-9A-Za-z_-]{8}"
+    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\."
+)
+
+
+def looks_sensitive_identifier(text: str) -> bool:
+    """True when an id-shaped string looks like an email address or a credential token."""
+    return bool(_EMAIL_LIKE_RE.search(text) or _SECRET_LIKE_RE.search(text))
+
+
+def is_plain_model_id(text: str) -> bool:
+    """A model id that may be shown verbatim: plain id characters and no email/credential shape."""
+    return bool(text) and bool(_PLAIN_MODEL_RE.fullmatch(text)) and not looks_sensitive_identifier(text)
 
 
 def _model_ids(obj: Any, found: set[str]) -> None:
@@ -146,7 +164,7 @@ def _replace_text(obj: Any, mapping: list[tuple[str, str]]) -> Any:
 def _scrub_model_ids(out: dict[str, Any], salt: str) -> dict[str, Any]:
     found: set[str] = set()
     _model_ids(out, found)
-    unsafe = sorted((m for m in found if m and not _PLAIN_MODEL_RE.fullmatch(m)), key=len, reverse=True)
+    unsafe = sorted((m for m in found if m and not is_plain_model_id(m)), key=len, reverse=True)
     if not unsafe:
         return out
     return _replace_text(out, [(m, _hash_token("local-model", m, salt, 6)) for m in unsafe])

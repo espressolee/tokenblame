@@ -727,6 +727,8 @@ def compute_surviving_efficiency(
     `immature_window` with status IMMATURE_WINDOW. Models with < min_confirmed_commits or
     < min_surviving_lines are guarded with status INSUFFICIENT_SAMPLE and usd_per_100_surviving_lines=None.
     """
+    if min_surviving_lines < 1 or min_confirmed_commits < 1:
+        raise ValueError("min_surviving_lines and min_confirmed_commits must be >= 1")
     min_age_sec = float(min_age_days) * 86400.0
     mature_by_model: dict[str, dict[str, Any]] = {}
     imm_by_model: dict[str, dict[str, Any]] = {}
@@ -784,6 +786,7 @@ def compute_surviving_efficiency(
                     "confirmed_sessions": 0,
                     "confirmed_cost_usd": 0.0,
                     "has_cost": False,
+                    "unpriced_sessions": 0,
                 },
             )
             mm["provider_counts"][provider] += 1
@@ -793,6 +796,8 @@ def compute_surviving_efficiency(
                 alloc = float(scost) * (len(mature_measured) / float(len(linked_oids)))
                 mm["confirmed_cost_usd"] += alloc
                 mm["has_cost"] = True
+            else:
+                mm["unpriced_sessions"] += 1
 
     model_rows: list[dict[str, Any]] = []
     for model, mm in mature_by_model.items():
@@ -808,6 +813,10 @@ def compute_surviving_efficiency(
             usd_per_100: Optional[float] = None
         elif confirmed_cost is None:
             row_status = "UNPRICED"
+            usd_per_100 = None
+        elif mm["unpriced_sessions"]:
+            # Some confirmed sessions have no price: the subtotal is a lower bound, not a measured total.
+            row_status = "PARTIALLY_PRICED"
             usd_per_100 = None
         else:
             row_status = "MEASURED"

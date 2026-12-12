@@ -17,9 +17,16 @@ from typing import Any, Iterable, Optional
 
 from tokenblame.fsutil import open_private_file
 from tokenblame.quota import parse_iso_dt
+from tokenblame.redact import is_plain_model_id, looks_sensitive_identifier
 from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 LEDGER_SCHEMA_VERSION = "tokenblame-ledger/1.0"
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({LEDGER_SCHEMA_VERSION})
+# Optional key: present only as "fast"; absent means "standard" (keeps standard rows byte-identical to v2.6).
+SPEED_TIER_KEY = "speed_tier"
+_SPEED_TIERS = frozenset({"standard", "fast"})
+# Largest integer every JSON reader represents exactly; larger counters are refused, not silently overflowed.
+_MAX_COUNTER = 2**53 - 1
 
 EXPORT_KEYS = (
     "schema_version",
@@ -47,7 +54,7 @@ _INT_FIELDS = (
     "visible_output",
     "reasoning_output",
 )
-_PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+_PLAIN_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 _SAFE_HOST_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 
 
@@ -78,7 +85,7 @@ def _sanitize_export_model(model: Any) -> str:
     raw = str(model or "").strip()
     if not raw:
         return "unknown"
-    if _PLAIN_MODEL_RE.fullmatch(raw) and "/" not in raw and "\\" not in raw and not raw.startswith("~"):
+    if is_plain_model_id(raw):
         return raw
     digest = hashlib.sha256(f"export-model:{raw}".encode("utf-8", errors="replace")).hexdigest()[:6]
     return f"local-model-{digest}"
@@ -88,7 +95,8 @@ def _sanitize_session_id(session_id: Any) -> str:
     raw = str(session_id or "").strip()
     if not raw:
         raise ValueError("session_id cannot be empty")
-    if "/" in raw or "\\" in raw or raw.startswith("~") or len(raw) > 128:
+    # Only id-shaped values pass verbatim; free text (a prompt), paths, emails and tokens are hashed.
+    if not _PLAIN_SESSION_ID_RE.fullmatch(raw) or looks_sensitive_identifier(raw):
         digest = hashlib.sha256(f"export-sess:{raw}".encode("utf-8", errors="replace")).hexdigest()[:12]
         return f"sess-{digest}"
     return raw
@@ -129,6 +137,8 @@ def _row_to_fields(item: SessionRecord | dict[str, Any]) -> Optional[dict[str, A
             return None
         d = item.to_dict()
         d["speed_tier"] = item.speed_tier
+        if item.imported_started_at:
+            d["started_at"] = item.imported_started_at
         return d
     if isinstance(item, dict):
         if item.get("status") != "MEASURED" or item.get("bucket_fidelity") != "4_bucket":
@@ -206,7 +216,7 @@ def export_ledger_records(
         r_out = int(bk.get("reasoning_output") or 0)
         turns = int(d.get("turn_count") if d.get("turn_count") is not None else (d.get("request_count") or 0))
         model_clean = _sanitize_export_model(d.get("model"))
-        speed_tier = str(d.get("speed_tier") or "standard")
+        speed_tier = "fast" if d.get("speed_tier") == "fast" else "standard"
         cost_raw = d.get("api_equiv_cost_usd")
         if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool) and math.isfinite(cost_raw):
             cost: Optional[float] = float(cost_raw)
@@ -229,6 +239,7 @@ def export_ledger_records(
                 "session_id": session_id,
                 "host_tag": clean_tag if clean_tag is not None else sanitize_host_tag(d.get("host_tag")),
                 "model": model_clean,
+                "speed_tier": speed_tier,
                 "_dom_out": seg_out,
                 "started_at": started_at,
                 "_start_ep": parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp(),
@@ -251,6 +262,7 @@ def export_ledger_records(
             cur["reasoning_output"] += max(0, r_out)
             if seg_out > cur["_dom_out"]:
                 cur["model"] = model_clean
+                cur["speed_tier"] = speed_tier
                 cur["_dom_out"] = seg_out
             s_ep = parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp()
             if s_ep < cur["_start_ep"]:
@@ -265,7 +277,7 @@ def export_ledger_records(
     records: list[dict[str, Any]] = []
     for rec in grouped.values():
         cost_v = rec["api_equiv_cost_usd"]
-        records.append({
+        out_rec = {
             "schema_version": rec["schema_version"],
             "provider": rec["provider"],
             "session_id": rec["session_id"],
@@ -280,7 +292,10 @@ def export_ledger_records(
             "visible_output": rec["visible_output"],
             "reasoning_output": rec["reasoning_output"],
             "api_equiv_cost_usd": round(cost_v, 4) if cost_v is not None else None,
-        })
+        }
+        if rec["speed_tier"] == "fast":
+            out_rec[SPEED_TIER_KEY] = "fast"
+        records.append(out_rec)
     records.sort(key=lambda r: (r["ended_at"], r["started_at"], r["provider"], r["session_id"]))
     return records
 
@@ -302,7 +317,9 @@ def write_ledger_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
 def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") -> dict[str, Any]:
     """Strictly parse and validate one JSONL ledger row; raise ValueError on any violation."""
     try:
-        obj = json.loads(raw_line)
+        obj = json.loads(raw_line, object_pairs_hook=_reject_duplicate_keys)
+    except _DuplicateKeyError as exc:
+        raise ValueError(f"{source}:{line_no}: duplicate JSON member {exc.args[0]!r}") from None
     except ValueError as exc:
         raise ValueError(f"{source}:{line_no}: malformed JSON ({exc})") from exc
     if not isinstance(obj, dict):
@@ -313,8 +330,12 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
         raise ValueError(f"{source}:{line_no}: missing required keys: {', '.join(missing)}")
 
     sv = obj.get("schema_version")
-    if isinstance(sv, bool) or not isinstance(sv, str) or not sv.startswith("tokenblame-ledger/"):
+    if isinstance(sv, bool) or not isinstance(sv, str) or sv not in _SUPPORTED_SCHEMA_VERSIONS:
         raise ValueError(f"{source}:{line_no}: unsupported schema_version {sv!r}")
+
+    speed_tier = obj.get(SPEED_TIER_KEY, "standard")
+    if not isinstance(speed_tier, str) or speed_tier not in _SPEED_TIERS:
+        raise ValueError(f"{source}:{line_no}: speed_tier must be 'standard' or 'fast' (got {speed_tier!r})")
 
     for sfield in ("provider", "session_id", "model", "started_at", "ended_at"):
         val = obj.get(sfield)
@@ -324,16 +345,20 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
     host_tag = sanitize_host_tag(obj.get("host_tag"))
 
     try:
-        parse_iso_dt(obj["started_at"], default_tz=dt.timezone.utc)
+        started_dt = parse_iso_dt(obj["started_at"], default_tz=dt.timezone.utc)
         ended_dt = parse_iso_dt(obj["ended_at"], default_tz=dt.timezone.utc)
     except ValueError as exc:
         raise ValueError(f"{source}:{line_no}: invalid timestamp ({exc})") from exc
+    if ended_dt < started_dt:
+        raise ValueError(f"{source}:{line_no}: ended_at {obj['ended_at']!r} is before started_at {obj['started_at']!r}")
 
     parsed_ints: dict[str, int] = {}
     for ifield in _INT_FIELDS:
         v = obj.get(ifield)
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-            raise ValueError(f"{source}:{line_no}: {ifield} must be a non-negative integer (got {v!r})")
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > _MAX_COUNTER:
+            raise ValueError(
+                f"{source}:{line_no}: {ifield} must be an integer in [0, 2**53-1] (got {str(v)[:40]!r})"
+            )
         parsed_ints[ifield] = v
 
     cost_raw = obj.get("api_equiv_cost_usd")
@@ -344,7 +369,7 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
     else:
         cost_val = float(cost_raw)
 
-    return {
+    parsed = {
         "schema_version": sv,
         "provider": obj["provider"].strip().lower(),
         "session_id": obj["session_id"].strip(),
@@ -356,6 +381,22 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
         **parsed_ints,
         "api_equiv_cost_usd": cost_val,
     }
+    if speed_tier == "fast":
+        parsed[SPEED_TIER_KEY] = "fast"
+    return parsed
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DuplicateKeyError(k)
+        out[k] = v
+    return out
 
 
 def load_imported_ledgers(paths: Iterable[Path]) -> list[dict[str, Any]]:
@@ -429,6 +470,7 @@ def imported_row_to_session_record(row: dict[str, Any]) -> SessionRecord:
         day=local_day,
         timestamp=row["ended_at"],
         epoch_sec=ended_dt.timestamp(),
+        speed_tier=row.get(SPEED_TIER_KEY) or "standard",
         cwd=None,
         request_count=int(row["turn_count"]),
         buckets=TokenBuckets(
@@ -441,10 +483,21 @@ def imported_row_to_session_record(row: dict[str, Any]) -> SessionRecord:
         lane=f"host:{row['host_tag']}" if row.get("host_tag") else "Non-Git",
         host_tag=row.get("host_tag"),
         imported_cost_usd=row.get("api_equiv_cost_usd"),
+        imported_started_at=row["started_at"],
     )
 
 
+def _measurement(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Everything a row asserts about the session except which host label carried it."""
+    return tuple((k, row.get(k)) for k in sorted(row) if k not in ("host_tag", "_ended_epoch"))
+
+
 def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
+    """Keep the larger/newer row per (provider, session_id); refuse equal-score rows that disagree.
+
+    Equal-score rows with identical measurements (the same session carried under different host
+    labels) resolve to the smallest host label, so the result never depends on file order.
+    """
     best: dict[tuple[str, str], dict[str, Any]] = {}
     dups = 0
     for r in rows:
@@ -452,9 +505,21 @@ def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, st
         prev = best.get(key)
         if prev is None:
             best[key] = r
-        else:
-            dups += 1
-            if _row_score_from_ledger(r) > _row_score_from_ledger(prev):
+            continue
+        dups += 1
+        s_new, s_prev = _row_score_from_ledger(r), _row_score_from_ledger(prev)
+        if s_new > s_prev:
+            best[key] = r
+        elif s_new == s_prev:
+            if _measurement(r) != _measurement(prev):
+                diff = sorted(k for k in set(r) | set(prev)
+                              if k not in ("host_tag", "_ended_epoch") and r.get(k) != prev.get(k))
+                raise ValueError(
+                    f"imported ledgers conflict for {key[0]} session {key[1]!r}: two rows with the same "
+                    f"token totals and end time disagree on {', '.join(diff)} "
+                    f"(host_tag {prev.get('host_tag')!r} vs {r.get('host_tag')!r}); remove one of the rows"
+                )
+            if (r.get("host_tag") or "") < (prev.get("host_tag") or ""):
                 best[key] = r
     return best, dups
 
