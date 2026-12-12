@@ -114,11 +114,13 @@ def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
 _PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
 # Shapes that a plain id regex still lets through but that carry personal or secret bytes:
 # an email address, or a credential with a well-known vendor prefix (`sk-...`, `ghp_...`, a JWT, ...).
+# Prefixes match case-insensitively (`SK-...`, `Ghp_...`): over-scrubbing a model id costs a readable label only.
 _EMAIL_LIKE_RE = re.compile(r"[^@\s]+@[^@\s]*\.[A-Za-z]{2,}")
 _SECRET_LIKE_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]"
     r"|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|AIza[0-9A-Za-z_-]{8}"
-    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\."
+    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\.",
+    re.IGNORECASE,
 )
 
 

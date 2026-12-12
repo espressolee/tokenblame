@@ -749,9 +749,8 @@ def compute_surviving_efficiency(
             model = str(s.model or "")
             provider = str(s.provider or "")
             linked_oids = list(s.linked_oids or [])
-            scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
-            if scost is None and getattr(s, "imported_cost_usd", None) is not None:
-                scost = s.imported_cost_usd
+            # Same precedence as to_dict()/store/quota: an imported row's recorded cost wins over this host's card.
+            scost = s.session_cost_usd()
 
         if status != "MEASURED" or fidelity != "4_bucket":
             continue

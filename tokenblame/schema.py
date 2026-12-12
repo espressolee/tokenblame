@@ -378,7 +378,7 @@ class SessionRecord:
     protective_basis: Optional[str] = None  # CONFIGURED_PATH | AUDIT_PATH when attribution == PROTECTIVE_VERDICT
     host_tag: Optional[str] = None
     imported_cost_usd: Optional[float] = None
-    # Imported ledger rows only: the source host's session start (never serialized by to_dict()).
+    # Imported ledger rows only: the source host's session start (to_dict() adds `started_at` only when set).
     imported_started_at: Optional[str] = None
 
     def session_cost_usd(self) -> Optional[float]:
@@ -401,7 +401,7 @@ class SessionRecord:
             if self.bucket_fidelity == "estimated_transcript"
             else None
         )
-        return {
+        d = {
             "session_id": self.session_id,
             "provider": self.provider,
             "model": self.model,
@@ -438,3 +438,7 @@ class SessionRecord:
             "forensics": self.forensics,
             "protective_basis": self.protective_basis,
         }
+        if self.imported_started_at:
+            # Imported rows keep the source host's start through the IR and the SQLite session_json.
+            d["started_at"] = self.imported_started_at
+        return d

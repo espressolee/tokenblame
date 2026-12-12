@@ -54,16 +54,29 @@ _INT_FIELDS = (
     "visible_output",
     "reasoning_output",
 )
-_PLAIN_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
+_UUID = r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+# Allowlist of the session-id shapes the supported providers emit; any other id is exported as a stable hash.
+_KNOWN_SESSION_ID_RE = re.compile(
+    rf"{_UUID}"                                               # claude, codex, gemini_cli, antigravity
+    r"|[0-9a-f]{8,64}|[0-9A-F]{8,64}"                         # bare hex ids
+    r"|agent-[0-9a-f]{6,40}"                                  # claude sub-agent transcript stem
+    rf"|rollout-\d{{4}}-\d{{2}}-\d{{2}}T\d{{2}}-\d{{2}}-\d{{2}}-{_UUID}"  # codex rollout file stem
+    r"|session-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-[0-9a-f]{8}"      # gemini_cli chat file stem
+    r"|ses_[0-9A-Za-z]{16,40}"                                # opencode
+    r"|sess-[0-9a-f]{12}"                                     # this exporter's own hash (stable re-export)
+)
 _SAFE_HOST_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 
 
 def sanitize_host_tag(host_tag: Any) -> Optional[str]:
-    """Validate an explicit host label; reject paths, booleans, and non-label characters."""
+    """Validate an explicit host label; reject paths, booleans, non-label characters and credential/email shapes.
+
+    Refusal messages never echo the value: a rejected tag may be a secret pasted by mistake.
+    """
     if host_tag is None:
         return None
     if isinstance(host_tag, bool) or not isinstance(host_tag, str):
-        raise ValueError(f"host_tag must be a string or null (got {host_tag!r})")
+        raise ValueError(f"host_tag must be a string or null (got {type(host_tag).__name__})")
     s = host_tag.strip()
     if not s:
         return None
@@ -75,9 +88,9 @@ def sanitize_host_tag(host_tag: Any) -> Optional[str]:
         or re.match(r"^[A-Za-z]:", s)
         or not _SAFE_HOST_TAG_RE.fullmatch(s)
     ):
-        raise ValueError(
-            f"invalid host_tag {host_tag!r}: must be a plain label without filesystem paths"
-        )
+        raise ValueError("invalid host_tag: must be a plain ASCII label without filesystem paths")
+    if looks_sensitive_identifier(s):
+        raise ValueError("invalid host_tag: looks like a credential or email address; choose a plain host label")
     return s
 
 
@@ -95,8 +108,9 @@ def _sanitize_session_id(session_id: Any) -> str:
     raw = str(session_id or "").strip()
     if not raw:
         raise ValueError("session_id cannot be empty")
-    # Only id-shaped values pass verbatim; free text (a prompt), paths, emails and tokens are hashed.
-    if not _PLAIN_SESSION_ID_RE.fullmatch(raw) or looks_sensitive_identifier(raw):
+    # Only known provider id shapes pass verbatim; free text (a prompt), paths, emails, tokens and any other
+    # id-shaped string (e.g. `disclose-the-password`) are replaced by a stable hash.
+    if not _KNOWN_SESSION_ID_RE.fullmatch(raw) or looks_sensitive_identifier(raw):
         digest = hashlib.sha256(f"export-sess:{raw}".encode("utf-8", errors="replace")).hexdigest()[:12]
         return f"sess-{digest}"
     return raw
@@ -341,6 +355,11 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
         val = obj.get(sfield)
         if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
             raise ValueError(f"{source}:{line_no}: {sfield} must be a non-empty string (got {val!r})")
+        try:
+            val.encode("utf-8")
+        except UnicodeEncodeError:
+            # An escaped isolated surrogate (\ud800) parses but cannot be stored as UTF-8 (SQLite, files).
+            raise ValueError(f"{source}:{line_no}: {sfield} contains an isolated UTF-16 surrogate") from None
 
     host_tag = sanitize_host_tag(obj.get("host_tag"))
 
@@ -364,10 +383,17 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
     cost_raw = obj.get("api_equiv_cost_usd")
     if cost_raw is None:
         cost_val: Optional[float] = None
-    elif isinstance(cost_raw, bool) or not isinstance(cost_raw, (int, float)) or not math.isfinite(cost_raw) or cost_raw < 0:
-        raise ValueError(f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 (got {cost_raw!r})")
     else:
-        cost_val = float(cost_raw)
+        try:
+            if isinstance(cost_raw, bool) or not isinstance(cost_raw, (int, float)):
+                raise TypeError
+            cost_val = float(cost_raw)  # an integer beyond float range raises OverflowError here
+        except (TypeError, OverflowError):
+            cost_val = math.nan
+        if not math.isfinite(cost_val) or cost_val < 0:
+            raise ValueError(
+                f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 (got {str(cost_raw)[:40]!r})"
+            )
 
     parsed = {
         "schema_version": sv,

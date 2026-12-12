@@ -12,6 +12,8 @@ from typing import Any, Iterable, Optional
 from tokenblame.schema import SessionRecord, resolve_model_pricing
 
 BLOAT_SCHEMA_VERSION = "tokenblame-bloat/1.0"
+# Same bound as the ledger importer: larger counters are refused instead of overflowing float math.
+_MAX_COUNTER = 2**53 - 1
 
 
 def _validate_nonneg_int(val: Optional[int], name: str) -> Optional[int]:
@@ -134,6 +136,9 @@ def analyze_session_bloat(
     u_in = max(0, int(bk.get("uncached_input") or 0))
     c_wr = max(0, int(bk.get("cache_write") or 0))
     c_rd = max(0, int(bk.get("cached_read") if bk.get("cached_read") is not None else (bk.get("cache_read") or 0)))
+    for name, val in (("uncached_input", u_in), ("cache_write", c_wr), ("cached_read", c_rd)):
+        if val > _MAX_COUNTER:
+            raise ValueError(f"{name} exceeds 2**53-1; refusing a counter that cannot be priced exactly")
 
     fx = d.get("forensics") if isinstance(d.get("forensics"), dict) else {}
     trajectory = _extract_turn_trajectory(d)
