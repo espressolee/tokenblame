@@ -1,0 +1,583 @@
+"""Multi-host prompt-free and path-free 4-bucket ledger export, validation, and merge."""
+# does: export deterministic prompt-free/path-free 4-bucket JSONL ledgers and merge/dedup imported ledgers
+# inputs: measured 4-bucket sessions, optional --host-tag, --since, and repeatable --import-ledger JSONL files
+# outputs: validated JSONL ledger records and deduplicated merged SessionRecord / dict lists
+# test: python3 -I -B tests/test_v26_features.py
+# cadence: on-demand CLI (`tokenblame export-ledger`, `--import-ledger` on `build`/`quota`/`bloat`)
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+from typing import Any, Iterable, Optional
+
+from tokenblame.fsutil import open_private_file
+from tokenblame.quota import parse_iso_dt
+from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
+
+LEDGER_SCHEMA_VERSION = "tokenblame-ledger/1.0"
+
+EXPORT_KEYS = (
+    "schema_version",
+    "provider",
+    "session_id",
+    "host_tag",
+    "model",
+    "started_at",
+    "ended_at",
+    "turn_count",
+    "uncached_input",
+    "cache_write",
+    "cached_read",
+    "visible_output",
+    "reasoning_output",
+    "api_equiv_cost_usd",
+)
+
+_REQUIRED_IMPORT_KEYS = frozenset(EXPORT_KEYS) - {"host_tag"}
+_INT_FIELDS = (
+    "turn_count",
+    "uncached_input",
+    "cache_write",
+    "cached_read",
+    "visible_output",
+    "reasoning_output",
+)
+_PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+_SAFE_HOST_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+
+
+def sanitize_host_tag(host_tag: Any) -> Optional[str]:
+    """Validate an explicit host label; reject paths, booleans, and non-label characters."""
+    if host_tag is None:
+        return None
+    if isinstance(host_tag, bool) or not isinstance(host_tag, str):
+        raise ValueError(f"host_tag must be a string or null (got {host_tag!r})")
+    s = host_tag.strip()
+    if not s:
+        return None
+    if (
+        "/" in s
+        or "\\" in s
+        or "~" in s
+        or ".." in s
+        or re.match(r"^[A-Za-z]:", s)
+        or not _SAFE_HOST_TAG_RE.fullmatch(s)
+    ):
+        raise ValueError(
+            f"invalid host_tag {host_tag!r}: must be a plain label without filesystem paths"
+        )
+    return s
+
+
+def _sanitize_export_model(model: Any) -> str:
+    raw = str(model or "").strip()
+    if not raw:
+        return "unknown"
+    if _PLAIN_MODEL_RE.fullmatch(raw) and "/" not in raw and "\\" not in raw and not raw.startswith("~"):
+        return raw
+    digest = hashlib.sha256(f"export-model:{raw}".encode("utf-8", errors="replace")).hexdigest()[:6]
+    return f"local-model-{digest}"
+
+
+def _sanitize_session_id(session_id: Any) -> str:
+    raw = str(session_id or "").strip()
+    if not raw:
+        raise ValueError("session_id cannot be empty")
+    if "/" in raw or "\\" in raw or raw.startswith("~") or len(raw) > 128:
+        digest = hashlib.sha256(f"export-sess:{raw}".encode("utf-8", errors="replace")).hexdigest()[:12]
+        return f"sess-{digest}"
+    return raw
+
+
+def parse_since_epoch(
+    since: Optional[str],
+    *,
+    as_of: Optional[dt.datetime] = None,
+) -> Optional[float]:
+    """Parse `--since` as `<N>` / `<N>d` days ago or an ISO-8601 date/timestamp."""
+    if since is None:
+        return None
+    if isinstance(since, bool) or not isinstance(since, str):
+        raise ValueError(f"invalid --since value {since!r}")
+    s = since.strip()
+    if not s:
+        raise ValueError("--since cannot be empty")
+    ref = as_of if as_of is not None else dt.datetime.now(resolve_local_tz())
+    m = re.fullmatch(r"(\d+)d?", s, re.IGNORECASE)
+    if m:
+        days = int(m.group(1))
+        if days <= 0:
+            raise ValueError(f"--since days must be > 0 (got {since!r})")
+        return (ref - dt.timedelta(days=days)).timestamp()
+    try:
+        parsed = parse_iso_dt(s, default_tz=resolve_local_tz())
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid --since {since!r}: expected positive day count (e.g. '7' or '7d') or ISO-8601 timestamp"
+        ) from exc
+    return parsed.timestamp()
+
+
+def _row_to_fields(item: SessionRecord | dict[str, Any]) -> Optional[dict[str, Any]]:
+    if isinstance(item, SessionRecord):
+        if item.status != "MEASURED" or item.bucket_fidelity != "4_bucket":
+            return None
+        d = item.to_dict()
+        d["speed_tier"] = item.speed_tier
+        return d
+    if isinstance(item, dict):
+        if item.get("status") != "MEASURED" or item.get("bucket_fidelity") != "4_bucket":
+            return None
+        return item
+    return None
+
+
+def _iso_from_epoch(ep: float) -> str:
+    return dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).isoformat()
+
+
+def _extract_timestamps(d: dict[str, Any]) -> tuple[str, str, float]:
+    ep_raw = d.get("epoch_sec")
+    ep = float(ep_raw) if isinstance(ep_raw, (int, float)) and not isinstance(ep_raw, bool) and math.isfinite(ep_raw) and ep_raw > 0 else 0.0
+    ts_raw = d.get("timestamp")
+    ended_raw = d.get("ended_at")
+    started_raw = d.get("started_at")
+
+    ended_str = ended_raw if isinstance(ended_raw, str) and ended_raw.strip() else None
+    if not ended_str and isinstance(ts_raw, str) and ts_raw.strip():
+        ended_str = ts_raw.strip()
+    if not ended_str and ep > 0:
+        ended_str = _iso_from_epoch(ep)
+    if not ended_str:
+        ended_str = "1970-01-01T00:00:00+00:00"
+
+    if ep <= 0:
+        try:
+            ep = parse_iso_dt(ended_str, default_tz=dt.timezone.utc).timestamp()
+        except ValueError:
+            ep = 0.0
+
+    started_str = started_raw if isinstance(started_raw, str) and started_raw.strip() else ended_str
+    try:
+        start_ep = parse_iso_dt(started_str, default_tz=dt.timezone.utc).timestamp()
+    except ValueError:
+        start_ep = ep
+        started_str = ended_str
+    if ep > 0 and start_ep > ep:
+        started_str = ended_str
+    return started_str, ended_str, ep
+
+
+def export_ledger_records(
+    rows: Iterable[SessionRecord | dict[str, Any]],
+    *,
+    host_tag: Optional[str] = None,
+    since: Optional[str] = None,
+    as_of: Optional[dt.datetime] = None,
+) -> list[dict[str, Any]]:
+    """Build deterministic, prompt-free, path-free 4-bucket ledger rows from MEASURED 4_bucket sessions."""
+    clean_tag = sanitize_host_tag(host_tag)
+    since_ep = parse_since_epoch(since, as_of=as_of)
+
+    # Aggregate segments sharing (provider, session_id) so each exported record is unique on (provider, session_id).
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for raw in rows or ():
+        d = _row_to_fields(raw)
+        if d is None:
+            continue
+        provider = str(d.get("provider") or "").strip().lower()
+        if not provider:
+            continue
+        session_id = _sanitize_session_id(d.get("session_id"))
+        started_at, ended_at, ended_ep = _extract_timestamps(d)
+        if since_ep is not None and ended_ep < since_ep:
+            continue
+
+        bk = d.get("buckets") if isinstance(d.get("buckets"), dict) else d
+        u_in = int(bk.get("uncached_input") or 0)
+        c_wr = int(bk.get("cache_write") or 0)
+        c_rd = int(bk.get("cached_read") if bk.get("cached_read") is not None else (bk.get("cache_read") or 0))
+        v_out = int(bk.get("visible_output") or 0)
+        r_out = int(bk.get("reasoning_output") or 0)
+        turns = int(d.get("turn_count") if d.get("turn_count") is not None else (d.get("request_count") or 0))
+        model_clean = _sanitize_export_model(d.get("model"))
+        speed_tier = str(d.get("speed_tier") or "standard")
+        cost_raw = d.get("api_equiv_cost_usd")
+        if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool) and math.isfinite(cost_raw):
+            cost: Optional[float] = float(cost_raw)
+        else:
+            cost = TokenBuckets(
+                uncached_input=u_in,
+                cache_write=c_wr,
+                cached_read=c_rd,
+                visible_output=v_out,
+                reasoning_output=r_out,
+            ).estimate_cost_usd(str(d.get("model") or ""), speed_tier=speed_tier)
+
+        key = (provider, session_id)
+        cur = grouped.get(key)
+        seg_out = v_out + r_out
+        if cur is None:
+            grouped[key] = {
+                "schema_version": LEDGER_SCHEMA_VERSION,
+                "provider": provider,
+                "session_id": session_id,
+                "host_tag": clean_tag if clean_tag is not None else sanitize_host_tag(d.get("host_tag")),
+                "model": model_clean,
+                "_dom_out": seg_out,
+                "started_at": started_at,
+                "_start_ep": parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp(),
+                "ended_at": ended_at,
+                "_end_ep": ended_ep,
+                "turn_count": max(0, turns),
+                "uncached_input": max(0, u_in),
+                "cache_write": max(0, c_wr),
+                "cached_read": max(0, c_rd),
+                "visible_output": max(0, v_out),
+                "reasoning_output": max(0, r_out),
+                "api_equiv_cost_usd": cost,
+            }
+        else:
+            cur["turn_count"] += max(0, turns)
+            cur["uncached_input"] += max(0, u_in)
+            cur["cache_write"] += max(0, c_wr)
+            cur["cached_read"] += max(0, c_rd)
+            cur["visible_output"] += max(0, v_out)
+            cur["reasoning_output"] += max(0, r_out)
+            if seg_out > cur["_dom_out"]:
+                cur["model"] = model_clean
+                cur["_dom_out"] = seg_out
+            s_ep = parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp()
+            if s_ep < cur["_start_ep"]:
+                cur["_start_ep"] = s_ep
+                cur["started_at"] = started_at
+            if ended_ep > cur["_end_ep"]:
+                cur["_end_ep"] = ended_ep
+                cur["ended_at"] = ended_at
+            if cost is not None:
+                cur["api_equiv_cost_usd"] = (cur["api_equiv_cost_usd"] or 0.0) + cost
+
+    records: list[dict[str, Any]] = []
+    for rec in grouped.values():
+        cost_v = rec["api_equiv_cost_usd"]
+        records.append({
+            "schema_version": rec["schema_version"],
+            "provider": rec["provider"],
+            "session_id": rec["session_id"],
+            "host_tag": rec["host_tag"],
+            "model": rec["model"],
+            "started_at": rec["started_at"],
+            "ended_at": rec["ended_at"],
+            "turn_count": rec["turn_count"],
+            "uncached_input": rec["uncached_input"],
+            "cache_write": rec["cache_write"],
+            "cached_read": rec["cached_read"],
+            "visible_output": rec["visible_output"],
+            "reasoning_output": rec["reasoning_output"],
+            "api_equiv_cost_usd": round(cost_v, 4) if cost_v is not None else None,
+        })
+    records.sort(key=lambda r: (r["ended_at"], r["started_at"], r["provider"], r["session_id"]))
+    return records
+
+
+def write_ledger_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    """Write deterministic JSONL records to `path` with private 0600 permissions."""
+    payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+    raw = payload.encode("utf-8")
+    fd = open_private_file(Path(path), os.O_RDWR | os.O_TRUNC)
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+
+
+def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") -> dict[str, Any]:
+    """Strictly parse and validate one JSONL ledger row; raise ValueError on any violation."""
+    try:
+        obj = json.loads(raw_line)
+    except ValueError as exc:
+        raise ValueError(f"{source}:{line_no}: malformed JSON ({exc})") from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"{source}:{line_no}: ledger row must be a JSON object")
+
+    missing = sorted(_REQUIRED_IMPORT_KEYS - set(obj.keys()))
+    if missing:
+        raise ValueError(f"{source}:{line_no}: missing required keys: {', '.join(missing)}")
+
+    sv = obj.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, str) or not sv.startswith("tokenblame-ledger/"):
+        raise ValueError(f"{source}:{line_no}: unsupported schema_version {sv!r}")
+
+    for sfield in ("provider", "session_id", "model", "started_at", "ended_at"):
+        val = obj.get(sfield)
+        if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{source}:{line_no}: {sfield} must be a non-empty string (got {val!r})")
+
+    host_tag = sanitize_host_tag(obj.get("host_tag"))
+
+    try:
+        parse_iso_dt(obj["started_at"], default_tz=dt.timezone.utc)
+        ended_dt = parse_iso_dt(obj["ended_at"], default_tz=dt.timezone.utc)
+    except ValueError as exc:
+        raise ValueError(f"{source}:{line_no}: invalid timestamp ({exc})") from exc
+
+    parsed_ints: dict[str, int] = {}
+    for ifield in _INT_FIELDS:
+        v = obj.get(ifield)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise ValueError(f"{source}:{line_no}: {ifield} must be a non-negative integer (got {v!r})")
+        parsed_ints[ifield] = v
+
+    cost_raw = obj.get("api_equiv_cost_usd")
+    if cost_raw is None:
+        cost_val: Optional[float] = None
+    elif isinstance(cost_raw, bool) or not isinstance(cost_raw, (int, float)) or not math.isfinite(cost_raw) or cost_raw < 0:
+        raise ValueError(f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 (got {cost_raw!r})")
+    else:
+        cost_val = float(cost_raw)
+
+    return {
+        "schema_version": sv,
+        "provider": obj["provider"].strip().lower(),
+        "session_id": obj["session_id"].strip(),
+        "host_tag": host_tag,
+        "model": obj["model"].strip(),
+        "started_at": obj["started_at"].strip(),
+        "ended_at": obj["ended_at"].strip(),
+        "_ended_epoch": ended_dt.timestamp(),
+        **parsed_ints,
+        "api_equiv_cost_usd": cost_val,
+    }
+
+
+def load_imported_ledgers(paths: Iterable[Path]) -> list[dict[str, Any]]:
+    """Load and validate one or more exported JSONL ledger files."""
+    rows: list[dict[str, Any]] = []
+    for raw_p in paths or ():
+        p = Path(raw_p)
+        try:
+            text = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"cannot read imported ledger {p}: {exc}") from exc
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            rows.append(parse_ledger_row(stripped, line_no=lineno, source=str(p)))
+    return rows
+
+
+def _row_score_from_ledger(row: dict[str, Any]) -> tuple[int, float]:
+    total_tok = (
+        int(row["uncached_input"])
+        + int(row["cache_write"])
+        + int(row["cached_read"])
+        + int(row["visible_output"])
+        + int(row["reasoning_output"])
+    )
+    return (total_tok, float(row.get("_ended_epoch") or 0.0))
+
+
+def _session_record_score(records: list[SessionRecord]) -> tuple[int, float]:
+    total_tok = sum(r.buckets.total_measured_tokens for r in records)
+    max_ep = max((float(r.epoch_sec or 0.0) for r in records), default=0.0)
+    return (total_tok, max_ep)
+
+
+def _session_dict_score(records: list[dict[str, Any]]) -> tuple[int, float]:
+    total_tok = 0
+    max_ep = 0.0
+    for r in records:
+        bk = r.get("buckets") or {}
+        u_in = int(bk.get("uncached_input") or 0)
+        c_wr = int(bk.get("cache_write") or 0)
+        c_rd = int(bk.get("cached_read") if bk.get("cached_read") is not None else (bk.get("cache_read") or 0))
+        if bk.get("generated_output") is not None:
+            g_out = int(bk.get("generated_output") or 0)
+        else:
+            g_out = int(bk.get("visible_output") or 0) + int(bk.get("reasoning_output") or 0)
+        total_tok += u_in + c_wr + c_rd + g_out
+        ep = float(r.get("epoch_sec") or 0.0)
+        if ep <= 0 and isinstance(r.get("timestamp"), str) and r["timestamp"].strip():
+            try:
+                ep = parse_iso_dt(r["timestamp"], default_tz=dt.timezone.utc).timestamp()
+            except ValueError:
+                ep = 0.0
+        if ep > max_ep:
+            max_ep = ep
+    return (total_tok, max_ep)
+
+
+def imported_row_to_session_record(row: dict[str, Any]) -> SessionRecord:
+    """Convert a validated imported ledger row to a path-free MEASURED 4_bucket SessionRecord."""
+    ended_dt = parse_iso_dt(row["ended_at"], default_tz=dt.timezone.utc)
+    local_day = ended_dt.astimezone(resolve_local_tz()).strftime("%Y-%m-%d")
+    return SessionRecord(
+        session_id=row["session_id"],
+        provider=row["provider"],
+        model=row["model"],
+        status="MEASURED",
+        bucket_fidelity="4_bucket",
+        day=local_day,
+        timestamp=row["ended_at"],
+        epoch_sec=ended_dt.timestamp(),
+        cwd=None,
+        request_count=int(row["turn_count"]),
+        buckets=TokenBuckets(
+            uncached_input=int(row["uncached_input"]),
+            cache_write=int(row["cache_write"]),
+            cached_read=int(row["cached_read"]),
+            visible_output=int(row["visible_output"]),
+            reasoning_output=int(row["reasoning_output"]),
+        ),
+        lane=f"host:{row['host_tag']}" if row.get("host_tag") else "Non-Git",
+        host_tag=row.get("host_tag"),
+        imported_cost_usd=row.get("api_equiv_cost_usd"),
+    )
+
+
+def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
+    best: dict[tuple[str, str], dict[str, Any]] = {}
+    dups = 0
+    for r in rows:
+        key = (r["provider"], r["session_id"])
+        prev = best.get(key)
+        if prev is None:
+            best[key] = r
+        else:
+            dups += 1
+            if _row_score_from_ledger(r) > _row_score_from_ledger(prev):
+                best[key] = r
+    return best, dups
+
+
+def merge_sessions_with_ledgers(
+    local_sessions: list[SessionRecord],
+    ledger_paths: Iterable[Path],
+) -> tuple[list[SessionRecord], dict[str, Any]]:
+    """Merge local SessionRecords with imported ledger JSONL files, deduplicating by (provider, session_id)."""
+    paths = [Path(p) for p in (ledger_paths or ())]
+    if not paths:
+        return list(local_sessions), {
+            "files_imported": 0,
+            "raw_imported_rows": 0,
+            "merged_imported_sessions": 0,
+            "deduplicated_rows": 0,
+            "host_tags": [],
+        }
+    imported_raw = load_imported_ledgers(paths)
+    best_imported, imp_dups = _dedup_imported_rows(imported_raw)
+
+    local_by_key: dict[tuple[str, str], list[SessionRecord]] = {}
+    passthrough: list[SessionRecord] = []
+    for s in local_sessions:
+        if s.status == "MEASURED" and s.bucket_fidelity == "4_bucket":
+            key = (str(s.provider or "").strip().lower(), str(s.session_id or "").strip())
+            local_by_key.setdefault(key, []).append(s)
+        else:
+            passthrough.append(s)
+
+    merged: list[SessionRecord] = list(passthrough)
+    cross_dups = 0
+    added_imported = 0
+    used_hosts: set[str] = set()
+
+    for key, loc_recs in local_by_key.items():
+        imp = best_imported.pop(key, None)
+        if imp is None:
+            merged.extend(loc_recs)
+        else:
+            cross_dups += 1
+            if _row_score_from_ledger(imp) > _session_record_score(loc_recs):
+                rec = imported_row_to_session_record(imp)
+                merged.append(rec)
+                added_imported += 1
+                if rec.host_tag:
+                    used_hosts.add(rec.host_tag)
+            else:
+                merged.extend(loc_recs)
+
+    for key in sorted(best_imported):
+        rec = imported_row_to_session_record(best_imported[key])
+        merged.append(rec)
+        added_imported += 1
+        if rec.host_tag:
+            used_hosts.add(rec.host_tag)
+
+    return merged, {
+        "files_imported": len(paths),
+        "raw_imported_rows": len(imported_raw),
+        "merged_imported_sessions": added_imported,
+        "deduplicated_rows": imp_dups + cross_dups,
+        "host_tags": sorted(used_hosts),
+    }
+
+
+def merge_session_dicts_with_ledgers(
+    local_rows: list[dict[str, Any]],
+    ledger_paths: Iterable[Path],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Merge SessionRecord.to_dict() rows with imported ledgers, deduplicating by (provider, session_id)."""
+    paths = [Path(p) for p in (ledger_paths or ())]
+    if not paths:
+        return list(local_rows), {
+            "files_imported": 0,
+            "raw_imported_rows": 0,
+            "merged_imported_sessions": 0,
+            "deduplicated_rows": 0,
+            "host_tags": [],
+        }
+    imported_raw = load_imported_ledgers(paths)
+    best_imported, imp_dups = _dedup_imported_rows(imported_raw)
+
+    local_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    passthrough: list[dict[str, Any]] = []
+    for r in local_rows:
+        if r.get("status") == "MEASURED" and r.get("bucket_fidelity") == "4_bucket":
+            key = (str(r.get("provider") or "").strip().lower(), str(r.get("session_id") or "").strip())
+            local_by_key.setdefault(key, []).append(r)
+        else:
+            passthrough.append(r)
+
+    merged: list[dict[str, Any]] = list(passthrough)
+    cross_dups = 0
+    added_imported = 0
+    used_hosts: set[str] = set()
+
+    for key, loc_recs in local_by_key.items():
+        imp = best_imported.pop(key, None)
+        if imp is None:
+            merged.extend(loc_recs)
+        else:
+            cross_dups += 1
+            if _row_score_from_ledger(imp) > _session_dict_score(loc_recs):
+                rec_d = imported_row_to_session_record(imp).to_dict()
+                merged.append(rec_d)
+                added_imported += 1
+                if imp.get("host_tag"):
+                    used_hosts.add(str(imp["host_tag"]))
+            else:
+                merged.extend(loc_recs)
+
+    for key in sorted(best_imported):
+        imp = best_imported[key]
+        merged.append(imported_row_to_session_record(imp).to_dict())
+        added_imported += 1
+        if imp.get("host_tag"):
+            used_hosts.add(str(imp["host_tag"]))
+
+    return merged, {
+        "files_imported": len(paths),
+        "raw_imported_rows": len(imported_raw),
+        "merged_imported_sessions": added_imported,
+        "deduplicated_rows": imp_dups + cross_dups,
+        "host_tags": sorted(used_hosts),
+    }

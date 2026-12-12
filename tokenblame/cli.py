@@ -47,7 +47,15 @@ from tokenblame.store import (
     write_observatory_store,
 )
 from tokenblame.changes import changes_line, load_changes, record_build
+from tokenblame.bloat import analyze_bloat, format_bloat_table
 from tokenblame.columns import column_report, columns_headline
+from tokenblame.ledger import (
+    export_ledger_records,
+    merge_session_dicts_with_ledgers,
+    merge_sessions_with_ledgers,
+    sanitize_host_tag,
+    write_ledger_jsonl,
+)
 from tokenblame.optin import optional_settings_lines
 from tokenblame.quota import (
     calibrate_quota,
@@ -156,6 +164,7 @@ def build_command(
     pricing_file: Optional[Path] = None,
     quota_file: Optional[Path] = None,
     quota_opts: Optional[dict[str, Any]] = None,
+    import_ledgers: Optional[list[Path]] = None,
 ) -> dict:
     """Harvest, join and render. A `pricing_file` (no default) prices models for this build only;
     it raises ValueError before anything is written when the file is malformed."""
@@ -163,7 +172,8 @@ def build_command(
     resolved_quota = _resolve_quota_opts(quota_file=quota_file, quota_opts=quota_opts)
     with user_pricing(rates):
         result, sessions = _build_once(gwl_dir, wl_root, out_dir, wb_root, workspace_dir, shareable,
-                                       extra_scan_roots, view_mode, full_feed, quota_opts=resolved_quota)
+                                       extra_scan_roots, view_mode, full_feed, quota_opts=resolved_quota,
+                                       import_ledgers=import_ledgers)
     if rates is not None and pricing_file is not None:
         result["pricing_file"] = pricing_file_report(pricing_file, rates, sessions)
     return result
@@ -180,12 +190,14 @@ def _build_once(
     view_mode: str,
     full_feed: bool,
     quota_opts: Optional[dict[str, Any]] = None,
+    import_ledgers: Optional[list[Path]] = None,
 ) -> tuple[dict, list[SessionRecord]]:
     out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
     cache_db = harvest_cache_path(out_dir)
 
     sessions, harvest_stats = harvest_all(cache_db=cache_db)
+    sessions, ledger_stats = merge_sessions_with_ledgers(sessions, import_ledgers or ())
     commits, repo_map = load_git_worklog(gwl_dir.resolve() if gwl_dir and gwl_dir.exists() else None)
     episodes = load_episodes(wl_root if wl_root and wl_root.exists() else None)
     wb_root = resolve_wb_root(wb_root)
@@ -208,6 +220,8 @@ def _build_once(
         discover_repos=True,
         nocheat_verdicts=nocheat_verdicts,
     )
+    if ledger_stats["files_imported"] > 0:
+        ir["imported_ledgers"] = ledger_stats
     if quota_opts is not None:
         ir["quota"] = calibrate_quota(
             [s.to_dict() for s in sessions],
@@ -241,6 +255,8 @@ def _build_once(
         "columns_headline": columns_headline([r for fd in ir.get("feed", []) for r in fd.get("session_list", [])]),
         "since_last_build": since_last_build,
     }
+    if ledger_stats["files_imported"] > 0:
+        result["imported_ledgers"] = ledger_stats
     if shareable:
         s_ir = build_shareable_ir(ir)
         s_html = render_observatory_html(
@@ -311,6 +327,8 @@ def summary_command(
                 ],
                 "html_path": str(out_dir / "observatory.html"),
             }
+            if ir.get("surviving_efficiency") is not None:
+                payload["surviving_efficiency"] = ir["surviving_efficiency"]
         else:
             # Filtered aggregation directly over IR feed days
             mod_agg: dict[tuple[str, str], dict] = {}
@@ -387,6 +405,8 @@ def summary_command(
                 "top_high_burn_no_commit": burns[:5],
                 "html_path": str(out_dir / "observatory.html"),
             }
+            if ir.get("surviving_efficiency") is not None:
+                payload["surviving_efficiency"] = ir["surviving_efficiency"]
 
     # Telemetry tiers and blind-spot / non-token columns over the same window
     if sqlite_payload is not None:
@@ -786,6 +806,7 @@ def quota_command(
     as_of: Optional[str] = None,
     no_refresh: bool = False,
     as_json: bool = False,
+    import_ledgers: Optional[list[Path]] = None,
 ) -> int:
     """Calibrate weekly subscription capacity and project runway to next reset."""
     cal_path = quota_file or (out_dir / "quota_calibration.json")
@@ -814,7 +835,13 @@ def quota_command(
     eff_next = next_reset or (stored.get("next_reset") if reset_anchor is None else None)
 
     try:
-        rows = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=no_refresh)
+        try:
+            rows = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=no_refresh)
+        except ValueError:
+            if not import_ledgers:
+                raise
+            rows = []
+        rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
         payload = calibrate_quota(
             rows,
             reset_anchor=eff_anchor,
@@ -833,6 +860,83 @@ def quota_command(
     if save:
         save_quota_file(out_dir / "quota_calibration.json", payload)
     print(json.dumps(payload, indent=2) if as_json else format_quota_table(payload))
+    return 0
+
+
+def export_ledger_command(
+    out_dir: Path,
+    gwl_dir: Optional[Path],
+    wl_root: Optional[Path],
+    *,
+    output: Optional[Path] = None,
+    host_tag: Optional[str] = None,
+    since: Optional[str] = None,
+    no_refresh: bool = False,
+    as_json: bool = False,
+) -> int:
+    """Export prompt-free, path-free 4-bucket session ledger records as JSONL."""
+    try:
+        clean_tag = sanitize_host_tag(host_tag)
+        if no_refresh:
+            rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
+        else:
+            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(out_dir, 0o700)
+            rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
+        records = export_ledger_records(rows, host_tag=clean_tag, since=since)
+        if output is not None:
+            write_ledger_jsonl(output, records)
+            summary = {
+                "exported": len(records),
+                "output_path": str(output),
+                "host_tag": clean_tag,
+            }
+            if as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(f"Exported {len(records)} 4-bucket session(s) to {output}")
+        else:
+            if as_json:
+                print(json.dumps({
+                    "exported": len(records),
+                    "host_tag": clean_tag,
+                    "records": records,
+                }, indent=2))
+            else:
+                for rec in records:
+                    print(json.dumps(rec, separators=(",", ":")))
+    except ValueError as exc:
+        print(f"tokenblame export-ledger: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def bloat_command(
+    out_dir: Path,
+    gwl_dir: Optional[Path],
+    wl_root: Optional[Path],
+    *,
+    top: int = 10,
+    min_turns: int = 2,
+    seed_tokens: Optional[int] = None,
+    no_refresh: bool = False,
+    as_json: bool = False,
+    import_ledgers: Optional[list[Path]] = None,
+) -> int:
+    """Evaluate context-bloat tax and optimal new-chat break-even rotation thresholds."""
+    try:
+        try:
+            rows = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=no_refresh)
+        except ValueError:
+            if not import_ledgers:
+                raise
+            rows = []
+        rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
+        report = analyze_bloat(rows, top=top, min_turns=min_turns, seed_tokens=seed_tokens)
+    except ValueError as exc:
+        print(f"tokenblame bloat: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if as_json else format_bloat_table(report))
     return 0
 
 
@@ -885,6 +989,8 @@ def main(argv=None) -> int:
     b.add_argument("--quota-provider", type=str, default=None, help="Optional provider filter for dashboard quota card")
     b.add_argument("--quota-model", type=str, default=None, help="Optional model filter for dashboard quota card")
     b.add_argument("--quota-plan", type=str, default=None, help="Optional plan label for dashboard quota card")
+    b.add_argument("--import-ledger", type=Path, action="append", dest="import_ledgers", default=None,
+                   help="Merge prompt-free 4-bucket JSONL ledger from another host (repeatable)")
 
     s = sub.add_parser("summary", help="Print sub-10ms summary from observatory.sqlite / observatory-ir.json")
     s.add_argument("--days", type=int, default=None, help="Limit summary to last N days")
@@ -962,6 +1068,32 @@ def main(argv=None) -> int:
     q.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
     q.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
     q.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
+    q.add_argument("--import-ledger", type=Path, action="append", dest="import_ledgers", default=None,
+                   help="Merge prompt-free 4-bucket JSONL ledger from another host (repeatable)")
+
+    el = sub.add_parser("export-ledger", help="Export prompt-free, path-free 4-bucket session ledger as JSONL")
+    el.add_argument("--output", type=Path, default=None, help="Output JSONL file path (default: stdout)")
+    el.add_argument("--host-tag", type=str, default=None, help="Optional safe label for this host (no filesystem paths)")
+    el.add_argument("--since", type=str, default=None, help="Filter sessions since N days (e.g. '7' or '7d') or ISO-8601 timestamp")
+    el.add_argument("--no-refresh", action="store_true", help="Read existing store instead of re-harvesting logs")
+    el.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary (or JSON object when stdout)")
+    el.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    el.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    el.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
+    el.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
+
+    bl = sub.add_parser("bloat", help="Compute context-bloat tax and optimal new-chat break-even turn per session")
+    bl.add_argument("--top", type=int, default=10, help="Show top N bloated sessions (default: 10)")
+    bl.add_argument("--min-turns", type=int, default=2, help="Minimum session turns to evaluate (default: 2)")
+    bl.add_argument("--seed-tokens", type=int, default=None, help="Override cold-start context seed token count")
+    bl.add_argument("--no-refresh", action="store_true", help="Do not run build if observatory data is missing")
+    bl.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    bl.add_argument("--import-ledger", type=Path, action="append", dest="import_ledgers", default=None,
+                    help="Merge prompt-free 4-bucket JSONL ledger from another host (repeatable)")
+    bl.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
+    bl.add_argument("--wl-root", type=Path, default=DEFAULT_WL_ROOT, help=argparse.SUPPRESS)
+    bl.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Observatory data directory")
+    bl.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
 
     args = parser.parse_args(argv)
     tz_override = getattr(args, "tz", None)
@@ -1001,9 +1133,11 @@ def main(argv=None) -> int:
                 pricing_file=args.pricing_file,
                 quota_file=args.quota_file,
                 quota_opts=q_opts if any(v is not None for v in q_opts.values()) else None,
+                import_ledgers=args.import_ledgers,
             )
         except ValueError as exc:
-            if args.pricing_file is None and args.quota_file is None and args.reset_anchor is None and args.used_pct is None and args.usd_per_pct is None:
+            if (args.pricing_file is None and args.quota_file is None and args.reset_anchor is None
+                    and args.used_pct is None and args.usd_per_pct is None and not args.import_ledgers):
                 raise
             print(f"tokenblame: {exc}", file=sys.stderr)
             return 2
@@ -1113,6 +1247,30 @@ def main(argv=None) -> int:
             as_of=args.as_of,
             no_refresh=args.no_refresh,
             as_json=args.as_json,
+            import_ledgers=args.import_ledgers,
+        )
+    if args.cmd == "export-ledger":
+        return export_ledger_command(
+            args.out_dir,
+            args.gwl_dir,
+            args.wl_root,
+            output=args.output,
+            host_tag=args.host_tag,
+            since=args.since,
+            no_refresh=args.no_refresh,
+            as_json=args.as_json,
+        )
+    if args.cmd == "bloat":
+        return bloat_command(
+            args.out_dir,
+            args.gwl_dir,
+            args.wl_root,
+            top=args.top,
+            min_turns=args.min_turns,
+            seed_tokens=args.seed_tokens,
+            no_refresh=args.no_refresh,
+            as_json=args.as_json,
+            import_ledgers=args.import_ledgers,
         )
     return 2
 

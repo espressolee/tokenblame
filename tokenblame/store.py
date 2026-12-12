@@ -92,6 +92,8 @@ def write_observatory_store(
                 ("totals_json", json.dumps(ir.get("totals", {}))),
                 ("models_json", json.dumps(ir.get("models", []))),
                 ("futile_burn_json", json.dumps(ir.get("futile_burn", []))),
+                ("surviving_efficiency_json", json.dumps(ir.get("surviving_efficiency", {}))),
+                ("bloat_json", json.dumps(ir.get("bloat", {}))),
             ],
         )
 
@@ -100,6 +102,8 @@ def write_observatory_store(
             if s.status != "MEASURED" or s.bucket_fidelity != "4_bucket":
                 continue
             cost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
+            if cost is None and s.imported_cost_usd is not None:
+                cost = s.imported_cost_usd
             sess_rows.append((
                 s.session_id,
                 s.provider,
@@ -214,8 +218,9 @@ def query_summary_from_store(
                 totals["api_equiv_cost_usd"] = None  # no priced session: unmeasured, not $0.00
             models = json.loads(meta.get("models_json", "[]"))
             burns = json.loads(meta.get("futile_burn_json", "[]"))
+            surv_eff = json.loads(meta["surviving_efficiency_json"]) if "surviving_efficiency_json" in meta else None
             conn.close()
-            return {
+            out_all = {
                 "generated_at": meta["generated_at"],
                 "window": "all_time",
                 "totals": totals,
@@ -234,6 +239,9 @@ def query_summary_from_store(
                 ],
                 "html_path": str(html_path),
             }
+            if surv_eff is not None:
+                out_all["surviving_efficiency"] = surv_eff
+            return out_all
 
         s_clauses = ["day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'"]
         s_params: list[Any] = []
@@ -331,8 +339,9 @@ def query_summary_from_store(
                 "loop_warning": fx.get("loop_warning"),
             })
 
+        surv_eff = json.loads(meta["surviving_efficiency_json"]) if "surviving_efficiency_json" in meta else None
         conn.close()
-        return {
+        out_filt = {
             "generated_at": meta["generated_at"],
             "window": f"last_{days}_days" if days else "filtered",
             "filters": {"days": days, "lane": lane, "model": model_filter},
@@ -350,6 +359,9 @@ def query_summary_from_store(
             "top_high_burn_no_commit": burns,
             "html_path": str(html_path),
         }
+        if surv_eff is not None:
+            out_filt["surviving_efficiency"] = surv_eff
+        return out_filt
     except sqlite3.Error:
         return None
 

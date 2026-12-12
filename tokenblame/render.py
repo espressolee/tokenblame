@@ -474,6 +474,91 @@ def _quota_section(q: Any) -> str:
     )
 
 
+def _surviving_efficiency_section(eff: Any) -> str:
+    """30-day surviving code cost efficiency panel (confirmed links ONLY; small-sample guarded)."""
+    if not isinstance(eff, dict) or not eff:
+        return ""
+    models = eff.get("models") or []
+    imm = eff.get("immature_window") or {}
+    imm_commits = int(imm.get("commits") or 0)
+    if not models and imm_commits == 0:
+        return ""
+
+    rows_html = []
+    for r in models[:12]:
+        st = str(r.get("status") or "INSUFFICIENT_SAMPLE")
+        badge_cls = "ok" if st == "MEASURED" else "warn"
+        usd100 = r.get("usd_per_100_surviving_lines")
+        usd100_s = f"${float(usd100):,.2f}" if usd100 is not None else "UNMEASURED"
+        srate = r.get("survival_rate")
+        srate_s = f"{100.0 * float(srate):.1f}%" if srate is not None else "UNMEASURED"
+        rows_html.append(
+            f'<tr><td><code>{_esc(r.get("model") or "")}</code></td>'
+            f'<td><span class="badge prov-{_esc(r.get("provider") or "")}">{_esc(r.get("provider") or "")}</span></td>'
+            f'<td><span class="badge {badge_cls}">{_esc(st)}</span></td>'
+            f'<td class="num">{int(r.get("confirmed_commits") or 0):,} <span class="muted">({int(r.get("confirmed_sessions") or 0):,}s)</span></td>'
+            f'<td class="num">{int(r.get("lines_surviving_30d") or 0):,} / {int(r.get("lines_added") or 0):,}</td>'
+            f'<td class="num">{_esc(srate_s)}</td>'
+            f'<td class="num"><strong>{_esc(usd100_s)}</strong></td>'
+            f'<td class="num">{_esc(_cost_text(r.get("confirmed_cost_usd")))}</td></tr>'
+        )
+    tbody = "".join(rows_html) or '<tr><td colspan="8" class="muted">No mature confirmed commits (&gt;=30d) measured yet.</td></tr>'
+    imm_note = (
+        f' · <code>IMMATURE_WINDOW</code> (&lt;{int(eff.get("min_age_days") or 30)}d): {imm_commits:,} confirmed commits kept separate'
+        if imm_commits > 0 else ""
+    )
+    return (
+        '<section class="panel" id="surviving-efficiency">'
+        '<div class="panel-head">'
+        '<div><h2>30d Surviving Code Cost Efficiency (Confirmed Links Only)</h2>'
+        f'<div class="sub">Causal purity: EXACT_HOOK_OID + GIT_SHA_META only · Small-sample guard: &gt;={int(eff.get("min_confirmed_commits") or 5)} mature commits &amp; &gt;={int(eff.get("min_surviving_lines") or 100)} surviving lines{imm_note}</div>'
+        '</div></div>'
+        '<div class="table-scroll"><table class="tele-table">'
+        '<thead><tr><th>Model</th><th>Provider</th><th>Status</th><th class="num">Confirmed</th>'
+        '<th class="num">Surviving / Added</th><th class="num">30d Rate</th><th class="num">$/100 Surviving</th><th class="num">Confirmed Cost</th></tr></thead>'
+        f'<tbody>{tbody}</tbody></table></div></section>'
+    )
+
+
+def _bloat_section(bloat: Any) -> str:
+    """Context-Bloat Tax & Optimal new-chat Break-Even summary panel."""
+    if not isinstance(bloat, dict) or not bloat or int(bloat.get("evaluated_sessions") or 0) == 0:
+        return ""
+    top_rows = bloat.get("top_sessions") or []
+    rows_html = []
+    for r in top_rows[:10]:
+        be_turn = r.get("break_even_turn")
+        be_s = f"turn {int(be_turn)}" if be_turn is not None else "below"
+        sid_short = str(r.get("session_id") or "")[:10]
+        rows_html.append(
+            f'<tr><td><code>{_esc(r.get("model") or "")}</code></td>'
+            f'<td class="muted">#{_esc(sid_short)}</td>'
+            f'<td class="num">{int(r.get("turn_count") or 0):,}</td>'
+            f'<td class="num">{_fmt_tok(int(r.get("seed_tokens") or 0))}</td>'
+            f'<td class="num">{_esc(be_s)}</td>'
+            f'<td class="num">{_esc(_cost_text(r.get("context_bloat_tax_usd")))}</td>'
+            f'<td class="num"><strong>{_esc(_cost_text(r.get("estimated_rotations_recoverable_usd")))}</strong></td></tr>'
+        )
+    tbody = "".join(rows_html) or '<tr><td colspan="7" class="muted">No multi-turn sessions evaluated.</td></tr>'
+    return (
+        '<section class="panel" id="context-bloat">'
+        '<div class="panel-head">'
+        '<div><h2>Context-Bloat Tax &amp; Rotation Break-Even</h2>'
+        '<div class="sub">Optimal <code>new-chat</code> break-even where cumulative excess cache_read tax exceeds cold-start seed write cost</div></div>'
+        '</div>'
+        '<div class="tele-kpis">'
+        + _tele_kpi(_cost_text(bloat.get("total_context_bloat_tax_usd")), "context bloat tax")
+        + _tele_kpi(_cost_text(bloat.get("total_estimated_rotations_recoverable_usd")), "recoverable via rotations")
+        + _tele_kpi(f'{int(bloat.get("sessions_past_break_even") or 0):,} / {int(bloat.get("evaluated_sessions") or 0):,}', "sessions past break-even")
+        + _tele_kpi(_fmt_tok(int(bloat.get("total_excess_cache_read_tokens") or 0)), "excess cache_read")
+        + '</div>'
+        '<div class="table-scroll"><table class="tele-table">'
+        '<thead><tr><th>Model</th><th>Session</th><th class="num">Turns</th><th class="num">Seed</th>'
+        '<th class="num">Break-Even</th><th class="num">Bloat Tax</th><th class="num">Recoverable</th></tr></thead>'
+        f'<tbody>{tbody}</tbody></table></div></section>'
+    )
+
+
 def _feed_window(feed: list[dict[str, Any]], feed_days: Optional[int]) -> list[dict[str, Any]]:
     """Feed days within `feed_days` calendar days of the newest feed day (None or <= 0: all days)."""
     if not feed_days or feed_days <= 0 or not feed:
@@ -929,6 +1014,10 @@ def render_observatory_html(
     telemetry_html = _telemetry_section(tiers)
     quota_sec = _quota_section(quota if quota is not None else ir.get("quota"))
     quota_html = f"\n\n  {quota_sec}" if quota_sec else ""
+    eff_sec = _surviving_efficiency_section(ir.get("surviving_efficiency"))
+    eff_html = f"\n\n  {eff_sec}" if eff_sec else ""
+    bloat_sec = _bloat_section(ir.get("bloat"))
+    bloat_html = f"\n\n  {bloat_sec}" if bloat_sec else ""
 
     right_panel_html = (
         '<div class="panel">'
@@ -1110,7 +1199,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
     {right_panel_html}
   </section>
 
-  {telemetry_html}{quota_html}
+  {telemetry_html}{quota_html}{eff_html}{bloat_html}
 
   <section class="panel controls">
     <div class="toolbar">

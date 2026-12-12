@@ -1,4 +1,4 @@
-# TokenBlame (`v2.3.0`)
+# TokenBlame (`v2.6.0`)
 
 **What's the estimated cost of your AI coding, and how much of that AI-assisted code is still there 30, 60, and 90 days after it's committed?**\
 *TokenBlame estimates cost at API rates and samples commits to show how many added lines remain at each interval. It also shows how many commits it measured out of those eligible.*
@@ -19,7 +19,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v2.3.0`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v2.6.0`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
@@ -72,6 +72,14 @@ tokenblame summary --days 30 --lane my-repo --json
 # Calibrate weekly subscription capacity & project runway (see docs/quota-calibration.md):
 tokenblame quota --reset-anchor "Sat 18:00 +08:00" --used-pct 42 --save
 tokenblame build --quota-file ~/.local/share/tokenblame/quota_calibration.json
+
+# Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines:
+tokenblame export-ledger --host-tag linux-gpu --since 30 --output remote.jsonl
+tokenblame build --import-ledger remote.jsonl --shareable
+tokenblame quota --import-ledger remote.jsonl
+
+# Compute context-bloat tax & optimal new-chat break-even turn:
+tokenblame bloat --top 10 --min-turns 5 --json
 
 # Check environment, detected agent logs, timezone, and hook status:
 tokenblame doctor

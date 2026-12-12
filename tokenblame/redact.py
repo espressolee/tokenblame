@@ -198,6 +198,13 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         if b.get("lane") and str(b["lane"]) not in GENERIC_LANES:
             lane_freq[str(b["lane"])] += 1
 
+    for br in ((out.get("bloat") or {}).get("top_sessions") or []):
+        if isinstance(br, dict):
+            if br.get("repo_name"):
+                repo_freq[str(br["repo_name"])] += 1
+            if br.get("lane") and str(br["lane"]) not in GENERIC_LANES:
+                lane_freq[str(br["lane"])] += 1
+
     for rrow in out.get("repo_leaderboard", []):
         if rrow.get("repo_name"):
             repo_freq[str(rrow["repo_name"])] += 1
@@ -250,6 +257,8 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
     def scrub_session(s: dict[str, Any]) -> None:
         s["session_id"] = _hash_token("sess", str(s.get("session_id") or ""), eff_salt, 8)
         s["provider"] = _public_provider(s.get("provider")) or _CUSTOM_PUBLIC_NAME
+        if s.get("host_tag"):
+            s["host_tag"] = _hash_token("host", str(s["host_tag"]), eff_salt, 6)
         if s.get("parent_session_id"):
             s["parent_session_id"] = _hash_token("sess", str(s["parent_session_id"]), eff_salt, 8)
         s["cwd"] = None
@@ -325,6 +334,31 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         q["plan"] = _public_plan(q.get("plan"))
         if isinstance(q.get("filters"), dict):
             q["filters"]["provider"] = _public_provider(q["filters"].get("provider"))
+
+    if isinstance(out.get("bloat"), dict):
+        bl = out["bloat"]
+        for br in bl.get("top_sessions") or []:
+            if not isinstance(br, dict):
+                continue
+            br["session_id"] = _hash_token("sess", str(br.get("session_id") or ""), eff_salt, 8)
+            br["provider"] = _public_provider(br.get("provider")) or _CUSTOM_PUBLIC_NAME
+            br["repo_name"] = map_repo(br.get("repo_name"))
+            br["lane"] = map_lane(br.get("lane"))
+            if br.get("host_tag"):
+                br["host_tag"] = _hash_token("host", str(br["host_tag"]), eff_salt, 6)
+
+    if isinstance(out.get("surviving_efficiency"), dict):
+        se = out["surviving_efficiency"]
+        for mr in se.get("models") or []:
+            if isinstance(mr, dict):
+                mr["provider"] = _public_provider(mr.get("provider")) or _CUSTOM_PUBLIC_NAME
+        for mr in (se.get("by_model") or {}).values():
+            if isinstance(mr, dict):
+                mr["provider"] = _public_provider(mr.get("provider")) or _CUSTOM_PUBLIC_NAME
+
+    if isinstance(out.get("imported_ledgers"), dict):
+        il = out["imported_ledgers"]
+        il["host_tags"] = [_hash_token("host", str(h), eff_salt, 6) for h in (il.get("host_tags") or [])]
 
     # A model id that is a path, URL or `vendor/name` (e.g. a local OpenCode model file) becomes `local-model-<hash>`
     return _scrub_model_ids(out, eff_salt)

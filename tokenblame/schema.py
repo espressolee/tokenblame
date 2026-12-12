@@ -376,6 +376,8 @@ class SessionRecord:
     outcome_durability: str = "N/A"  # ACTIVE | PARTIAL_REVERT | REVERTED | N/A
     forensics: Optional[dict[str, Any]] = None
     protective_basis: Optional[str] = None  # CONFIGURED_PATH | AUDIT_PATH when attribution == PROTECTIVE_VERDICT
+    host_tag: Optional[str] = None
+    imported_cost_usd: Optional[float] = None
 
     def to_dict(self) -> dict[str, Any]:
         _, pricing_source = resolve_model_pricing(self.model, speed_tier=self.speed_tier)
@@ -384,6 +386,13 @@ class SessionRecord:
             if self.status == "MEASURED" and self.bucket_fidelity == "4_bucket"
             else None
         )
+        if (
+            cost is None
+            and self.imported_cost_usd is not None
+            and self.status == "MEASURED"
+            and self.bucket_fidelity == "4_bucket"
+        ):
+            cost = self.imported_cost_usd
         est_tokens = (
             {
                 "input": self.estimated_input_tokens,
@@ -403,6 +412,7 @@ class SessionRecord:
             "day": self.day,
             "timestamp": self.timestamp,
             "epoch_sec": round(self.epoch_sec, 3),
+            "host_tag": self.host_tag,
             "cwd": self.cwd,
             "canonical_repo_root": self.canonical_repo_root,
             "git_sha": self.git_sha,

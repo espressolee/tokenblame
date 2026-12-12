@@ -42,10 +42,12 @@ from tokenblame.schema import (
     resolve_local_tz,
     unknown_model_for,
 )
+from tokenblame.bloat import analyze_bloat
 from tokenblame.survival import (
     REVERT_SUBJ_RE,
     _empty_coverage,
     _merge_coverage,
+    compute_surviving_efficiency,
     measure_30d_line_survival,
     measure_cohort_line_survival,
     scan_repo_reverts,
@@ -1196,6 +1198,7 @@ def build_observatory_ir(
     sampled_30d_surviving = 0
     sampled_30d_unobserved = 0
     per_repo_line_surv: dict[str, tuple[int, int]] = {}
+    t30d_per_oid: dict[str, dict[str, int]] = {}
     cohort_agg: dict[str, dict[str, Any]] = {
         f"t{h}d": {
             "horizon_days": h,
@@ -1250,9 +1253,8 @@ def build_observatory_ir(
                 ref_key = _repo_cache_key(rroot, head_oid, _worktree_heads(rroot))
                 surv_cache_key = f"{ref_key}|asof:{as_of_day}|oids:{oids_digest}|diff:{DIFF_ALGORITHM}"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
-                # historical_v4 adds PENDING_UNMERGED (v3: coverage counters); older cached entries are
-                # recomputed, not guessed (they scored unmerged-branch commits as 0% surviving)
-                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v4":
+                # historical_v5 adds per_oid on cohorts (v4: PENDING_UNMERGED; v3: coverage counters)
+                if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v5":
                     rev_map = (cached_surv or {}).get("reverts") if cached_surv else scan_repo_reverts(rroot, commits_grouped_by_repo[rroot])
                     lsurv = (
                         measure_30d_line_survival(rroot, recent_ai, snapshot_oid=head_oid)
@@ -1262,7 +1264,7 @@ def build_observatory_ir(
                     cohorts_r = measure_cohort_line_survival(
                         rroot, all_ai_repo, as_of_epoch=eff_as_of_ep, ref=head_oid
                     )
-                    cached_surv = {"cohort_schema": "historical_v4", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
+                    cached_surv = {"cohort_schema": "historical_v5", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
                     if scache is not None:
                         scache.put_repo_survival(rroot, surv_cache_key, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
@@ -1277,6 +1279,11 @@ def build_observatory_ir(
                 sampled_30d_unobserved += r_unobs
                 _merge_coverage(head_cov, ls)
                 for ck, cv in (cached_surv.get("cohorts") or {}).items():
+                    if ck == "t30d" and isinstance(cv, dict):
+                        for p_oid, p_stats in (cv.get("per_oid") or {}).items():
+                            cur_p = t30d_per_oid.setdefault(p_oid, {"added": 0, "surviving": 0})
+                            cur_p["added"] += int(p_stats.get("added") or 0)
+                            cur_p["surviving"] += int(p_stats.get("surviving") or 0)
                     if ck in cohort_agg and isinstance(cv, dict):
                         _merge_coverage(cohort_agg[ck], cv)
                         cohort_agg[ck]["unobserved_commits"] += int(cv.get("unobserved_commits") or 0)
@@ -1431,6 +1438,8 @@ def build_observatory_ir(
 
         total_buckets.add(s.buckets)
         scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
+        if scost is None and s.imported_cost_usd is not None:
+            scost = s.imported_cost_usd
         if scost is not None:
             total_cost_usd += scost
             total_has_cost = True
@@ -1673,6 +1682,8 @@ def build_observatory_ir(
         rrec["generated_output"] += s.buckets.generated_output
         # Honest null: a spend with no priced session behind it stays unmeasured (None), never $0.00.
         scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
+        if scost is None and s.imported_cost_usd is not None:
+            scost = s.imported_cost_usd
         if s.attribution == "VERIFIED_OUTCOME":
             rrec["verified_sessions"] += 1
             if scost is not None:
@@ -1762,6 +1773,16 @@ def build_observatory_ir(
             "tier0_findings_flagged": nc_t0,
         }
 
+    feed_session_rows = [r for fd in feed_days for r in fd["session_list"]]
+    surviving_efficiency = compute_surviving_efficiency(
+        sessions,
+        commits_by_oid,
+        t30d_per_oid,
+        as_of_epoch=eff_as_of_ep,
+        min_age_days=30,
+    )
+    bloat_summary = analyze_bloat(feed_session_rows, top=10, min_turns=2)
+
     return {
         "schema": SCHEMA_VERSION,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1792,6 +1813,8 @@ def build_observatory_ir(
             "commit_stage_counts": commit_stage_counts,
         },
         "models": model_rows,
+        "surviving_efficiency": surviving_efficiency,
+        "bloat": bloat_summary,
         "repo_leaderboard": repo_leaderboard[:25],
         "nocheat_summary": nc_summary,
         "heatmap": heatmap_days,
@@ -1799,5 +1822,5 @@ def build_observatory_ir(
         "burden_episodes": burden_episodes[:25],
         "feed": feed_days,
         # Two-tier telemetry over all measured 4-bucket sessions (all-time; `summary` recomputes per window)
-        **telemetry_tiers([r for fd in feed_days for r in fd["session_list"]]),
+        **telemetry_tiers(feed_session_rows),
     }

@@ -6,9 +6,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
+
+CONFIRMED_CAUSALITY_TIERS = frozenset({"EXACT_HOOK_OID", "GIT_SHA_META"})
 
 
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
@@ -618,6 +620,7 @@ def measure_cohort_line_survival(
                 "unobserved_commits": 0,
                 "snapshots_evaluated": [],
                 "retention_pct": None,
+                "per_oid": {},
                 **_empty_coverage(),
                 "fallback_used": False,
                 "coverage_schema": "v2",
@@ -643,6 +646,7 @@ def measure_cohort_line_survival(
         unobs_lines = 0
         unobs_commits = 0
         by_snapshot: dict[str, list[str]] = defaultdict(list)
+        per_oid_h: dict[str, dict[str, int]] = {}
         cov = _empty_coverage()
         cov["eligible_commits"] = len(matured_pairs)
         cov["selected_commits"] = len(matured_pairs[:max_commits])
@@ -667,6 +671,10 @@ def measure_cohort_line_survival(
             surv_n += int(res.get("surviving_lines") or 0)
             unobs_lines += int(res.get("unobserved_lines") or 0)
             unobs_commits += int(res.get("unobserved_commits") or 0)
+            for oid, oid_stats in (res.get("per_oid") or {}).items():
+                cur = per_oid_h.setdefault(oid, {"added": 0, "surviving": 0})
+                cur["added"] += int(oid_stats.get("added") or 0)
+                cur["surviving"] += int(oid_stats.get("surviving") or 0)
             # path totals are path-snapshot observations (one per path per evaluated snapshot)
             for k in ("measured_commits", "changed_paths", "eligible_paths", "selected_paths", "measured_paths",
                       "unobserved_paths", "fallback_commits", "pending_unmerged_commits", "pending_unmerged_lines"):
@@ -697,5 +705,164 @@ def measure_cohort_line_survival(
             "unobserved_commits": unobs_commits,
             "snapshots_evaluated": sorted(by_snapshot.keys())[:10],
             "retention_pct": round(100.0 * surv_n / add_n, 2) if add_n > 0 else None,
+            "per_oid": per_oid_h,
         }
     return out
+
+
+def compute_surviving_efficiency(
+    sessions: Iterable[Any],
+    commits_by_oid: dict[str, dict[str, Any]],
+    per_oid_survival: dict[str, dict[str, int]],
+    *,
+    as_of_epoch: float,
+    min_age_days: int = 30,
+    min_confirmed_commits: int = 5,
+    min_surviving_lines: int = 100,
+) -> dict[str, Any]:
+    """Compute per-model cost per 100 surviving lines at >= min_age_days using confirmed links ONLY.
+
+    Strictly includes only EXACT_HOOK_OID and GIT_SHA_META; TIME_WINDOW_HEURISTIC and unconfirmed
+    matches are excluded. Immature (< min_age_days) confirmed commits are reported separately under
+    `immature_window` with status IMMATURE_WINDOW. Models with < min_confirmed_commits or
+    < min_surviving_lines are guarded with status INSUFFICIENT_SAMPLE and usd_per_100_surviving_lines=None.
+    """
+    min_age_sec = float(min_age_days) * 86400.0
+    mature_by_model: dict[str, dict[str, Any]] = {}
+    imm_by_model: dict[str, dict[str, Any]] = {}
+
+    for s in sessions or ():
+        if isinstance(s, dict):
+            status = s.get("status")
+            fidelity = s.get("bucket_fidelity")
+            tier = s.get("causality_tier")
+            model = str(s.get("model") or "")
+            provider = str(s.get("provider") or "")
+            linked_oids = list(s.get("linked_oids") or [])
+            scost = s.get("api_equiv_cost_usd")
+        else:
+            status = s.status
+            fidelity = s.bucket_fidelity
+            tier = s.causality_tier
+            model = str(s.model or "")
+            provider = str(s.provider or "")
+            linked_oids = list(s.linked_oids or [])
+            scost = s.buckets.estimate_cost_usd(s.model, speed_tier=s.speed_tier)
+            if scost is None and getattr(s, "imported_cost_usd", None) is not None:
+                scost = s.imported_cost_usd
+
+        if status != "MEASURED" or fidelity != "4_bucket":
+            continue
+        if tier not in CONFIRMED_CAUSALITY_TIERS or not linked_oids or not model:
+            continue
+
+        mature_measured: list[str] = []
+        immature: list[str] = []
+        for oid in linked_oids:
+            c = commits_by_oid.get(oid)
+            c_ep = float((c or {}).get("committer_epoch") or (c or {}).get("epoch_sec") or 0.0)
+            if c_ep <= 0.0:
+                continue
+            if (as_of_epoch - c_ep) >= min_age_sec:
+                if oid in per_oid_survival:
+                    mature_measured.append(oid)
+            else:
+                immature.append(oid)
+
+        if immature:
+            im = imm_by_model.setdefault(model, {"oids": set(), "sessions": 0})
+            im["oids"].update(immature)
+            im["sessions"] += 1
+
+        if mature_measured:
+            mm = mature_by_model.setdefault(
+                model,
+                {
+                    "model": model,
+                    "provider_counts": Counter(),
+                    "confirmed_oids": set(),
+                    "confirmed_sessions": 0,
+                    "confirmed_cost_usd": 0.0,
+                    "has_cost": False,
+                },
+            )
+            mm["provider_counts"][provider] += 1
+            mm["confirmed_oids"].update(mature_measured)
+            mm["confirmed_sessions"] += 1
+            if scost is not None:
+                alloc = float(scost) * (len(mature_measured) / float(len(linked_oids)))
+                mm["confirmed_cost_usd"] += alloc
+                mm["has_cost"] = True
+
+    model_rows: list[dict[str, Any]] = []
+    for model, mm in mature_by_model.items():
+        oids = mm["confirmed_oids"]
+        confirmed_commits = len(oids)
+        lines_added = sum(int(per_oid_survival[o].get("added") or 0) for o in oids)
+        lines_surv = sum(int(per_oid_survival[o].get("surviving") or 0) for o in oids)
+        surv_rate = round(lines_surv / float(lines_added), 4) if lines_added > 0 else None
+        confirmed_cost = round(mm["confirmed_cost_usd"], 4) if mm["has_cost"] else None
+
+        if confirmed_commits < min_confirmed_commits or lines_surv < min_surviving_lines:
+            row_status = "INSUFFICIENT_SAMPLE"
+            usd_per_100: Optional[float] = None
+        elif confirmed_cost is None:
+            row_status = "UNPRICED"
+            usd_per_100 = None
+        else:
+            row_status = "MEASURED"
+            usd_per_100 = round((confirmed_cost / float(lines_surv)) * 100.0, 4)
+
+        dom_provider = mm["provider_counts"].most_common(1)[0][0] if mm["provider_counts"] else "unknown"
+        imm_info = imm_by_model.get(model)
+        model_rows.append({
+            "model": model,
+            "provider": dom_provider,
+            "status": row_status,
+            "confirmed_commits": confirmed_commits,
+            "confirmed_sessions": mm["confirmed_sessions"],
+            "confirmed_cost_usd": confirmed_cost,
+            "lines_added": lines_added,
+            "lines_surviving_30d": lines_surv,
+            "survival_rate": surv_rate,
+            "usd_per_100_surviving_lines": usd_per_100,
+            "immature_commits": len(imm_info["oids"]) if imm_info else 0,
+            "immature_sessions": imm_info["sessions"] if imm_info else 0,
+        })
+
+    model_rows.sort(
+        key=lambda r: (
+            0 if r["status"] == "MEASURED" else 1,
+            r["usd_per_100_surviving_lines"] if r["usd_per_100_surviving_lines"] is not None else float("inf"),
+            -int(r["lines_surviving_30d"]),
+            r["model"],
+        )
+    )
+
+    imm_models = {
+        m: {
+            "model": m,
+            "status": "IMMATURE_WINDOW",
+            "commits": len(v["oids"]),
+            "sessions": v["sessions"],
+        }
+        for m, v in sorted(imm_by_model.items())
+    }
+    all_imm_oids = {o for v in imm_by_model.values() for o in v["oids"]}
+
+    return {
+        "schema": "tokenblame-surviving-efficiency/1.0",
+        "min_age_days": min_age_days,
+        "min_confirmed_commits": min_confirmed_commits,
+        "min_surviving_lines": min_surviving_lines,
+        "allowed_causality_tiers": sorted(CONFIRMED_CAUSALITY_TIERS),
+        "models": model_rows,
+        "by_model": {r["model"]: r for r in model_rows},
+        "immature_window": {
+            "status": "IMMATURE_WINDOW",
+            "min_age_days": min_age_days,
+            "commits": len(all_imm_oids),
+            "sessions": sum(v["sessions"] for v in imm_by_model.values()),
+            "by_model": imm_models,
+        },
+    }
