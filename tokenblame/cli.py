@@ -693,6 +693,10 @@ def precheck_burn_command(
     pending_path.write_text(json.dumps(alert_payload, indent=2), encoding="utf-8")
     os.chmod(pending_path, 0o600)
 
+    # Emit the decision BEFORE the dedup write: an interruption (timeout kill, closed pipe) between the two
+    # re-emits the alert on the next check (at-least-once) instead of suppressing keys that never reached the caller.
+    print(alert_payload["alert_text_ko"] if out_format == "ko" else json.dumps(alert_payload, indent=2), flush=True)
+
     if not defer_ack:
         updated_keys = (alerted_keys + new_keys)[-2000:]
         state_path.write_text(json.dumps({"alerted_keys": updated_keys}, indent=2), encoding="utf-8")
@@ -708,7 +712,6 @@ def precheck_burn_command(
         new_generated_output=new_output,
         new_api_equiv_cost_usd=alert_payload["new_api_equiv_cost_usd"],
     )
-    print(alert_payload["alert_text_ko"] if out_format == "ko" else json.dumps(alert_payload, indent=2))
     return 0
 
 
