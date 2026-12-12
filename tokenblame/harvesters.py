@@ -25,7 +25,8 @@ CACHE_SCHEMA_VERSION = 2
 # v2.3: new parsed fields (result_candidates, forensics turns/early_turns/max_streak/max_repeat, Claude
 # thinking/ttl/compactions, thinking char fallback, Antigravity per-step-day split); v2.2 rows must re-parse.
 # v2.4: forensics.retry_window (windowed RETRY_LOOP from per-turn tool outcomes); v2.3 rows must re-parse.
-PARSER_REVISION = "v2.4"
+# v2.6: aligned with TokenBlame v2.6.0 release.
+PARSER_REVISION = "v2.6"
 COMMIT_STDOUT_RE = re.compile(
     r"\[(?:[\w./-]+(?:\s+\(root-commit\))?|detached HEAD)\s+([0-9a-f]{7,40})\]\s+\S"
 )

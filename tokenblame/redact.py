@@ -112,6 +112,26 @@ def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
 # A plain model id (`claude-opus-5-5`, `gemini-2.5-pro`, `qwen3:8b`, `x@2025`). Anything else, such as a local model
 # file path, a URL or a `vendor/name` id, can carry a user, host or directory name and is replaced when shared.
 _PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+# Shapes that a plain id regex still lets through but that carry personal or secret bytes:
+# an email address, or a credential with a well-known vendor prefix (`sk-...`, `ghp_...`, a JWT, ...).
+# Prefixes match case-insensitively (`SK-...`, `Ghp_...`): over-scrubbing a model id costs a readable label only.
+_EMAIL_LIKE_RE = re.compile(r"[^@\s]+@[^@\s]*\.[A-Za-z]{2,}")
+_SECRET_LIKE_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]"
+    r"|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|AIza[0-9A-Za-z_-]{8}"
+    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\.",
+    re.IGNORECASE,
+)
+
+
+def looks_sensitive_identifier(text: str) -> bool:
+    """True when an id-shaped string looks like an email address or a credential token."""
+    return bool(_EMAIL_LIKE_RE.search(text) or _SECRET_LIKE_RE.search(text))
+
+
+def is_plain_model_id(text: str) -> bool:
+    """A model id that may be shown verbatim: plain id characters and no email/credential shape."""
+    return bool(text) and bool(_PLAIN_MODEL_RE.fullmatch(text)) and not looks_sensitive_identifier(text)
 
 
 def _model_ids(obj: Any, found: set[str]) -> None:
@@ -146,7 +166,7 @@ def _replace_text(obj: Any, mapping: list[tuple[str, str]]) -> Any:
 def _scrub_model_ids(out: dict[str, Any], salt: str) -> dict[str, Any]:
     found: set[str] = set()
     _model_ids(out, found)
-    unsafe = sorted((m for m in found if m and not _PLAIN_MODEL_RE.fullmatch(m)), key=len, reverse=True)
+    unsafe = sorted((m for m in found if m and not is_plain_model_id(m)), key=len, reverse=True)
     if not unsafe:
         return out
     return _replace_text(out, [(m, _hash_token("local-model", m, salt, 6)) for m in unsafe])
@@ -197,6 +217,13 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
             repo_freq[str(b["repo_name"])] += 1
         if b.get("lane") and str(b["lane"]) not in GENERIC_LANES:
             lane_freq[str(b["lane"])] += 1
+
+    for br in ((out.get("bloat") or {}).get("top_sessions") or []):
+        if isinstance(br, dict):
+            if br.get("repo_name"):
+                repo_freq[str(br["repo_name"])] += 1
+            if br.get("lane") and str(br["lane"]) not in GENERIC_LANES:
+                lane_freq[str(br["lane"])] += 1
 
     for rrow in out.get("repo_leaderboard", []):
         if rrow.get("repo_name"):
@@ -250,6 +277,8 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
     def scrub_session(s: dict[str, Any]) -> None:
         s["session_id"] = _hash_token("sess", str(s.get("session_id") or ""), eff_salt, 8)
         s["provider"] = _public_provider(s.get("provider")) or _CUSTOM_PUBLIC_NAME
+        if s.get("host_tag"):
+            s["host_tag"] = _hash_token("host", str(s["host_tag"]), eff_salt, 6)
         if s.get("parent_session_id"):
             s["parent_session_id"] = _hash_token("sess", str(s["parent_session_id"]), eff_salt, 8)
         s["cwd"] = None
@@ -325,6 +354,31 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         q["plan"] = _public_plan(q.get("plan"))
         if isinstance(q.get("filters"), dict):
             q["filters"]["provider"] = _public_provider(q["filters"].get("provider"))
+
+    if isinstance(out.get("bloat"), dict):
+        bl = out["bloat"]
+        for br in bl.get("top_sessions") or []:
+            if not isinstance(br, dict):
+                continue
+            br["session_id"] = _hash_token("sess", str(br.get("session_id") or ""), eff_salt, 8)
+            br["provider"] = _public_provider(br.get("provider")) or _CUSTOM_PUBLIC_NAME
+            br["repo_name"] = map_repo(br.get("repo_name"))
+            br["lane"] = map_lane(br.get("lane"))
+            if br.get("host_tag"):
+                br["host_tag"] = _hash_token("host", str(br["host_tag"]), eff_salt, 6)
+
+    if isinstance(out.get("surviving_efficiency"), dict):
+        se = out["surviving_efficiency"]
+        for mr in se.get("models") or []:
+            if isinstance(mr, dict):
+                mr["provider"] = _public_provider(mr.get("provider")) or _CUSTOM_PUBLIC_NAME
+        for mr in (se.get("by_model") or {}).values():
+            if isinstance(mr, dict):
+                mr["provider"] = _public_provider(mr.get("provider")) or _CUSTOM_PUBLIC_NAME
+
+    if isinstance(out.get("imported_ledgers"), dict):
+        il = out["imported_ledgers"]
+        il["host_tags"] = [_hash_token("host", str(h), eff_salt, 6) for h in (il.get("host_tags") or [])]
 
     # A model id that is a path, URL or `vendor/name` (e.g. a local OpenCode model file) becomes `local-model-<hash>`
     return _scrub_model_ids(out, eff_salt)

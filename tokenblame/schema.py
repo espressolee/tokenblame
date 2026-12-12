@@ -376,14 +376,22 @@ class SessionRecord:
     outcome_durability: str = "N/A"  # ACTIVE | PARTIAL_REVERT | REVERTED | N/A
     forensics: Optional[dict[str, Any]] = None
     protective_basis: Optional[str] = None  # CONFIGURED_PATH | AUDIT_PATH when attribution == PROTECTIVE_VERDICT
+    host_tag: Optional[str] = None
+    imported_cost_usd: Optional[float] = None
+    # Imported ledger rows only: the source host's session start (to_dict() adds `started_at` only when set).
+    imported_started_at: Optional[str] = None
+
+    def session_cost_usd(self) -> Optional[float]:
+        """Recorded cost of an imported row when present, else the local rate-card estimate."""
+        if self.status != "MEASURED" or self.bucket_fidelity != "4_bucket":
+            return None
+        if self.imported_cost_usd is not None:
+            return self.imported_cost_usd
+        return self.buckets.estimate_cost_usd(self.model, speed_tier=self.speed_tier)
 
     def to_dict(self) -> dict[str, Any]:
         _, pricing_source = resolve_model_pricing(self.model, speed_tier=self.speed_tier)
-        cost = (
-            self.buckets.estimate_cost_usd(self.model, speed_tier=self.speed_tier)
-            if self.status == "MEASURED" and self.bucket_fidelity == "4_bucket"
-            else None
-        )
+        cost = self.session_cost_usd()
         est_tokens = (
             {
                 "input": self.estimated_input_tokens,
@@ -393,7 +401,7 @@ class SessionRecord:
             if self.bucket_fidelity == "estimated_transcript"
             else None
         )
-        return {
+        d = {
             "session_id": self.session_id,
             "provider": self.provider,
             "model": self.model,
@@ -403,6 +411,7 @@ class SessionRecord:
             "day": self.day,
             "timestamp": self.timestamp,
             "epoch_sec": round(self.epoch_sec, 3),
+            "host_tag": self.host_tag,
             "cwd": self.cwd,
             "canonical_repo_root": self.canonical_repo_root,
             "git_sha": self.git_sha,
@@ -429,3 +438,7 @@ class SessionRecord:
             "forensics": self.forensics,
             "protective_basis": self.protective_basis,
         }
+        if self.imported_started_at:
+            # Imported rows keep the source host's start through the IR and the SQLite session_json.
+            d["started_at"] = self.imported_started_at
+        return d
