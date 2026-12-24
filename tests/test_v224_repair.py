@@ -14,8 +14,19 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from tokenblame.joiner import build_observatory_ir
+from unittest import mock
+
+from tokenblame.joiner import build_observatory_ir as _build_observatory_ir
 from tokenblame.redact import build_shareable_ir
+
+
+def build_observatory_ir(**kw):
+    """writer v3 (#330): these fixtures exercise hook-receipt gating, which now lives only behind the opt-in,
+    pre-cutover legacy fallback; their git repos live under a fixed OS temp root, so that gate is lifted here."""
+    kw.setdefault("legacy_receipt_fallback", True)
+    kw.setdefault("legacy_cutover_epoch", 4_102_444_800.0)
+    with mock.patch("tokenblame.joiner.TEMP_PATH_PREFIXES", ()):
+        return _build_observatory_ir(**kw)
 from tokenblame.render import render_observatory_html
 from tokenblame.schema import SessionRecord, TokenBuckets
 from tokenblame.store import write_observatory_store
@@ -112,7 +123,7 @@ class AttributionRepairTests(unittest.TestCase):
         for ir_x in (ir, build_shareable_ir(ir, salt="s")):
             html = render_observatory_html(ir_x)
             self.assertNotIn("1:1 HOOK", html)
-            self.assertIn("<b>0</b> 1:1 Hook", html)
+            self.assertTrue("<b>0</b> Legacy 1:1 Hook (opt-in)" in html)
 
     def test_a1_original_oid_present_is_exact(self):
         r = self.repo

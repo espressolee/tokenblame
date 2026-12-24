@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, Optional
 
-from tokenblame.schema import SessionRecord, resolve_model_pricing
+from tokenblame.schema import SessionRecord, mean_write_rate, resolve_model_pricing
 
 BLOAT_SCHEMA_VERSION = "tokenblame-bloat/1.0"
 # Same bound as the ledger importer: larger counters are refused instead of overflowing float math.
@@ -188,7 +188,8 @@ def analyze_session_bloat(
             "should_rotate": False,
         }
 
-    _, r_cw, r_cr, _ = rates
+    r_cr = rates[2]
+    r_cw = mean_write_rate(model, speed_tier, c_wr, bk.get("cache_write_1h")) or 0.0
     restart_cost = (eff_seed * r_cw) / 1_000_000.0
     break_even_cr: Optional[float] = (eff_seed * (r_cw / r_cr)) if r_cr > 0.0 else None
 

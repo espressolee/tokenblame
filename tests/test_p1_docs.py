@@ -36,7 +36,7 @@ class TestReadmeSettingsSplit(unittest.TestCase):
         self.assertEqual(_table_vars(self.readme), CORE)
 
     def test_readme_links_the_advanced_page(self):
-        self.assertIn("](docs/advanced.md)", self.readme)
+        self.assertIn("](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md)", self.readme)
 
     def test_every_setting_the_code_reads_is_documented_once(self):
         src = _source_vars()

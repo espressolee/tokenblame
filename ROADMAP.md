@@ -1,35 +1,32 @@
-# TokenBlame Roadmap (DRAFT, 2026-11-28)
+# TokenBlame roadmap
 
-Package `tokenblame`, version per `pyproject.toml` (checked against `__version__` by `tests/test_integrity.py`). Command: `tokenblame`.
-This file is the single canonical roadmap. The private observability repository is a personal fork.
+What the tool does today, what comes next, and what it will not do.
 
-Status words used below: **verified-here** = a test or script in this repository reproduces it and was run;
-**claimed** = stated by an earlier document, not reproduced in this repository; **open** = not started.
-Items 1 (partly), 2, 3 and 5 are verified-here on 2026-11-29 (`python3.14`, temp HOME and ledger; test names are given per item). Item 4 is partly done; items 6–8 are open.
+## Done (3.1.0)
 
-## What the product is (and is not)
-- Local, offline CLI that joins agent transcripts (Claude Code, Codex CLI, Gemini CLI, Antigravity) with local Git history, without writing into the repositories it reads.
-- It links a **session** to a set of commits. It does not split tokens per commit. "Tokens attributed to a commit" is not defined.
-- Attribution tiers, strongest first: `EXACT_HOOK_OID` (hook receipt whose original full OID is among the scanned commits, with a matching session id; a rewritten commit is not matched) → `GIT_SHA_META` (a SHA found in transcript metadata) → `TIME_WINDOW_HEURISTIC` (a commit within `[-2h, +12h]` of the session start). A time-window or SHA-meta link is not labelled `VERIFIED_OUTCOME`; the one exception is `EPISODE_DAY_MATCH` (see the limits below).
+- Counts tokens per session, model and day from the logs of Claude Code, Codex CLI, Gemini CLI, Antigravity and OpenCode.
+- Counts the advisor calls of Claude Code, and shows apart from the totals what only Claude Code's own sum holds.
+- Reads only what changed since the last run, with the same result as a full read.
+- Keeps sessions whose logs were deleted, also from the stores of older versions, and counts a moved log once.
+- Links sessions to Git commits and names the kind of evidence for each link.
+- Shows how many sampled lines are still there after 30, 60 and 90 days, and how much of the history was measured.
+- Estimates cost at API rates, with one-hour and five-minute cache writes of Claude at their own rates; a model without a known price gets no cost instead of zero.
+- Says so when a log format changed and a number may be too low.
+- Merges the numbers of several machines through a file without prompts or paths.
+- Writes a second page for sharing, without paths, repository names, session ids or commit subjects.
+- Understands Windows paths in logs, for a run in a Linux container (experimental).
 
-## Known limits (stated up front)
-- Session → commit by time window can link a commit that a human made hours later. It was labelled `VERIFIED_OUTCOME` (reproduced 2026-11-29: `TestStageSeparation`); it is now `WINDOW_OUTCOME`. The link itself is still a time guess.
-- `EPISODE_DAY_MATCH` (a same-day outcome episode, no commit evidence) still maps to `VERIFIED_OUTCOME` for compatibility with the existing test; owner choice whether to rename it.
-- Receipts written by the old recorder (no `oid_source`) no longer count as `EXACT`, so ledgers written before this change lose their `EXACT` links until rewritten by the new recorder.
-- Line survival is sampled (at most 30 repositories, 30 commits per repository per horizon, 18 most-edited paths per historical snapshot), ignores renames, and is not a validated measure (claimed). Since v2.2.4 the cohort and HEAD cards report measured/eligible commits, path coverage, exclusions by reason, unobserved lines/paths and whether the squash text-match fallback contributed (`tests/test_v224_repair.py`).
-- Pricing is a static per-model table without per-request date, service tier or modality. `gemini-2.5-flash` is the Standard text rate (tag `standard_text_assumed`); Batch, Free, audio and the 2026-12-01 routing change are not modelled (audit B2 stays open).
-- Speed and scale numbers from the earlier private roadmap have no script in this repository; they were removed and are not repeated here.
+## Next
 
-## Order of work (each line starts only after the previous one is finished)
-1. **One canonical repository.** This file, `pyproject.toml` and `README.md` state one name and one version. The private repository is marked "personal fork, frozen" once this is merged. *Done when:* name and version agree in the three files (verified by a test) and the machine's hooks call one executable. *Status:* partly — `__version__` (was `0.1.0`) now equals `pyproject.toml` (`TestOneNameOneVersion`, failed before); marking the private repository frozen and the one-executable check are open.
-2. **Bring the recorder repairs into this repository.** Ledger path protection (symlink, hardlink), lock plus write confirmation, full-file duplicate check, `GIT_*` removal and `--no-optional-locks` in child git calls, unconditional parent chmod, no `EXACT` for lines without `oid_source`, and both sessions demoted when two sessions claim one commit as `EXACT`. Until then the README and `init` do not promise "1:1 EXACT". *Done when:* each repair has a test in `tests/` that failed before the change. *Status:* done in this lane (`TestRecorderRepairs`, `TestExactGating`). Exceptions: the unconditional parent chmod was already present (test pins it, did not fail before); `--no-optional-locks` was already in the recorder's own git calls and was added to the joiner's; the "failed before" run for the new recorder/Wave 1 tests was not executed because the hook refused the baseline command (see report), so for those the evidence is code reading plus passing after.
-3. **Separate the stages.** Name `EXACT` / `SHA_META` / `WINDOW` outcomes differently; report model tables and survival per stage; add a per-commit stage ratio (`totals.commit_stage_counts`). The shareable edition must keep the new names. *Done when:* tests in `tests/test_integrity.py::TestStageSeparation` and `TestShareableKeepsLoopNames` pass. *Status:* done (all failed on 334c83a, pass now). Names: `VERIFIED_OUTCOME` = exact receipt only, `SHA_META_OUTCOME`, `WINDOW_OUTCOME`; model and repo rows carry `sha_meta_sessions` / `window_sessions`. Survival is not yet split per stage (item 6 territory).
-4. **A script for every number.** Every figure in README/ROADMAP has a script and a denominator in `bench/`, or is removed. Comparison sentences about other tools stay only if checked on the same data. *Done when:* `bench/` regenerates each remaining figure. *Status:* partly — the README's "0600" claim now holds for `harvest_cache.*.sqlite` (`TestCachePermissions`, failed before). The unreproducible speed and scale figures were removed from README and ROADMAP (owner decision 2026-11-29); only figures with a script and denominator in this repository may be added back.
-5. **Remove owner-only code from the public package.** No default paths or labels for the owner's private tools; optional settings instead. CI fails if the banned words reappear. *Done when:* `tests/test_integrity.py::TestNoOwnerOnlyDefaults` passes and the CI step is in place. *Status:* done (failed on 334c83a with 30 hits; CI step added in `.github/workflows/ci.yml`; the CI step itself has not run on a CI machine).
-6. **Survival measure checked against known answers.** Small repositories with renames, moved lines, abandoned branches and squash, answer known in advance. If the error is large the survival number is withdrawn from reports. Ten measurement choices from the outside survival literature go into the limits section. *Status:* open (not part of this lane).
-7. **Fourteen days of one owner's real use.** Daily share of agent commits that are `EXACT`, `WINDOW`, or none; read on 2026-12-12. *Stop rule:* if `EXACT` is under half, drop the hook approach and consider the commit SHA that Claude Code already emits through OpenTelemetry. The same reading produces the weekly one-line share of sessions and tokens per work line (owner-filled mapping; `scripts/weekly_lines.py` draft). *Status:* open.
-8. **Extensions (TB-1..4) only after demand.** At least three outside users report the same problem as issues. Cursor database reading needs a terms-of-use check first; the team rollup needs a key-management design first (a pseudonym under a shared key can be reversed by a team member who knows commit ids). *Stop rule:* no outside install or issue by 2026-12-31 → freeze extensions and keep this a personal instrument. *Status:* open.
+- Check the survival numbers against small repositories where the right answer is known.
+- Try the export and import of a ledger from a CI job once, and show it as an example.
+- Better support where users ask for it: [open an issue](https://github.com/espressolee/tokenblame/issues).
 
-## Not claimed
-- Token spend correlated with commits or line retention does not show correctness, productivity, or return on investment.
-- The report states what was observed and at which tier. A heuristic is never upgraded to a deterministic claim.
+## Not planned, and not claimed
+
+- No upload of your data, and no service. Everything stays on your computer.
+- No splitting of tokens per commit. A session is linked to commits as a whole.
+- Spend, commits and surviving lines do not show productivity or correctness.
+- A link that is only a guess from the time is never called a proof.
+
+The known limits are in [docs/advanced.md](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#known-limits).

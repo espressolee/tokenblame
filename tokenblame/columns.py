@@ -14,11 +14,10 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from tokenblame.config import control_plane_paths, matches_path_pattern
-from tokenblame.schema import resolve_model_pricing
+from tokenblame.schema import WRITE_1H_MULTIPLIER, resolve_model_pricing
 
 TTL_FLAG_SHARE = 0.10
 # Anthropic list multipliers on base input: 5-minute cache write 1.25x, 1-hour cache write 2.0x.
-WRITE_1H_MULTIPLIER = 2.0
 CONTROL_PLANE_RED = 0.15
 FLAGSHIP_WARN = 0.25
 
@@ -200,6 +199,7 @@ _FIX_RE = re.compile(r"\b(fix|repair|review|address|close)\b", re.I)
 
 
 def rounds_to_merge(commits: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """Legacy subject-label diagnostic only. Never populate a fact or CLI measurement from this."""
     items: dict[str, dict[str, Any]] = {}
     for c in commits or []:
         subj = str(c.get("subject") or "")
@@ -370,13 +370,18 @@ def columns_headline(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 def column_report(rows: list[dict[str, Any]], diff_bytes: dict[str, int], commits: list[dict[str, Any]],
                   wb_root: Optional[Path], since_epoch: Optional[float] = None) -> dict[str, Any]:
+    linked = {oid for row in _measured(rows) for oid in row.get("linked_oids") or []}
+    counts = [c["rounds_to_merge"] for c in commits if c.get("oid") in linked
+              and type(c.get("rounds_to_merge")) is int and c["rounds_to_merge"] >= 0]
     return {
         "ttl_cliff": ttl_cliff(rows),
         "claude_reasoning": claude_reasoning(rows),
         "output_per_diff_byte": output_tok_per_diff_byte(rows, diff_bytes),
         "control_plane": control_plane_cost_share(rows),
         "compaction": compaction(rows),
-        "rounds_to_merge": rounds_to_merge(commits),
+        "rounds_to_merge": {"linked_commits": len(linked), "measured": len(counts),
+                            "median_rounds": statistics.median(counts) if counts else None,
+                            "missing": len(linked) - len(counts)},
         "flagship_tier2": flagship_tier2_share(rows),
         "gate_dwell": gate_dwell_share(wb_root, since_epoch),
     }

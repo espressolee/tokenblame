@@ -177,6 +177,7 @@ class TestSpaceAndUnicodeRepoPaths(unittest.TestCase):
         self.assertEqual(res["measured_paths"], 1)
         self.assertEqual(res.get("unobserved_lines", 0), 0)
 
+    @mock.patch.dict(os.environ, {"TOKENBLAME_AUTHOR_ALLOW": "dev@example.com"})
     def test_session_in_unicode_repo_builds_and_redacts(self):
         with tempfile.TemporaryDirectory() as td:
             scan, repo, oid = self._repo(td)

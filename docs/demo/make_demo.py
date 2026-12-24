@@ -24,7 +24,8 @@ sys.path.insert(0, str(ROOT))
 from tokenblame.joiner import _fetch_repo_commits_cached, build_observatory_ir  # noqa: E402
 from tokenblame.redact import build_shareable_ir  # noqa: E402
 from tokenblame.render import render_observatory_html  # noqa: E402
-from tokenblame.schema import SessionRecord, TokenBuckets, user_pricing  # noqa: E402
+from tokenblame import joiner as _joiner  # noqa: E402
+from tokenblame.schema import CommitEvidence, SessionRecord, TokenBuckets, user_pricing  # noqa: E402
 
 OUT_NAME = "shareable-observatory.html"
 SALT = "tokenblame-synthetic-demo"
@@ -116,10 +117,13 @@ def _sessions(rng: random.Random, repo_map: dict, commits: list[dict]) -> tuple[
             buckets=TokenBuckets(uncached_input=rng.randrange(2000, 40000), cache_write=rng.randrange(0, 20000),
                                  cached_read=rng.randrange(20000, 600000), visible_output=rng.randrange(1500, 22000)),
             forensics=_fx(rng, False)))
-        if prov in ("claude", "gemini_cli") and rng.random() < 0.55:  # hook-recorded exact link
-            receipts.append({"commit_oid": c["oid"], "session_id": sid, "repo_root": c["repo_root"],
-                             "epoch_sec": c["epoch_sec"], "ambiguous": False, "provider": prov,
-                             "oid_source": "stdout_oid"})
+        if prov in ("claude", "gemini_cli") and rng.random() < 0.55:  # transcript-proven exact link (writer v3)
+            s = sessions[-1]
+            s.session_start_epoch = ep
+            s.session_end_epoch = c["epoch_sec"] + 60.0  # author date == committer date in these repos
+            s.commit_evidence = [CommitEvidence(
+                oid_token=c["oid"][:7], is_full_oid=False, evidence_kind="commit_stdout", evidence_cwd=c["repo_root"],
+                call_epoch=c["epoch_sec"] - 2.0, result_epoch=c["epoch_sec"] + 2.0, call_id=f"demo-{i}")]
     roots = list(repo_map)
     for k in range(40):  # uncommitted high-burn and exploration sessions, plus a few outside any repo
         prov, model, _ = MODELS[rng.randrange(len(MODELS))]
@@ -138,7 +142,7 @@ def _sessions(rng: random.Random, repo_map: dict, commits: list[dict]) -> tuple[
 
 
 _PINNED_ENV = ("TOKENBLAME_TZ", "HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
-               "TOKENBLAME_DIR", "TOKENBLAME_SCAN_ROOTS")
+               "TOKENBLAME_DIR", "TOKENBLAME_SCAN_ROOTS", "TOKENBLAME_AUTHOR_ALLOW")
 
 
 def build_demo_html() -> str:
@@ -155,6 +159,7 @@ def build_demo_html() -> str:
                                "XDG_DATA_HOME": str(Path(home) / "xdg-data"), "TOKENBLAME_TZ": "UTC"})
             os.environ.pop("TOKENBLAME_DIR", None)
             os.environ.pop("TOKENBLAME_SCAN_ROOTS", None)
+            os.environ.pop("TOKENBLAME_AUTHOR_ALLOW", None)  # rc5: an ambient opt-out would add the UNFILTERED banner
             return _build_demo_html()
     finally:
         for k, v in saved.items():
@@ -174,11 +179,21 @@ def _build_demo_html() -> str:
         with user_pricing(rates):
             # discover_repos=False: never scan the real home; the three synthetic repos are the whole map.
             # Their commits are passed in directly for the same reason.
+            # rc5 (review r2 M3): fetched through the author filter (every synthetic commit is by the demo
+            # identity), so each carries author_kind=owner and counts as author-checked, not UNVERIFIED.
             commit_dicts = [c for root, (lane, name) in repo_map.items()
-                            for c in _fetch_repo_commits_cached(root, lane, name, None)]
-            ir = build_observatory_ir(sessions, commit_dicts, [], repo_map, {},
-                                      provenance_records=receipts, discover_repos=False, compute_survival=True,
-                                      as_of_epoch=AS_OF.timestamp())
+                            for c in _fetch_repo_commits_cached(root, lane, name, None,
+                                                                author_allow=["dev@example.com"])]
+            # The synthetic repos live in a temporary directory, which the writer-v3 temp-root gate (gate 1)
+            # excludes from EXACT on real data; the demo lifts that one gate so the page shows the EXACT path.
+            saved_prefixes = _joiner.TEMP_PATH_PREFIXES
+            _joiner.TEMP_PATH_PREFIXES = ()
+            try:
+                ir = build_observatory_ir(sessions, commit_dicts, [], repo_map, {},
+                                          provenance_records=receipts, discover_repos=False, compute_survival=True,
+                                          as_of_epoch=AS_OF.timestamp())
+            finally:
+                _joiner.TEMP_PATH_PREFIXES = saved_prefixes
             ir["generated_at"] = GENERATED_AT
             s_ir = build_shareable_ir(ir, salt=SALT)
             html = render_observatory_html(s_ir, view_mode="public")

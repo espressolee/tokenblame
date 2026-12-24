@@ -406,6 +406,8 @@ class TestObservatoryAdversarial(unittest.TestCase):
             sessions=[s_a, s_b], commits=[commit], episodes=[],
             repo_map={repo_root: ("Projects", "concurrent-repo")},
             harvest_stats={}, provenance_records=prov, discover_repos=False,
+            # writer v3 (#330): receipts grant EXACT only via the opt-in, pre-cutover legacy fallback
+            legacy_receipt_fallback=True, legacy_cutover_epoch=4_102_444_800.0,
         )
         self.assertEqual(s_a.attribution, "VERIFIED_OUTCOME")
         self.assertEqual(s_a.causality_tier, "EXACT_HOOK_OID")
@@ -778,17 +780,21 @@ class TestObservatoryAdversarial(unittest.TestCase):
                 cwd=rroot, git_sha=c2_oid, buckets=TokenBuckets(visible_output=4000),
             )
 
-            ir = build_observatory_ir(
-                sessions=[s_active, s_reverted],
-                commits=[],
-                episodes=[],
-                repo_map={rroot: ("Projects", "surv-repo")},
-                harvest_stats={},
-                cache_db=Path(td) / "cache.sqlite",
-                extra_scan_roots=[Path(td)],
-                discover_repos=True,
-                compute_survival=True,
-            )
+            # rc5 (D-A): an unset allow-list now filters by the repo's git identity (here the developer's global
+            # user.email, not the fixture author); this test means "no author filter", so it says so.
+            from unittest import mock
+            with mock.patch.dict(os.environ, {"TOKENBLAME_AUTHOR_ALLOW": "none"}):
+                ir = build_observatory_ir(
+                    sessions=[s_active, s_reverted],
+                    commits=[],
+                    episodes=[],
+                    repo_map={rroot: ("Projects", "surv-repo")},
+                    harvest_stats={},
+                    cache_db=Path(td) / "cache.sqlite",
+                    extra_scan_roots=[Path(td)],
+                    discover_repos=True,
+                    compute_survival=True,
+                )
 
             self.assertEqual(s_active.outcome_durability, "ACTIVE")
             self.assertEqual(s_reverted.outcome_durability, "REVERTED")

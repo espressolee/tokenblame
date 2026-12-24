@@ -8,6 +8,9 @@ import os
 import re
 from typing import Any, Optional
 
+from tokenblame import log_format
+from tokenblame.observations import order_digest, tool_category
+
 GENERIC_LANES = frozenset({
     "Projects", "Non-Git", "Workspace", "Unmapped", "Unknown", "unspecified", ""
 })
@@ -50,7 +53,7 @@ _STANDARD_TOOLS = frozenset(n.lower() for n in (
     "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS",
     "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ExitPlanMode", "BashOutput", "KillShell",
     "Skill", "SlashCommand",
-    "shell", "shell_command", "exec_command", "container.exec", "terminal", "run_command",
+    "shell", "local_shell", "shell_command", "exec_command", "container.exec", "terminal", "run_command",
     "run_shell_command", "apply_patch", "update_plan", "view_image",
     "read_file", "write_file", "replace", "list_directory", "glob", "search_file_content",
     "read_many_files", "web_fetch", "google_web_search", "save_memory",
@@ -194,17 +197,62 @@ def _sanitize_forensics(fx: Any) -> Optional[dict[str, Any]]:
         })
     lw = fx.get("loop_warning")
     lw = _safe_loop_warning(lw)
-    return {
+    result = {
         "top_spikes": clean_spikes,
         "tool_counts": clean_counts,
         "loop_warning": lw,
     }
+    order = fx.get("tool_order")
+    if isinstance(order, list) and all(isinstance(turn, list) for turn in order):
+        public = [[tool_category(name) for name in turn] for turn in order]
+        first = fx.get("first_test_turn")
+        result.update(tool_order=public, tool_order_digest=order_digest(public),
+                      first_test_turn=first if type(first) is int and 1 <= first <= len(order) else None)
+    return result
+
+
+# The only parts of `harvest_stats` that leave this machine: numbers under these names. A new field stays home.
+_PUBLIC_STATS = frozenset({
+    "cache_hits", "cache_misses", "codex_sqlite_only", "codex_zst_parsed", "codex_zst_skipped", "codex_zst_errors",
+    "codex_zst_files", "codex_zst_shadowed_by_jsonl", "codex_zst_skipped_no_backend", "retained_purged_files",
+    "retained_purged_records", "opencode_sessions", "antigravity_copies_identical_collapsed",
+    "antigravity_copies_tokenless_superseded", "antigravity_copy_conflicts",
+})
+_PUBLIC_SQLITE_STATS = frozenset({
+    "overlap_threads", "overlap_sqlite_tokens", "overlap_rollout_tokens", "sqlite_to_rollout_ratio",
+    "sqlite_only_min", "sqlite_only_median", "sqlite_only_p95", "sqlite_only_max",
+})
+REFUSED_REASONS = frozenset({
+    "bad_name", "db_refused", "db_unreadable", "db_unstable", "link", "link_or_not_directory", "not_regular",
+    "root_changed", "root_is_link", "root_missing", "root_not_absolute", "root_not_directory", "root_unreadable",
+    "unreadable", "unsupported_platform", "vanished",
+})
+
+
+def _public_numbers(raw: Any, names: frozenset[str]) -> dict[str, Any]:
+    return {k: v for k, v in (raw.items() if isinstance(raw, dict) else ())
+            if k in names and (v is None or type(v) in (int, float))}
+
+
+def _public_harvest_stats(raw: Any) -> dict[str, Any]:
+    out = _public_numbers(raw, _PUBLIC_STATS)
+    for key, names in (("antigravity_sessions_refused", REFUSED_REASONS),
+                       ("codex_sqlite_diagnostics", _PUBLIC_SQLITE_STATS)):
+        if isinstance(raw, dict) and isinstance(raw.get(key), dict):
+            out[key] = _public_numbers(raw[key], names)
+    return out
 
 
 def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[str, Any]:
     """Produce a deep-redacted IR preserving exact 4-bucket, survival, and spike metrics."""
     eff_salt = salt or os.urandom(16).hex()
     out = copy.deepcopy(ir)
+    if "harvest_stats" in out:
+        out["harvest_stats"] = _public_harvest_stats(out["harvest_stats"])
+    (out.get("totals") or {}).pop("claude_background", None)
+    if (out.get("totals") or {}).get("codex_sqlite_diagnostics") is not None:
+        out["totals"]["codex_sqlite_diagnostics"] = _public_numbers(out["totals"]["codex_sqlite_diagnostics"],
+                                                                    _PUBLIC_SQLITE_STATS)
     out["schema"] = "gwl-token-ledger-shareable/2.0"
     out["shareable_redacted"] = True
 
@@ -289,6 +337,9 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         s["repo_name"] = map_repo(s.get("repo_name"))
         s["lane"] = map_lane(s.get("lane"))
         s["provenance_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("provenance_oids") or [])]
+        for field in ("patch_id_oids", "exact_oids"):
+            if field in s:
+                s[field] = [_hash_token("c", str(o), eff_salt, 8) for o in (s[field] or [])]
         s["linked_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("linked_oids") or [])]
         s["reverted_oids"] = [_hash_token("c", str(o), eff_salt, 8) for o in (s.get("reverted_oids") or [])]
         s["linked_episodes"] = [_hash_token("ep", str(e), eff_salt, 6) for e in (s.get("linked_episodes") or [])]
@@ -304,10 +355,18 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         ep["shas"] = [_hash_token("c", str(o), eff_salt, 8) for o in (ep.get("shas") or [])]
 
     def scrub_commit(c: dict[str, Any]) -> None:
+        for field in ("git_trailer_model", "survival_snapshot"):
+            c.pop(field, None)
+        for field in ("surviving_lines", "rounds_to_merge"):
+            if field in c and type(c[field]) is not int:
+                c[field] = None
+        if c.get("rounds_reason") not in (None, "invalid_metadata", "missing_metadata", "ambiguous_metadata"):
+            c["rounds_reason"] = "invalid_metadata"
         h_oid = _hash_token("c", str(c.get("oid") or ""), eff_salt, 8)
         c["oid"] = h_oid
         c["short_oid"] = h_oid
         c["repo_root"] = None
+        c.pop("repo_roots", None)  # v3: every local clone path of a multi-clone commit
         c["repos"] = [map_repo(r) or "repo" for r in (c.get("repos") or [])]
         c["lanes"] = [map_lane(ln) or "Projects" for ln in (c.get("lanes") or [])]
         c["subject"] = "[redacted commit subject]"
@@ -375,6 +434,13 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         for mr in (se.get("by_model") or {}).values():
             if isinstance(mr, dict):
                 mr["provider"] = _public_provider(mr.get("provider")) or _CUSTOM_PUBLIC_NAME
+
+    for w in (out.get("totals") or {}).get("format_warnings") or []:
+        w["agent"] = _public_provider(w.get("agent")) or _CUSTOM_PUBLIC_NAME
+        if w["problem"] == log_format.UNKNOWN_TYPE:
+            w["field"] = log_format.HIDDEN  # a type name is text from the log; field names are our own
+        if not re.fullmatch(r"[\d.]+", w["version"] or ""):
+            w["version"] = None
 
     if isinstance(out.get("imported_ledgers"), dict):
         il = out["imported_ledgers"]

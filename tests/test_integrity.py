@@ -346,6 +346,8 @@ class TestExactGating(unittest.TestCase):
             sessions=sessions, commits=commits, episodes=[],
             repo_map={self.REPO: ("Projects", "gate-repo")},
             harvest_stats={}, provenance_records=receipts, discover_repos=False,
+            # writer v3 (#330): receipts grant EXACT only via the opt-in, pre-cutover legacy fallback
+            legacy_receipt_fallback=True, legacy_cutover_epoch=4_102_444_800.0,
         )
 
     def test_receipt_without_oid_source_is_never_exact(self):
@@ -470,7 +472,9 @@ class TestWave1Claims(unittest.TestCase):
             self.assertIn(detached_oid, second)
 
     def test_ci_has_no_fixed_session_date(self):
-        ci = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parent.parent
+        ci = "".join((root / n).read_text(encoding="utf-8") for n in (".github/workflows/ci.yml", "tests/smoke_check.py"))
+        self.assertIn('"timestamp": session_ts', ci)
         fixed = re.findall(r'"timestamp":\s*"\d{4}-\d{2}-\d{2}', ci)
         self.assertEqual(fixed, [], "a literal session date ages out of `summary --days 30`")
 

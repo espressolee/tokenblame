@@ -1,14 +1,149 @@
 """Normalized SQLite analytical store (`observatory.sqlite`) for sub-10ms queries."""
 from __future__ import annotations
 
+from bisect import bisect_left
+from contextlib import closing
+import hashlib
 import json
+import marshal
 import os
 from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 
 from tokenblame.fsutil import open_private_file
+from tokenblame.observations import encode_order, model_pair, order_digest, tool_category
+from tokenblame.redact import _public_tool_name
 from tokenblame.schema import SessionRecord
+
+
+def migrate_observations(conn: sqlite3.Connection) -> None:
+    """Add nullable evidence to an existing store. Caller owns the transaction."""
+    columns = {
+        "sessions_fact": {"tool_order": "TEXT", "tool_order_digest": "TEXT", "first_test_turn": "INTEGER",
+                          "session_model_id": "TEXT"},
+        "commits_fact": {"surviving_lines": "INTEGER", "survival_snapshot": "TEXT", "rounds_to_merge": "INTEGER",
+                         "rounds_reason": "TEXT DEFAULT 'missing_metadata'", "git_trailer_model": "TEXT"},
+    }
+    for table, fields in columns.items():
+        old = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, definition in fields.items():
+            if name not in old:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    conn.execute("CREATE TABLE IF NOT EXISTS model_mapping (session_model_id TEXT PRIMARY KEY, "
+                 "git_trailer_model TEXT UNIQUE NOT NULL)")
+    _index_models(conn)
+
+
+def _index_models(conn: sqlite3.Connection) -> None:
+    for (model,) in conn.execute("SELECT DISTINCT model FROM sessions_fact WHERE session_model_id IS NULL").fetchall():
+        pair = model_pair(model or "")
+        if pair:
+            conn.execute("INSERT OR IGNORE INTO model_mapping VALUES (?, ?)", pair)
+            conn.execute("UPDATE sessions_fact SET session_model_id=? WHERE model=? AND session_model_id IS NULL",
+                         (pair[0], model))
+    for (model,) in conn.execute("SELECT DISTINCT git_trailer_model FROM commits_fact WHERE git_trailer_model IS NOT NULL"):
+        pair = model_pair(model)
+        if pair:
+            conn.execute("INSERT OR IGNORE INTO model_mapping VALUES (?, ?)", pair)
+
+
+def query_observations(db_path: Path, shareable: bool) -> Optional[dict]:
+    """Read a single snapshot, including legacy stores, without running a build or modifying facts."""
+    if not db_path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("BEGIN")
+            return observation_rows(conn, shareable)
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+
+
+def observation_rows(conn: sqlite3.Connection, shareable: bool) -> dict:
+    """Output only fixed labels, canonical model pairs, integers and zero-based commit indices."""
+    def select(table: str, fields: str):
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        names = ", ".join(k if k in cols else "NULL" for k in fields.split())
+        return conn.execute(f"SELECT {names} FROM {table} ORDER BY rowid")
+
+    sessions, commits = [], []
+    models, index = {}, {}
+    for oid, lines, count, reason, model in select(
+            "commits_fact", "oid surviving_lines rounds_to_merge rounds_reason git_trailer_model"):
+        index[oid] = len(commits)
+        pair = model_pair(model or "")
+        if pair:
+            models[pair[0]] = pair[1]
+        if reason not in ("ambiguous_metadata", "invalid_metadata"):
+            reason = "missing_metadata"
+        measured = type(count) is int and count >= 0
+        commits.append({"surviving_lines": lines if type(lines) is int else None,
+                        "rounds_to_merge": count if measured else None,
+                        "rounds_reason": None if measured else reason,
+                        "git_trailer_model": pair[1] if pair else None})
+    for raw, first, model, session in select("sessions_fact", "tool_order first_test_turn model session_json"):
+        order = json.loads(raw) if raw else None
+        if isinstance(order, list) and all(isinstance(turn, list) for turn in order):
+            order = [[tool_category(v) if shareable else _public_tool_name(v) or "custom" for v in turn]
+                     for turn in order]
+        else:
+            order = None
+        pair = model_pair(model or "")
+        if pair:
+            models[pair[0]] = pair[1]
+        linked = (json.loads(session) or {}).get("linked_oids") if session else []
+        sessions.append({
+            "tool_order": order, "tool_order_digest": order_digest(order) if order is not None else None,
+            "first_test_turn": first if type(first) is int and 1 <= first <= len(order or []) else None,
+            "session_model_id": pair[0] if pair else None,
+            "commit_indices": [index[oid] for oid in linked or [] if oid in index],
+        })
+    return {"sessions": sessions, "commits": commits, "model_mapping": models}
+
+
+_IDX_GAP = 1 << 20
+_ROW_REVISION = 1  # bump when a sessions_fact column is computed differently from the same session
+
+
+def _place_rows(old: list[tuple[int, bytes]], new: list[bytes]) -> Optional[list[tuple[int, bool]]]:
+    """(idx, already stored) for each new row so that `ORDER BY idx` gives the new order, keeping the longest run of
+    stored rows that is already in order. None: no room between two kept rows, write everything."""
+    where: dict[bytes, list[int]] = {}
+    for idx, dig in reversed(old):
+        where.setdefault(dig, []).append(idx)
+    cand = [(where[d].pop() if where.get(d) else None) for d in new]
+    tails: list[int] = []       # longest increasing run of stored idx values
+    tail_at: list[int] = []
+    prev: dict[int, int] = {}
+    for i, idx in enumerate(cand):
+        if idx is None:
+            continue
+        k = bisect_left(tails, idx)
+        if k:
+            prev[i] = tail_at[k - 1]
+        tails[k:k + 1], tail_at[k:k + 1] = [idx], [i]
+    kept: set[int] = set()
+    at: Optional[int] = tail_at[-1] if tail_at else None
+    while at is not None:
+        kept.add(at)
+        at = prev.get(at)
+    out: list[tuple[int, bool]] = []
+    lo, gap = 0, []
+    for i in range(len(new) + 1):
+        if i < len(new) and i not in kept:
+            gap.append(i)
+            continue
+        hi = cand[i] if i < len(new) else lo + (len(gap) + 1) * _IDX_GAP
+        step = (hi - lo) // (len(gap) + 1)
+        if step < 1:
+            return None
+        out += [(lo + step * (n + 1), False) for n in range(len(gap))]
+        gap = []
+        if i < len(new):
+            out.append((hi, True))
+            lo = hi
+    return out
 
 
 def write_observatory_store(
@@ -27,17 +162,14 @@ def write_observatory_store(
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(
             """
-            DROP TABLE IF EXISTS meta_kv;
-            DROP TABLE IF EXISTS sessions_fact;
-            DROP TABLE IF EXISTS commits_fact;
-            DROP TABLE IF EXISTS outcomes_fact;
+            BEGIN IMMEDIATE;
 
-            CREATE TABLE meta_kv (
+            CREATE TABLE IF NOT EXISTS meta_kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
 
-            CREATE TABLE sessions_fact (
+            CREATE TABLE IF NOT EXISTS sessions_fact (
                 idx INTEGER PRIMARY KEY AUTOINCREMENT,
                 session_id TEXT NOT NULL,
                 provider TEXT NOT NULL,
@@ -64,7 +196,7 @@ def write_observatory_store(
                 session_json TEXT
             );
 
-            CREATE TABLE commits_fact (
+            CREATE TABLE IF NOT EXISTS commits_fact (
                 oid TEXT PRIMARY KEY,
                 day TEXT NOT NULL,
                 lanes_csv TEXT NOT NULL,
@@ -74,15 +206,38 @@ def write_observatory_store(
                 diff_bytes INTEGER
             );
 
-            CREATE TABLE outcomes_fact (
+            CREATE TABLE IF NOT EXISTS outcomes_fact (
                 episode_id TEXT PRIMARY KEY,
                 day TEXT NOT NULL,
                 line TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 oracle TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_sess_day ON sessions_fact(day);
+            CREATE INDEX IF NOT EXISTS idx_sess_model ON sessions_fact(provider, model);
+            CREATE INDEX IF NOT EXISTS idx_sess_attr ON sessions_fact(attribution);
+            CREATE INDEX IF NOT EXISTS idx_comm_day ON commits_fact(day);
+            CREATE INDEX IF NOT EXISTS idx_out_day ON outcomes_fact(day);
             """
         )
+        # A build refreshes the snapshot atomically. Migration alone never clears facts.
+        for table in ("meta_kv", "commits_fact", "outcomes_fact"):
+            conn.execute(f"DELETE FROM {table}")
+        # Session rows are large and mostly unchanged: a row stays when the digest of what it was made from is the
+        # same. The digests count only while they describe exactly the rows present (another version of this tool,
+        # or a hand edit that adds or removes rows, does not maintain them).
+        conn.execute("CREATE TABLE IF NOT EXISTS sessions_digest (idx INTEGER PRIMARY KEY, digest BLOB NOT NULL)")
+        stored = conn.execute("SELECT idx, digest FROM sessions_digest ORDER BY idx").fetchall()
+        if [r[0] for r in stored] != [r[0] for r in conn.execute("SELECT idx FROM sessions_fact ORDER BY idx")]:
+            stored = []
+        for table, fields in (("sessions_fact", {"uncached_input": "INTEGER", "cache_write": "INTEGER",
+                                                 "session_json": "TEXT", "forensics_json": "TEXT"}),
+                              ("commits_fact", {"diff_bytes": "INTEGER"})):
+            old = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            for name, definition in fields.items():
+                if name not in old:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        migrate_observations(conn)
 
         conn.executemany(
             "INSERT INTO meta_kv (key, value) VALUES (?, ?)",
@@ -97,12 +252,30 @@ def write_observatory_store(
             ],
         )
 
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(sessions_fact)")]
+        kept = [s for s in sessions if s.status == "MEASURED" and s.bucket_fidelity == "4_bucket"]
+        dicts = [s.to_dict() for s in kept]
+        digests = [hashlib.sha256(marshal.dumps((_ROW_REVISION, columns, d, s.session_cost_usd()), 2)).digest()
+                   for s, d in zip(kept, dicts)]
+        placed = _place_rows(stored, digests)
+        if placed is None:
+            placed = [((i + 1) * _IDX_GAP, False) for i in range(len(digests))]
+        stay = {idx for idx, same in placed if same}
+        gone = [(idx,) for (idx,) in conn.execute("SELECT idx FROM sessions_fact").fetchall() if idx not in stay]
+        conn.executemany("DELETE FROM sessions_fact WHERE idx = ?", gone)
+        conn.executemany("DELETE FROM sessions_digest WHERE idx = ?", gone)
+        conn.executemany("INSERT INTO sessions_digest VALUES (?, ?)",
+                         [(idx, dig) for (idx, same), dig in zip(placed, digests) if not same])
+
         sess_rows = []
-        for s in sessions:
-            if s.status != "MEASURED" or s.bucket_fidelity != "4_bucket":
+        for s, d, (idx, same) in zip(kept, dicts, placed):
+            if same:
                 continue
             cost = s.session_cost_usd()
+            fx = s.forensics or {}
+            order = fx.get("tool_order")
             sess_rows.append((
+                idx,
                 s.session_id,
                 s.provider,
                 s.model,
@@ -125,16 +298,20 @@ def write_observatory_store(
                 json.dumps(s.forensics) if s.forensics else None,
                 s.buckets.uncached_input,  # fresh_input = uncached_input + cache_write, kept for old readers
                 s.buckets.cache_write,
-                json.dumps(s.to_dict()),   # the full IR row, so window queries can recompute telemetry/columns
+                json.dumps(d),   # the full IR row, so window queries can recompute telemetry/columns
+                encode_order(order) if order is not None else None,
+                order_digest(order) if order is not None else None,
+                fx.get("first_test_turn"),
             ))
         conn.executemany(
             """
             INSERT INTO sessions_fact (
-                session_id, provider, model, speed_tier, status, bucket_fidelity,
+                idx, session_id, provider, model, speed_tier, status, bucket_fidelity,
                 day, lane, repo_name, cwd, attribution, causality_tier, outcome_durability,
                 request_count, fresh_input, cached_read, generated_output, reasoning_output,
-                cost_usd, forensics_json, uncached_input, cache_write, session_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cost_usd, forensics_json, uncached_input, cache_write, session_json,
+                tool_order, tool_order_digest, first_test_turn
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             sess_rows,
         )
@@ -148,12 +325,16 @@ def write_observatory_store(
                 str(c.get("reverted_by") or ""),
                 str(c.get("subject") or ""),
                 c.get("diff_bytes"),
+                c.get("surviving_lines"), c.get("survival_snapshot"), c.get("rounds_to_merge"),
+                (c.get("rounds_reason") or "missing_metadata") if c.get("rounds_to_merge") is None else None,
+                c.get("git_trailer_model"),
             )
             for c in commits
         ]
         conn.executemany(
-            "INSERT OR REPLACE INTO commits_fact (oid, day, lanes_csv, repos_csv, reverted_by, subject, diff_bytes) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO commits_fact (oid, day, lanes_csv, repos_csv, reverted_by, subject, diff_bytes, "
+            "surviving_lines, survival_snapshot, rounds_to_merge, rounds_reason, git_trailer_model) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             comm_rows,
         )
 
@@ -173,15 +354,7 @@ def write_observatory_store(
             out_rows,
         )
 
-        conn.executescript(
-            """
-            CREATE INDEX idx_sess_day ON sessions_fact(day);
-            CREATE INDEX idx_sess_model ON sessions_fact(provider, model);
-            CREATE INDEX idx_sess_attr ON sessions_fact(attribution);
-            CREATE INDEX idx_comm_day ON commits_fact(day);
-            CREATE INDEX idx_out_day ON outcomes_fact(day);
-            """
-        )
+        _index_models(conn)
         conn.commit()
     finally:
         conn.close()
@@ -203,11 +376,11 @@ def query_summary_from_store(
     """Query `observatory.sqlite` directly in <10ms without loading multi-MB JSON into RAM."""
     if not db_path.is_file():
         return None
+    conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         meta = dict(conn.execute("SELECT key, value FROM meta_kv").fetchall())
         if "generated_at" not in meta:
-            conn.close()
             return None
 
         if cutoff_day is None and not lane and not model_filter:
@@ -217,7 +390,6 @@ def query_summary_from_store(
             models = json.loads(meta.get("models_json", "[]"))
             burns = json.loads(meta.get("futile_burn_json", "[]"))
             surv_eff = json.loads(meta["surviving_efficiency_json"]) if "surviving_efficiency_json" in meta else None
-            conn.close()
             out_all = {
                 "generated_at": meta["generated_at"],
                 "window": "all_time",
@@ -338,7 +510,6 @@ def query_summary_from_store(
             })
 
         surv_eff = json.loads(meta["surviving_efficiency_json"]) if "surviving_efficiency_json" in meta else None
-        conn.close()
         out_filt = {
             "generated_at": meta["generated_at"],
             "window": f"last_{days}_days" if days else "filtered",
@@ -362,6 +533,9 @@ def query_summary_from_store(
         return out_filt
     except sqlite3.Error:
         return None
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def query_window_rows(
@@ -410,11 +584,14 @@ def query_commit_columns(db_path: Path) -> Optional[tuple[dict[str, int], list[d
         cols = {r[1] for r in conn.execute("PRAGMA table_info(commits_fact)")}
         has_bytes = "diff_bytes" in cols
         sel = "oid, subject, repos_csv, day" + (", diff_bytes" if has_bytes else "")
+        extra = [k for k in ("surviving_lines", "survival_snapshot", "rounds_to_merge", "rounds_reason",
+                              "git_trailer_model") if k in cols]
+        sel += "".join(", " + name for name in extra)
         diff: dict[str, int] = {}
         commits: list[dict[str, Any]] = []
         for row in conn.execute(f"SELECT {sel} FROM commits_fact"):
             commits.append({"oid": row[0], "subject": row[1], "repos": [r for r in (row[2] or "").split(",") if r],
-                            "day": row[3]})
+                            "day": row[3], **dict(zip(extra, row[4 + int(has_bytes):]))})
             if has_bytes and row[4] is not None:
                 diff[row[0]] = int(row[4])
         return diff, commits

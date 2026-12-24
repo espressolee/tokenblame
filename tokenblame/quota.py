@@ -143,6 +143,24 @@ def _validate_pos(val: Optional[float], name: str = "usd_per_pct") -> Optional[f
     return f
 
 
+ESTIMATE_NOTE = (
+    "Estimate, not a provider reading: used % = local indexed 4-bucket spend / calibrated $ per 1%. Spend on other "
+    "hosts or in web chat is not seen and the calibration point is inferred, so the true value can be higher or "
+    "lower.")
+
+
+# A saved $ per 1% that was fitted before one-hour cache writes had their own rate does not fit today's costs.
+STALE_RATE = ("the saved $ per 1% was fitted by a version that priced one-hour Claude cache writes at the 5-minute rate; "
+              "costs are higher now, so the used % is shown too high: fit it again (tokenblame quota with --used-pct "
+              "and --save, or --usd-per-pct)")
+WRITE_RATES = "5m_and_1h"
+
+
+def rate_is_stale(saved: dict[str, Any], provider: Optional[str]) -> bool:
+    """A file without the mark is from an older version (or written by hand); only spend with Claude in it changed."""
+    return saved.get("cache_write_rates") != WRITE_RATES and str(provider or "claude").strip().lower() == "claude"
+
+
 def calibrate_quota(
     rows: Iterable[dict[str, Any]],
     *,
@@ -154,8 +172,17 @@ def calibrate_quota(
     provider: Optional[str] = None,
     model: Optional[str] = None,
     plan: Optional[str] = None,
+    withhold_usd: Optional[str] = None,
+    rate_origin: Optional[dict[str, Any]] = None,
+    stale_rate: bool = False,
 ) -> dict[str, Any]:
-    """Calibrate subscription 100% capacity in API-equivalent USD/tokens and project runway."""
+    """Calibrate subscription 100% capacity in API-equivalent USD/tokens and project runway.
+
+    Window spend is the rows in [window_start, next_reset) up to as_of; `window_spend_end` is the latest of them
+    (the time a used % reading must match to calibrate $ from that spend). `withhold_usd` (a reason) keeps a given
+    `used_pct` / remaining % but derives no $ or token capacity from the window spend (status UNCALIBRATED).
+    A used % derived from local spend and a $-per-1% rate is flagged `used_pct_estimated` and the note says it is an
+    estimate; `rate_origin` (where a saved rate came from) is echoed for display."""
     pct_in = _validate_pct(used_pct, "--used-pct")
     rate_in = _validate_pos(usd_per_pct, "--usd-per-pct")
 
@@ -200,6 +227,7 @@ def calibrate_quota(
     uncached_in = cache_write = cache_read = gen_out = 0
     win_sessions = priced_sessions = unpriced_sessions = 0
     win_cost = 0.0
+    win_last_ep: Optional[float] = None
     burn_24h_cost = 0.0
     burn_24h_sessions = 0
 
@@ -221,8 +249,9 @@ def calibrate_quota(
             burn_24h_sessions += 1
             if cost is not None:
                 burn_24h_cost += cost
-        if ep >= anchor_ep:
+        if anchor_ep <= ep < next_reset_ep:
             win_sessions += 1
+            win_last_ep = ep if win_last_ep is None else max(win_last_ep, ep)
             bk = row.get("buckets") or {}
             uncached_in += int(bk.get("uncached_input") or 0)
             cache_write += int(bk.get("cache_write") or 0)
@@ -268,6 +297,9 @@ def calibrate_quota(
             status = "CALIBRATED"
         else:
             uncalibrated_reason = "window sessions are all unpriced"
+    elif withhold_usd:
+        rem_pct = max(0.0, 100.0 - pct_in) if pct_in is not None else None
+        uncalibrated_reason = withhold_usd
     else:
         if pct_in is None or pct_in == 0.0:
             rem_pct = 100.0 if pct_in == 0.0 else None
@@ -284,7 +316,7 @@ def calibrate_quota(
 
     est_100_out: Optional[int] = None
     rem_out: Optional[int] = None
-    if eff_used_pct is not None and eff_used_pct > 0.0 and gen_out > 0:
+    if eff_used_pct is not None and eff_used_pct > 0.0 and gen_out > 0 and not (withhold_usd and rate_in is None):
         est_100_out = int(round(gen_out / (eff_used_pct / 100.0)))
         rem_out = max(0, est_100_out - gen_out)
 
@@ -347,9 +379,179 @@ def calibrate_quota(
         "runway_hours": round(runway_hours, 2) if runway_hours is not None else None,
         "projected_exhaustion_at": projected_exhaustion_at,
         "runway_status": runway_status,
-        "lower_bound_note": (
+        "lower_bound_note": ESTIMATE_NOTE if (pct_in is None and eff_used_pct is not None) else (
             "Local 4-bucket telemetry only; unindexed remote hosts and web-chat sessions are excluded."
         ),
+        "used_pct_estimated": pct_in is None and eff_used_pct is not None,
+        "window_spend_end": (dt.datetime.fromtimestamp(win_last_ep, tz=dt.timezone.utc).isoformat()
+                             if win_last_ep is not None else None),
+        **({"rate_origin": rate_origin} if rate_origin else {}),
+        **({"rate_warning": STALE_RATE} if stale_rate else {"cache_write_rates": WRITE_RATES}),
+    }
+
+
+def _rate_window(w: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(w, dict) or isinstance(w.get("used_percent"), bool):
+        return None
+    used, mins, resets = w.get("used_percent"), w.get("window_minutes"), w.get("resets_at")
+    if not isinstance(used, (int, float)) or not isinstance(mins, (int, float)) or not isinstance(resets, (int, float)):
+        return None
+    if isinstance(mins, bool) or isinstance(resets, bool) or not math.isfinite(mins) or mins != int(mins) or mins <= 0:
+        return None  # a fractional / non-positive length is not a provider window (checked before int())
+    iso = lambda ep: dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    start = int(resets) - int(mins) * 60
+    return {"used_percent": float(used), "window_minutes": int(mins), "resets_at": int(resets),
+            "resets_at_iso": iso(resets), "window_start_epoch": start, "window_start_iso": iso(start)}
+
+
+CODEX_WEEK_MIN = 10_080
+
+
+def codex_window(snap: Optional[dict[str, Any]], minutes: int = CODEX_WEEK_MIN,
+                 at: Optional[float] = None) -> Optional[dict[str, Any]]:
+    """The `minutes`-long window (primary or secondary) of a `latest_codex_rate_limits` snapshot, or None. With
+    `at`, only a window that has not reset by `at` (`at < resets_at`)."""
+    if not isinstance(snap, dict):
+        return None
+    for name in ("primary", "secondary"):
+        w = snap.get(name)
+        if isinstance(w, dict) and w.get("window_minutes") == minutes and (at is None or at < w["resets_at"]):
+            return w
+    return None
+
+
+def latest_codex_rate_limits(codex_root: Optional[Path] = None, max_files: int = 40,
+                             at_or_before: Optional[float] = None,
+                             window_minutes: Optional[int] = None) -> Optional[dict[str, Any]]:
+    """Newest `rate_limits` snapshot Codex wrote into its rollouts (token_count events), or None.
+
+    Read-only; only `<codex_root>/sessions/**/rollout-*.jsonl` is opened (never auth files). The snapshot is the
+    provider's own used_percent/resets_at, so it anchors `--used-pct` and `--reset-anchor` for the Codex window.
+    With `at_or_before` (epoch), only snapshots observed at or before that time count. With `window_minutes`, only
+    snapshots carrying a window of that length count, and (with `at_or_before`) only when that window has not
+    reset by then: observed_at <= at_or_before < resets_at."""
+    root = (codex_root or Path.home() / ".codex") / "sessions"
+    if not root.is_dir():
+        return None
+    try:
+        by_mtime = sorted(((p.stat().st_mtime, p) for p in root.rglob("rollout-*.jsonl")), reverse=True)
+    except OSError:
+        return None
+    best: Optional[tuple[float, dict[str, Any]]] = None
+    scanned_before = 0
+    for m, p in by_mtime:
+        # Files written after the reference time may still hold earlier readings, so they are always read. Below
+        # it, a file holds no reading newer than its mtime: stop once one older than the best reading comes up, or
+        # after `max_files` such files without any reading.
+        if at_or_before is None or m < at_or_before:
+            if best is not None and m < best[0] - 60.0:
+                break
+            scanned_before += 1
+            if scanned_before > max_files and (best is None or at_or_before is None):
+                break
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"rate_limits"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    pl = d.get("payload") if isinstance(d, dict) else None
+                    rl = pl.get("rate_limits") if isinstance(pl, dict) else None
+                    if not isinstance(rl, dict):
+                        continue
+                    try:
+                        ts = parse_iso_dt(str(d.get("timestamp"))).timestamp()
+                    except (ValueError, TypeError):
+                        continue
+                    prim, sec = _rate_window(rl.get("primary")), _rate_window(rl.get("secondary"))
+                    if prim is None and sec is None:
+                        continue
+                    if at_or_before is not None and ts > at_or_before:
+                        continue
+                    if window_minutes is not None:
+                        w = next((x for x in (prim, sec) if x and x["window_minutes"] == window_minutes
+                                  and (at_or_before is None or at_or_before < x["resets_at"])), None)
+                        if w is None:
+                            continue
+                    if best is None or ts >= best[0]:
+                        snap: dict[str, Any] = {"observed_at": d.get("timestamp"), "plan_type": rl.get("plan_type")}
+                        if prim:
+                            snap["primary"] = prim
+                        if sec:
+                            snap["secondary"] = sec
+                        best = (ts, snap)
+        except OSError:
+            continue
+    return best[1] if best else None
+
+
+CLAUDE_WEEK_SEC = 7 * 86_400
+
+
+def latest_claude_weekly_limit(claude_root: Optional[Path] = None, max_age_days: float = 35.0) -> Optional[dict[str, Any]]:
+    """Claude Code `seven_day` rate-limit record (`quotaLimits` / `rate_limit_info`) with the newest `resetsAt`
+    among those that include a refusal (`status: rejected`), or None.
+
+    Claude Code logs no used % locally. A record without a refusal (e.g. `status: allowed`) is not used. For the
+    chosen resetsAt this returns the first refusal time, the point the weekly quota is inferred to have stood at
+    100%. Read-only; only `<claude_root>/**/*.jsonl` transcripts are opened (never credential files); files not
+    written within `max_age_days` are skipped."""
+    root = claude_root or Path.home() / ".claude" / "projects"
+    if not root.is_dir():
+        return None
+    cutoff = dt.datetime.now(dt.timezone.utc).timestamp() - max_age_days * 86_400
+    by_reset: dict[int, dict[str, Any]] = {}
+    try:
+        files = [p for p in root.rglob("*.jsonl") if p.stat().st_mtime >= cutoff]
+    except OSError:
+        return None
+    for p in files:
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"rateLimitType"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    aep = d.get("apiErrorParams")
+                    info = d.get("quotaLimits") or (aep.get("rate_limit_info") if isinstance(aep, dict) else None)
+                    if not isinstance(info, dict) or info.get("rateLimitType") != "seven_day":
+                        continue
+                    resets = info.get("resetsAt")
+                    if isinstance(resets, bool) or not isinstance(resets, (int, float)):
+                        continue
+                    try:
+                        ts = parse_iso_dt(str(d.get("timestamp")), default_tz=dt.timezone.utc).timestamp()
+                    except (ValueError, TypeError):
+                        continue
+                    e = by_reset.setdefault(int(resets), {"first_rej": None, "last": None})
+                    if info.get("status") == "rejected" and (e["first_rej"] is None or ts < e["first_rej"][0]):
+                        e["first_rej"] = (ts, d.get("timestamp"))
+                    if e["last"] is None or ts > e["last"][0]:
+                        e["last"] = (ts, d.get("timestamp"), info.get("status"))
+        except OSError:
+            continue
+    refused = [r for r, e in by_reset.items() if e["first_rej"] is not None]
+    if not refused:
+        return None
+    resets = max(refused)
+    e = by_reset[resets]
+    iso = lambda ep: dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+    return {
+        "rate_limit_type": "seven_day",
+        "resets_at": resets,
+        "resets_at_iso": iso(resets),
+        "window_minutes": CLAUDE_WEEK_SEC // 60,
+        "first_rejected_at": e["first_rej"][1] if e["first_rej"] else None,
+        "observed_at": e["last"][1],
+        "status": e["last"][2],
     }
 
 
@@ -397,6 +599,9 @@ def format_quota_table(q: dict[str, Any]) -> str:
         runway_s = f"{rh_s}{q['projected_exhaustion_at']}"
     else:
         runway_s = "UNCALIBRATED"
+    src = q.get("anchor_source")
+    basis = src.get("used_pct_basis") if isinstance(src, dict) else None
+    used_s = _fmt_pct(q.get("used_pct")) + (" (estimate)" if basis == "estimate" else "")
     lines = [
         f"# TokenBlame Subscription Quota{plan_s} ({q['status']})",
         f"- Window: {q['window_start']} -> {q['next_reset']} (as of {q['as_of']})",
@@ -404,12 +609,61 @@ def format_quota_table(q: dict[str, Any]) -> str:
         f"in={int(bk.get('uncached_input') or 0):,} | cw={int(bk.get('cache_write') or 0):,} | "
         f"cr={int(bk.get('cache_read') or 0):,} | out={int(bk.get('generated_output') or 0):,}",
         f"- Window API-Equiv: {_fmt_usd(q.get('window_api_equiv_usd'))} | "
-        f"Used: {_fmt_pct(q.get('used_pct'))} | Remaining: {_fmt_pct(q.get('remaining_pct'))}",
+        f"Used: {used_s} | Remaining: {_fmt_pct(q.get('remaining_pct'))}",
         f"- Calibrated 100%: {_fmt_usd(q.get('estimated_100pct_usd'))} "
         f"({_fmt_usd(q.get('usd_per_1pct'))}/1%) | Remaining Budget: {_fmt_usd(q.get('remaining_api_equiv_usd'))}",
         f"- 24h Burn Rate: {_fmt_usd(q.get('burn_rate_24h_usd_per_hour'))}/hr | Runway: {runway_s}",
     ]
+    if q.get("rate_warning"):
+        lines.append(f"- WARNING: {q['rate_warning']}")
     if q.get("uncalibrated_reason"):
         lines.append(f"- Note: {q['uncalibrated_reason']}")
+    if isinstance(src, dict):
+        used_lbl = src.get("used_pct") or ("estimate" if basis == "estimate" else "-")
+        rate_lbl = src.get("usd_per_pct") or ("derived" if q.get("usd_per_1pct") is not None else "-")
+        lines.append(f"- Source: reset_anchor={src.get('reset_anchor')} | used_pct={used_lbl} | usd_per_pct={rate_lbl}")
+        if src.get("calibration_window"):
+            cw = src["calibration_window"]
+            via = " (via the saved calibration file)" if src.get("saved_rate_source") else ""
+            lines.append(f"- 100% point: inferred from the first refusal (Claude 429) at {cw[1]}{via}, after "
+                         f"{_fmt_usd(src.get('calibration_window_usd'))} local API-equiv since {cw[0]} "
+                         f"({src.get('calibration_window_sessions')} sess)")
+        if src.get("data_as_of"):
+            extra = ""
+            if src.get("rate_used_pct_observed_at"):
+                extra = (f"; $/1% calibrated from the {src.get('rate_used_pct')}% reading at "
+                         f"{src['rate_used_pct_observed_at']}, the same millisecond")
+            lines.append(f"- Spend data ends: {src['data_as_of']} (requests after it are not counted){extra}")
+        if src.get("pace_pp_per_hour") is not None:
+            pb = src.get("pace_between") or ["?", "?"]
+            lines.append(f"- Provider pace (two rate_limits readings): +{src['pace_pp_per_hour']:.3f} pp/h between "
+                         f"{pb[0]} and {pb[1]} "
+                         f"-> 100% at {src['pace_exhaustion_at']} ({src['pace_status']}); the $ burn rate and runway "
+                         f"above use stored spend only")
+        if src.get("note"):
+            lines.append(f"- Note: {src['note']}")
+        if src.get("assumption"):
+            lines.append(f"- Assumption: {src['assumption']}")
+    cl = q.get("claude_rate_limit")
+    if isinstance(cl, dict):
+        lines.append(f"- Claude seven_day record: resetsAt {cl['resets_at_iso']}, first 429 {cl.get('first_rejected_at')}, "
+                     f"last seen {cl.get('observed_at')} ({cl.get('status')})")
+    rl = q.get("codex_rate_limits")
+    if isinstance(rl, dict):
+        src_d = src if isinstance(src, dict) else {}
+        member = src_d.get("window_member")
+        for name in ("primary", "secondary"):
+            w = rl.get(name)
+            if isinstance(w, dict):
+                if member:  # the reading the calculation selected: same member and same reset
+                    use = name == member and w.get("resets_at_iso") == src_d.get("window_resets_at")
+                else:  # no selection recorded (older payload): the first default weekly window only
+                    use = codex_window(rl) is w
+                hint = (f"(anchor: --reset-anchor {w['window_start_iso']} --used-pct {w['used_percent']:.1f})"
+                        if use else "(not used)")
+                lines.append(
+                    f"- Codex rate_limits {name} (observed {rl.get('observed_at')}): used {w['used_percent']:.1f}% of "
+                    f"{w['window_minutes']}min window, resets {w['resets_at_iso']} {hint}"
+                )
     lines.append(f"- Caveat: {q['lower_bound_note']}")
     return "\n".join(lines)

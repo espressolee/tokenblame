@@ -322,11 +322,11 @@ class TestReportConsistency(unittest.TestCase):
         html = render_observatory_html(ir, view_mode="public")
         self.assertNotIn("exact 1:1 hook receipt", html.lower())
 
-    def test_public_view_keeps_hook_wording_when_every_verified_session_is_exact(self):
+    def test_public_view_labels_legacy_hook_links(self):
         oid = "a" * 40
         s = _claude_session("s-ok", T0, REPO)
         ir = _ir([s], [_commit_dict(oid, T0 + 300, REPO)], receipts=[_receipt(oid, "s-ok", REPO, T0 + 300, oid_source="stdout_oid")])
-        self.assertIn("exact 1:1 hook receipt", render_observatory_html(ir, view_mode="public").lower())
+        self.assertTrue("Legacy 1:1 Hook (opt-in)" in render_observatory_html(ir, view_mode="public"))
 
     def test_html_title_carries_the_package_version(self):
         html = render_observatory_html(self._window_ir())

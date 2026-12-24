@@ -455,7 +455,7 @@ class TestEstimatedRateCard(unittest.TestCase):
                 self.assertTrue(ref["source_url"].startswith("https://"), key)
                 self.assertRegex(ref["captured"], r"^\d{4}-\d{2}-\d{2}$", key)
             else:
-                self.assertEqual(ref["basis"], "estimated", key)
+                self.assertIn(ref["basis"], ("estimated", "unpriced"), key)
 
     def test_estimated_cost_is_a_separate_subtotal_with_a_distinct_badge(self):
         sessions = [_session("/home/dev/a", model="claude-opus-5-5", sid="a"),
@@ -541,9 +541,12 @@ class TestShowcaseAndLicense(unittest.TestCase):
 
     def test_license_is_the_standard_apache_2_text(self):
         text = (ROOT / "LICENSE").read_bytes()
-        # SHA-256 of https://www.apache.org/licenses/LICENSE-2.0.txt
+        # rc5 (owner, #339 D-D): the Apache-2.0 TERMS stay verbatim; the how-to APPENDIX with the unfilled
+        # `Copyright [yyyy] [name of copyright owner]` placeholder is dropped (the holder is named in NOTICE).
+        # SHA-256 of https://www.apache.org/licenses/LICENSE-2.0.txt (cfc7749b…) cut after
+        # "END OF TERMS AND CONDITIONS\n":
         self.assertEqual(hashlib.sha256(text).hexdigest(),
-                         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
+                         "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594")
 
 
 if __name__ == "__main__":

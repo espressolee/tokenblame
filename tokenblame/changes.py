@@ -28,6 +28,10 @@ def snapshot(ir: dict[str, Any]) -> dict[str, Any]:
         "high_burn_sessions": int((ab.get("HIGH_BURN_NO_COMMIT") or {}).get("sessions") or 0),
         "repos": int(ir.get("discovered_repos_count") or 0),
         "provenance_receipts": int((t.get("causality_breakdown") or {}).get("provenance_receipts_count") or 0),
+        # review r3: so `doctor` can say whether the last build was complete (it does not load the IR)
+        "author_filter_status": (t.get("author_filter") or {}).get("status"),
+        "author_filter_warning": (t.get("author_filter") or {}).get("warning"),
+        "enumeration_failed_repos": int((t.get("author_filter") or {}).get("enumeration_failed_repos") or 0),
     }
 
 

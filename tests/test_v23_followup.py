@@ -31,10 +31,15 @@ REPO_MAP = {REPO: ("Projects", "lb-repo")}
 T0 = dt.datetime.fromisoformat("2026-11-26T09:00:00+09:00").timestamp()
 
 
+# writer v3 (#330): hook receipts grant EXACT only via the opt-in, pre-cutover legacy fallback.
+LEGACY_RECEIPTS = {"legacy_receipt_fallback": True, "legacy_cutover_epoch": 4_102_444_800.0}
+
+
 def _ir(sessions, commits=(), receipts=None):
     return build_observatory_ir(
         sessions=sessions, commits=list(commits), episodes=[], repo_map=REPO_MAP,
         harvest_stats={}, provenance_records=receipts, discover_repos=False, compute_survival=False,
+        **LEGACY_RECEIPTS,
     )
 
 
@@ -104,15 +109,14 @@ class TestLeaderboardHonestNull(unittest.TestCase):
 # --------------------------------------------------------------------------- claim 2
 class TestVersionMatchesParser(unittest.TestCase):
     def test_package_version_is_the_parser_revision(self):
-        major_minor = ".".join(tokenblame.__version__.split(".")[:2])
-        self.assertEqual(f"v{major_minor}", PARSER_REVISION)
-        self.assertEqual(tokenblame.__version__, "2.6.0")
+        self.assertEqual(PARSER_REVISION, "v3.1")
+        self.assertEqual(tokenblame.__version__, "3.1.0")
         py = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.6.0"', py)
+        self.assertIn('version = "3.1.0"', py)
 
     def test_html_title_names_the_parser_version(self):
         ir = _ir([_repo_session("s-x", "claude-opus-5-5", 2_000)])
-        self.assertIn("<title>TokenBlame v2.6.0 ", render_observatory_html(ir))
+        self.assertIn("<title>TokenBlame v3.1.0 ", render_observatory_html(ir))
 
 
 # --------------------------------------------------------------------------- claim 3

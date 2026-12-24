@@ -275,7 +275,9 @@ class TestMultiHostLedgerMerge(unittest.TestCase):
                             "--out-dir", str(remote_out),
                             "--output", str(remote_jsonl),
                             "--host-tag", "corp-ssh-node",
-                            "--since", "7",
+                            # rc5: was "7", which drops the fixed 2026-12-07T14:00Z fixture once the wall clock
+                            # passes 2026-12-14T14:00Z (a pre-existing clock dependency, red on rc4 too).
+                            "--since", "3650",
                             "--json",
                         ])
                     self.assertEqual(rc_exp, 0)
@@ -357,6 +359,29 @@ class TestMultiHostLedgerMerge(unittest.TestCase):
 
 
 class TestContextBloatBreakEven(unittest.TestCase):
+    def test_bloat_days_includes_cutoff_before_ranking(self):
+        today = dt.datetime.now(cli.resolve_local_tz()).date()
+        rows = [_make_session(f"day-{age}", (today - dt.timedelta(days=age)).isoformat() + "T12:00:00Z",
+                              cached_read=(age + 1) * 1_000_000).to_dict() for age in range(3)]
+        for age, row in enumerate(rows):
+            row["day"] = (today - dt.timedelta(days=age)).isoformat()
+        with mock.patch.object(cli, "_load_quota_rows", return_value=rows):
+            for days, expected in [(None, 3), (2, 2), (1, 1)]:
+                args = [] if days is None else ["--days", str(days)]
+                with self.subTest(days=days), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(["bloat", "--json", "--no-refresh", *args]), 0)
+                    result = json.loads(out.getvalue())
+                    self.assertEqual(result["evaluated_sessions"], expected)
+                    self.assertEqual({r["session_id"] for r in result["top_sessions"]},
+                                     {f"day-{age}" for age in range(expected)})
+
+    def test_invalid_days_rejected_before_loading(self):
+        with mock.patch.object(cli, "_load_quota_rows") as load, redirect_stderr(io.StringIO()):
+            for value in ("0", "-1"):
+                with self.subTest(value=value):
+                    self.assertEqual(cli.main(["bloat", "--days", value]), 2)
+            load.assert_not_called()
+
     def test_bloat_math_and_zero_cache_write_guard(self):
         from tokenblame import bloat
 
@@ -596,17 +621,22 @@ class TestSurvivingEfficiency30d(unittest.TestCase):
                 })
                 sessions.append(s_imm)
 
-            ir = build_observatory_ir(
-                sessions=sessions,
-                commits=commits,
-                episodes=[],
-                repo_map={repo_str: ("Projects", "eff-repo")},
-                harvest_stats={},
-                provenance_records=receipts,
-                discover_repos=False,
-                compute_survival=True,
-                as_of_epoch=as_of,
-            )
+            # writer v3 (#330): receipts grant EXACT only via the opt-in, pre-cutover legacy fallback, and
+            # never for a repo under a fixed OS temp root; this fixture repo lives in a temp dir.
+            with mock.patch("tokenblame.joiner.TEMP_PATH_PREFIXES", ()):
+                ir = build_observatory_ir(
+                    sessions=sessions,
+                    commits=commits,
+                    episodes=[],
+                    repo_map={repo_str: ("Projects", "eff-repo")},
+                    harvest_stats={},
+                    provenance_records=receipts,
+                    discover_repos=False,
+                    compute_survival=True,
+                    as_of_epoch=as_of,
+                    legacy_receipt_fallback=True,
+                    legacy_cutover_epoch=4_102_444_800.0,
+                )
 
         self.assertEqual(s_win.causality_tier, "TIME_WINDOW_HEURISTIC")
         eff = ir["surviving_efficiency"]
@@ -680,8 +710,8 @@ class TestSurvivingEfficiency30d(unittest.TestCase):
 
 
 class TestV26MetadataAndHygiene(unittest.TestCase):
-    def test_version_is_2_6_0(self):
-        self.assertEqual(tokenblame.__version__, "2.6.0")
+    def test_version_is_pinned(self):
+        self.assertEqual(tokenblame.__version__, "3.1.0")
 
     def test_bloat_module_has_machine_header(self):
         top = "\n".join((ROOT / "tokenblame" / "bloat.py").read_text(encoding="utf-8").splitlines()[:20])
