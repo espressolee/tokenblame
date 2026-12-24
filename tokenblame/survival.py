@@ -6,17 +6,41 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
 
-CONFIRMED_CAUSALITY_TIERS = frozenset({"EXACT_HOOK_OID", "GIT_SHA_META"})
+# EXACT_TRANSCRIPT_OID: writer v3 harvest-side EXACT; EXACT_HOOK_OID now only via opt-in legacy receipt fallback.
+CONFIRMED_CAUSALITY_TIERS = frozenset({"EXACT_TRANSCRIPT_OID", "EXACT_HOOK_OID", "GIT_SHA_META"})
+
+# Keep the history walk consistent with the ref namespaces in the commit cache key.
+HISTORY_REVISIONS = ("--branches", "--remotes", "--tags", "HEAD")
 
 
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
+    try:
+        return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
+    except (OSError, subprocess.SubprocessError):
+        _failures[0] += 1
+        raise
+
+
+_failures = [0]
+
+
+def git_failures() -> int:
+    """How many git children of this module gave no answer (timeout, spawn error): what was computed around one of
+    them is used for this build and not remembered."""
+    return _failures[0]
+
+
+def matured_counts(commit_records: list[dict[str, Any]], as_of_epoch: float,
+                   horizons_days: tuple[int, ...] = (30, 60, 90)) -> list[int]:
+    """Commits old enough for each horizon. With the ordered commit times this fixes the matured sets."""
+    eps = [float(c.get("committer_epoch") or c.get("epoch_sec") or 0.0) for c in commit_records]
+    return [sum(1 for e in eps if as_of_epoch - e >= h * 86400.0) for h in horizons_days]
 
 
 REVERT_BODY_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -228,7 +252,7 @@ def scan_repo_reverts(
                 "-C",
                 repo_root,
                 "log",
-                "--all",
+                *HISTORY_REVISIONS,
                 "--grep=revert",
                 "-i",
                 "--format=%H\x1f%at\x1f%s\x1f%b\x1e",
@@ -585,6 +609,17 @@ def measure_30d_line_survival(
     }
 
 
+def _remember(memo: Any, repo_root: str, kind: str, key: str, ask: Callable[[], Any]) -> Any:
+    hit = memo.get(repo_root, kind, key) if memo is not None else None
+    if hit is None:
+        before = git_failures()
+        hit = ask()
+        if memo is not None and hit is not None and git_failures() == before \
+                and not (isinstance(hit, dict) and (hit["unobserved_lines"] or hit["unobserved_commits"])):
+            memo.put(repo_root, kind, key, hit)
+    return hit
+
+
 def measure_cohort_line_survival(
     repo_root: str,
     commit_records: list[dict[str, Any]],
@@ -594,6 +629,7 @@ def measure_cohort_line_survival(
     max_files: int = 18,
     ref: str = "HEAD",
     time_policy: str = "committer_epoch",
+    memo: Any = None,
 ) -> dict[str, dict[str, Any]]:
     """Measure true historical fixed-horizon cohort line survival (`t+30/60/90d`) with `notYet` separation.
 
@@ -602,6 +638,8 @@ def measure_cohort_line_survival(
     file presence + `git blame --porcelain <snapshot_oid>` against that historical snapshot.
     `added_lines` denotes observed added lines whose files were blamable at `snapshot_oid`; failed
     reads are kept separate in `unobserved_lines` and `unobserved_commits`.
+
+    `memo` (a `GitMemo`) remembers each snapshot's measurement: it depends on immutable commits only.
     """
     out: dict[str, dict[str, Any]] = {}
     tip_oid = _resolve_ref_oid(repo_root, ref) if os.path.isdir(repo_root) else None
@@ -635,6 +673,7 @@ def measure_cohort_line_survival(
         if oid and ep > 0 and oid not in seen:
             seen[oid] = ep
 
+    at_tip = memo.kind(repo_root, "snapshot", tip_oid) if memo is not None else ""
     ordered = sorted(seen.items(), key=lambda kv: kv[1], reverse=True)
     for h in horizons_days:
         min_age = float(h) * 86400.0
@@ -653,20 +692,17 @@ def measure_cohort_line_survival(
 
         for oid, ep in matured_pairs[:max_commits]:
             target_ep = int(ep + min_age)
-            snap_oid = _resolve_snapshot_at_epoch(repo_root, tip_oid, target_ep, oid)
+            snap_oid = _remember(memo, repo_root, at_tip, f"{target_ep} {oid}",
+                                 lambda: _resolve_snapshot_at_epoch(repo_root, tip_oid, target_ep, oid))
             if not snap_oid:
                 unobs_commits += 1
                 continue
             by_snapshot[snap_oid].append(oid)
 
         for snap_oid, snap_oids in by_snapshot.items():
-            res = measure_30d_line_survival(
-                repo_root,
-                snap_oids,
-                max_commits=len(snap_oids),
-                max_files=max_files,
-                snapshot_oid=snap_oid,
-            )
+            res = _remember(memo, repo_root, "line_survival", f"{snap_oid} {max_files} {' '.join(snap_oids)}",
+                            lambda: measure_30d_line_survival(repo_root, snap_oids, max_commits=len(snap_oids),
+                                                              max_files=max_files, snapshot_oid=snap_oid))
             add_n += int(res.get("added_lines") or 0)
             surv_n += int(res.get("surviving_lines") or 0)
             unobs_lines += int(res.get("unobserved_lines") or 0)
@@ -718,17 +754,18 @@ def compute_surviving_efficiency(
     as_of_epoch: float,
     min_age_days: int = 30,
     min_confirmed_commits: int = 5,
+    min_confirmed_sessions: int = 3,
     min_surviving_lines: int = 100,
 ) -> dict[str, Any]:
     """Compute per-model cost per 100 surviving lines at >= min_age_days using confirmed links ONLY.
 
-    Strictly includes only EXACT_HOOK_OID and GIT_SHA_META; TIME_WINDOW_HEURISTIC and unconfirmed
+    Includes EXACT_TRANSCRIPT_OID, EXACT_HOOK_OID and GIT_SHA_META. TIME_WINDOW_HEURISTIC and unconfirmed
     matches are excluded. Immature (< min_age_days) confirmed commits are reported separately under
     `immature_window` with status IMMATURE_WINDOW. Models with < min_confirmed_commits or
-    < min_surviving_lines are guarded with status INSUFFICIENT_SAMPLE and usd_per_100_surviving_lines=None.
+    < min_confirmed_sessions or < min_surviving_lines get INSUFFICIENT_SAMPLE and no unit cost.
     """
-    if min_surviving_lines < 1 or min_confirmed_commits < 1:
-        raise ValueError("min_surviving_lines and min_confirmed_commits must be >= 1")
+    if min_surviving_lines < 1 or min_confirmed_commits < 1 or min_confirmed_sessions < 1:
+        raise ValueError("min_surviving_lines, min_confirmed_commits and min_confirmed_sessions must be >= 1")
     min_age_sec = float(min_age_days) * 86400.0
     mature_by_model: dict[str, dict[str, Any]] = {}
     imm_by_model: dict[str, dict[str, Any]] = {}
@@ -782,7 +819,7 @@ def compute_surviving_efficiency(
                     "model": model,
                     "provider_counts": Counter(),
                     "confirmed_oids": set(),
-                    "confirmed_sessions": 0,
+                    "confirmed_session_ids": set(),
                     "confirmed_cost_usd": 0.0,
                     "has_cost": False,
                     "unpriced_sessions": 0,
@@ -790,7 +827,8 @@ def compute_surviving_efficiency(
             )
             mm["provider_counts"][provider] += 1
             mm["confirmed_oids"].update(mature_measured)
-            mm["confirmed_sessions"] += 1
+            sid = s.get("session_id") if isinstance(s, dict) else s.session_id
+            mm["confirmed_session_ids"].add(sid or object())
             if scost is not None:
                 alloc = float(scost) * (len(mature_measured) / float(len(linked_oids)))
                 mm["confirmed_cost_usd"] += alloc
@@ -807,7 +845,9 @@ def compute_surviving_efficiency(
         surv_rate = round(lines_surv / float(lines_added), 4) if lines_added > 0 else None
         confirmed_cost = round(mm["confirmed_cost_usd"], 4) if mm["has_cost"] else None
 
-        if confirmed_commits < min_confirmed_commits or lines_surv < min_surviving_lines:
+        confirmed_sessions = len(mm["confirmed_session_ids"])
+        if (confirmed_commits < min_confirmed_commits or confirmed_sessions < min_confirmed_sessions
+                or lines_surv < min_surviving_lines):
             row_status = "INSUFFICIENT_SAMPLE"
             usd_per_100: Optional[float] = None
         elif confirmed_cost is None:
@@ -828,7 +868,7 @@ def compute_surviving_efficiency(
             "provider": dom_provider,
             "status": row_status,
             "confirmed_commits": confirmed_commits,
-            "confirmed_sessions": mm["confirmed_sessions"],
+            "confirmed_sessions": confirmed_sessions,
             "confirmed_cost_usd": confirmed_cost,
             "lines_added": lines_added,
             "lines_surviving_30d": lines_surv,
@@ -862,6 +902,7 @@ def compute_surviving_efficiency(
         "schema": "tokenblame-surviving-efficiency/1.0",
         "min_age_days": min_age_days,
         "min_confirmed_commits": min_confirmed_commits,
+        "min_confirmed_sessions": min_confirmed_sessions,
         "min_surviving_lines": min_surviving_lines,
         "allowed_causality_tiers": sorted(CONFIRMED_CAUSALITY_TIERS),
         "models": model_rows,

@@ -238,6 +238,7 @@ def export_ledger_records(
             cost = TokenBuckets(
                 uncached_input=u_in,
                 cache_write=c_wr,
+                cache_write_1h=int(bk.get("cache_write_1h") or 0),
                 cached_read=c_rd,
                 visible_output=v_out,
                 reasoning_output=r_out,

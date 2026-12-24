@@ -8,6 +8,7 @@ import html
 from typing import Any, Optional
 
 from tokenblame import __version__
+from tokenblame.log_format import background_text, unsplit_text, warning_text
 from tokenblame.telemetry import retry_rule_text, telemetry_tiers
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -296,7 +297,8 @@ def _causality_badge(tier: str) -> str:
     if not tier or tier == "NONE":
         return ""
     cls_map = {
-        "EXACT_HOOK_OID": ("ok", "1:1 HOOK"),
+        "EXACT_TRANSCRIPT_OID": ("ok", "1:1 TRANSCRIPT"),
+        "EXACT_HOOK_OID": ("ok", "LEGACY 1:1 HOOK (opt-in)"),
         "GIT_SHA_META": ("commit", "SHA_META"),
         "TIME_WINDOW_HEURISTIC": ("", "WINDOW_HEURISTIC"),
         "EPISODE_DAY_MATCH": ("", "DAY_EPISODE"),
@@ -434,8 +436,18 @@ def _quota_section(q: Any) -> str:
     used_pct = q.get("used_pct")
     rem_pct = q.get("remaining_pct")
     fill_w = max(0.0, min(100.0, float(used_pct))) if isinstance(used_pct, (int, float)) else 0.0
+    src = q.get("anchor_source") if isinstance(q.get("anchor_source"), dict) else {}
+    origin = q.get("rate_origin") if isinstance(q.get("rate_origin"), dict) else {}
+    estimated = bool(q.get("used_pct_estimated")) or src.get("used_pct_basis") == "estimate"
+    est_s = " (estimate)" if estimated else ""
     used_s = "UNMEASURED" if used_pct is None else f"{float(used_pct):.1f}%"
     rem_s = "UNMEASURED" if rem_pct is None else f"{float(rem_pct):.1f}%"
+    point_note = ""
+    if "claude_429_first_rejection_100pct" in (src.get("usd_per_pct"), src.get("saved_rate_source"),
+                                               origin.get("saved_rate_source")):
+        cw = src.get("calibration_window") or origin.get("calibration_window") or [None, None]
+        point_note = (f" 100% point inferred from the first refusal (Claude 429){' at ' + str(cw[1]) if cw[1] else ''}; "
+                      "the weekly recurrence is assumed.")
     est100_s = _cost_text(q.get("estimated_100pct_usd"))
     rem_usd_s = _cost_text(q.get("remaining_api_equiv_usd"))
     win_usd_s = _cost_text(q.get("window_api_equiv_usd"))
@@ -459,7 +471,7 @@ def _quota_section(q: Any) -> str:
         f'<span class="badge {badge_cls}">{_esc(runway_status)}</span>'
         '</div>'
         f'<div class="bar-wrap"><div class="bar-fill" style="width:{fill_w:.1f}%"></div>'
-        f'<span>{_esc(used_s)} used · {_esc(rem_s)} remaining</span></div>'
+        f'<span>{_esc(used_s)} used{est_s} · {_esc(rem_s)} remaining{est_s}</span></div>'
         '<div class="tele-kpis">'
         + _tele_kpi(est100_s, "calibrated 100% capacity")
         + _tele_kpi(rem_usd_s, "remaining API-equiv")
@@ -469,8 +481,9 @@ def _quota_section(q: Any) -> str:
         f'<p class="tele-note">4-bucket window tokens: in {_fmt_tok(int(bk.get("uncached_input") or 0))} · '
         f'cw {_fmt_tok(int(bk.get("cache_write") or 0))} · cr {_fmt_tok(int(bk.get("cache_read") or 0))} · '
         f'out {_fmt_tok(int(bk.get("generated_output") or 0))}. '
-        f'{_esc(q.get("lower_bound_note") or "")}</p>'
-        '</section>'
+        f'{_esc(q.get("lower_bound_note") or "")}{_esc(point_note)}</p>'
+        + (f'<p class="tele-note"><b>&#9888; {_esc(q["rate_warning"])}</b></p>' if q.get("rate_warning") else "")
+        + '</section>'
     )
 
 
@@ -496,7 +509,7 @@ def _surviving_efficiency_section(eff: Any) -> str:
             f'<tr><td><code>{_esc(r.get("model") or "")}</code></td>'
             f'<td><span class="badge prov-{_esc(r.get("provider") or "")}">{_esc(r.get("provider") or "")}</span></td>'
             f'<td><span class="badge {badge_cls}">{_esc(st)}</span></td>'
-            f'<td class="num">{int(r.get("confirmed_commits") or 0):,} <span class="muted">({int(r.get("confirmed_sessions") or 0):,}s)</span></td>'
+            f'<td class="num">{int(r.get("confirmed_commits") or 0):,} <span class="muted">({int(r.get("confirmed_sessions") or 0):,} sessions)</span></td>'
             f'<td class="num">{int(r.get("lines_surviving_30d") or 0):,} / {int(r.get("lines_added") or 0):,}</td>'
             f'<td class="num">{_esc(srate_s)}</td>'
             f'<td class="num"><strong>{_esc(usd100_s)}</strong></td>'
@@ -511,7 +524,10 @@ def _surviving_efficiency_section(eff: Any) -> str:
         '<section class="panel" id="surviving-efficiency">'
         '<div class="panel-head">'
         '<div><h2>30d Surviving Code Cost Efficiency (Confirmed Links Only)</h2>'
-        f'<div class="sub">Causal purity: EXACT_HOOK_OID + GIT_SHA_META only · Small-sample guard: &gt;={int(eff.get("min_confirmed_commits") or 5)} mature commits &amp; &gt;={int(eff.get("min_surviving_lines") or 100)} surviving lines{imm_note}</div>'
+        '<div class="sub">EXACT_TRANSCRIPT_OID + EXACT_HOOK_OID + GIT_SHA_META · '
+        f'&gt;={int(eff.get("min_confirmed_sessions") or 3)} sessions · '
+        f'&gt;={int(eff.get("min_confirmed_commits") or 5)} mature commits · '
+        f'&gt;={int(eff.get("min_surviving_lines") or 100)} surviving lines{imm_note}</div>'
         '</div></div>'
         '<div class="table-scroll"><table class="tele-table">'
         '<thead><tr><th>Model</th><th>Provider</th><th>Status</th><th class="num">Confirmed</th>'
@@ -617,16 +633,12 @@ def render_observatory_html(
     # 4-Category Attribution Cards
     ab = totals.get("attribution_breakdown") or {}
     day_episode_n = int((totals.get("causality_breakdown") or {}).get("EPISODE_DAY_MATCH") or 0)
-    verified_desc = (
-        "Linked to Git commits via an exact 1:1 hook receipt"
-        if is_public and day_episode_n == 0
-        else "Exact hook receipt or same-day outcome record (see linkage tiers)"
-        if is_public
-        else "Exact hook receipt or same-day episodes/handoffs (link != causal proof)"
-    )
+    verified_desc = "Exact transcript link or opt-in legacy hook link"
+    if day_episode_n:
+        verified_desc += " or same-day outcome record (see linkage tiers)"
     attr_cards_meta = [
         ("VERIFIED_OUTCOME", ("Commit-Linked" if day_episode_n == 0 else "Verified") if is_public else "Artifact-Linked", "ok", verified_desc),
-        ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in session transcript/metadata (no hook receipt)"),
+        ("SHA_META_OUTCOME", "SHA-Linked", "commit", "Commit SHA found in transcript or metadata without exact proof"),
         ("WINDOW_OUTCOME", "Window-Linked", "", "Commit landed near the session in time (heuristic, not proof)"),
         ("RESULT_FILE_OUTCOME", "Result-File-Linked", "commit", "Wrote or named a deliverable under a configured results root (no commit link)"),
         ("REPO_EXPLORATION", "Repo Exploration", "commit", "In-repo analysis, reviews & Q&A"),
@@ -654,7 +666,8 @@ def render_observatory_html(
     model_rows_html = []
     for r in ir["models"]:
         cost_str = f"${r['api_equiv_cost_usd']:,.2f}" if r["api_equiv_cost_usd"] is not None else "Unpriced"
-        share_w = max(2, min(100, r["output_share_pct"]))
+        pct = r["output_share_pct"]
+        share_w = max(0.5, min(100.0, pct)) if pct > 0 else 0.0
         fast_tag = ' <span class="badge warn">fast</span>' if r.get("speed_tier") == "fast" else ""
         opt_counts = "".join(
             f' / {int(r.get(k) or 0)}{tag}'
@@ -693,6 +706,22 @@ def render_observatory_html(
             f'<td colspan="5" class="muted">{_esc(desc)}</td><td class="num">{_cost_text(subs.get(key))}</td></tr>'
             for rid, key, badge, desc in sub_meta
             if subs.get(key) is not None
+        )
+
+    driver_txt = ""
+    if pc0.get("unpriced_sessions"):
+        unpriced = [r for r in ir["models"] if r.get("pricing_source") == "unpriced"]
+        if unpriced:
+            driver = max(unpriced, key=lambda r: r["generated_output"])
+            driver_txt = f' Top unpriced model by output: <code>{_esc(driver["model"])}</code>.'
+        subtotal_rows_html += (
+            '<tr class="subtotal" id="unpriced-subtotal"><td colspan="3">'
+            f'<strong>Unpriced (excluded from USD)</strong>{driver_txt}</td>'
+            f'<td class="num">{pc0["unpriced_sessions"]:,}</td>'
+            f'<td class="num">{_fmt_tok(sum(r["fresh_input"] for r in unpriced))}</td>'
+            f'<td class="num">{_fmt_tok(sum(r["cached_read"] for r in unpriced))}</td>'
+            f'<td class="num">{_fmt_tok(sum(r["generated_output"] for r in unpriced))}</td>'
+            f'<td>{pc0.get("unpriced_output_pct", 0.0)}%</td><td class="num">Excluded</td></tr>'
         )
 
     kpi_est_txt = (f" · {_cost_text(subs.get('estimated_usd'))} of it alias/estimated"
@@ -880,13 +909,19 @@ def render_observatory_html(
     cohorts = dur.get("cohorts") or {}
     t30 = cohorts.get("t30d") or {}
     line_surv = dur.get("line_survival_30d_pct")
+    hero_value, hero_label = ((line_surv, "30d Line Survival (HEAD)") if line_surv is not None
+                              else (commit_surv, "AI Non-Reverted Commits"))
+
     def _cov_txt(c: dict[str, Any], unit: str) -> str:
         """Compact sampled-coverage detail; legacy dicts without counters say so instead of guessing."""
-        if "selected_commits" not in c:
+        if "measured_commits" not in c:
             return "coverage unknown (legacy cache)"
+        measured = int(c.get("measured_commits") or 0)
+        eligible = int(c.get("matured_commits", c.get("eligible_commits")) or 0)
+        coverage = f"{100 * measured / eligible:.1f}%" if eligible else "coverage unknown"
         ex = c.get("excluded_paths") or {}
         parts = [
-            f"{int(c.get('measured_commits') or 0)}/{int(c.get('eligible_commits') or 0)} {unit} measured",
+            f"{measured}/{eligible} {unit} measured ({coverage})",
             f"{int(c.get('measured_paths') or 0)}/{int(c.get('selected_paths') or 0)} selected paths measured "
             f"(of {int(c.get('changed_paths') or 0)} changed)",
         ]
@@ -909,27 +944,44 @@ def render_observatory_html(
         return ", ".join(parts)
 
     head_cov_d = {**(dur.get("sampled_30d_coverage") or {}), "unobserved_lines": dur.get("sampled_30d_unobserved_lines") or 0}
+    details = []
+    if line_surv is not None:
+        details.append(
+            f"current-head 30d: {line_surv}% ({int(dur.get('sampled_30d_surviving_lines') or 0):,}/"
+            f"{int(dur.get('sampled_30d_added_lines') or 0):,} lines) · {_cov_txt(head_cov_d, 'recent commits')}"
+        )
     if t30.get("retention_pct") is not None:
-        line_surv_txt = (
+        details.append(
             f"t+30d snapshot: {t30['retention_pct']}% "
             f"({int(t30.get('surviving_lines') or 0)}/{int(t30.get('added_lines') or 0)} sampled lines; "
             f"{t30.get('matured_commits', 0)} matured, {t30.get('not_yet_commits', 0)} notYet; "
             f"{_cov_txt({**t30}, 'matured commits')})"
         )
-    elif line_surv is not None:
-        ny = int(t30.get("not_yet_commits") or 0)
-        ny_s = f" · {ny} notYet" if ny else ""
-        line_surv_txt = (
-            f"{line_surv}% HEAD line retention ({int(dur.get('sampled_30d_surviving_lines') or 0)}/"
-            f"{int(dur.get('sampled_30d_added_lines') or 0)} sampled lines; recent 30d commits{ny_s}; "
-            f"{_cov_txt(head_cov_d, 'recent commits')})"
-        )
-    elif int(t30.get("unobserved_lines") or 0) or int(dur.get("sampled_30d_unobserved_lines") or 0):
-        line_surv_txt = (
-            f"line retention unavailable (0 observed lines; {_cov_txt(t30 if int(t30.get('unobserved_lines') or 0) else head_cov_d, 'commits')})"
+    if details:
+        details.append(f"pending_unmerged_lines {int(dur.get('pending_unmerged_lines') or 0):,}")
+    else:
+        cov = t30 if t30.get("unobserved_lines") else head_cov_d
+        details.append(f"line retention unavailable (0 observed lines; {_cov_txt(cov, 'commits')})")
+    by_type = dur.get("line_survival_30d_by_repo_type") or {}
+    if by_type:
+        parts = [
+            f"{t} {row['pct']}% ({int(row.get('surviving_lines') or 0):,}/{int(row.get('added_lines') or 0):,})"
+            for t, row in sorted(by_type.items()) if isinstance(row, dict) and row.get("pct") is not None
+        ]
+        if parts:
+            details.append("by repo type: " + ", ".join(parts))
+    if line_surv is not None:
+        details.append(f"{commit_surv}% non-reverted")
+    details.append(f"{dur.get('ai_reverted_commits', 0)} reverted")
+    line_surv_txt = " · ".join(details)
+    cal = totals.get("claude_stats_cache_calibration") or {}
+    if cal.get("status") == "MEASURED" and cal.get("ratio"):
+        line_surv_txt_cal = (
+            f"stats-cache.json overcounts {cal['ratio']}x vs deduplicated transcripts over "
+            f"{int(cal.get('overlap_days') or 0)} overlap days (never added to totals)"
         )
     else:
-        line_surv_txt = "HEAD revert check"
+        line_surv_txt_cal = ""
     eyebrow_txt = (
         "TokenBlame · Multi-Agent Token & Patch Survival Observatory · Shareable Redacted Edition · Zero Private Paths"
         if ir.get("shareable_redacted")
@@ -956,7 +1008,8 @@ def render_observatory_html(
 
     cb = totals.get("causality_breakdown") or {}
     link_parts = [
-        f'<b>{cb.get("EXACT_HOOK_OID", 0)}</b> 1:1 Hook',
+        f'<b>{cb.get("EXACT_TRANSCRIPT_OID", 0)}</b> EXACT_TRANSCRIPT_OID (Writer v3 primary exact proof)',
+        f'<b>{cb.get("EXACT_HOOK_OID", 0)}</b> Legacy 1:1 Hook (opt-in)',
         f'<b>{cb.get("GIT_SHA_META", 0)}</b> SHA Meta',
         f'<b>{cb.get("TIME_WINDOW_HEURISTIC", 0)}</b> Time Heuristic',
     ]
@@ -972,7 +1025,7 @@ def render_observatory_html(
     est_txt = (f" · <b>{est_n:,}</b> alias/estimated ({_cost_text(est_usd)} separate subtotal)" if est_n else "")
     notice_sentences = [
         f'<strong>Integrity &amp; Epistemic Separation:</strong> Linkage Strength Tiers: {" · ".join(link_parts)}.',
-        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt}{est_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).',
+        f'Pricing coverage: <b>{pc.get("official_sessions", 0):,}</b> official · <b>{pc.get("alias_or_fast_sessions", 0):,}</b> alias/fast{user_file_txt}{est_txt} · <b>{pc.get("unpriced_sessions", 0):,}</b> unpriced ({pc.get("unpriced_output_pct", 0.0)}% generated output excluded from USD sum).{driver_txt}',
     ]
     if int(totals.get("unexposed_sessions") or 0) > 0:
         est = totals.get("estimated_transcript") or {}
@@ -980,9 +1033,26 @@ def render_observatory_html(
             f'Legacy Antigravity IDE ({totals["unexposed_sessions"]} convs, {totals["unexposed_turns"]:,} turns) stays isolated from measured sums — separated <code>ESTIMATED_TRANSCRIPT</code> side ledger: <b>{_fmt_tok(est.get("est_input_tokens", 0))}</b> est-in / <b>{_fmt_tok(est.get("est_output_tokens", 0))}</b> est-out ({est.get("attributed_repo_sessions", 0)} repo-attributed).'
         )
     if int(totals.get("codex_sqlite_only_threads") or 0) > 0:
+        diag = totals.get("codex_sqlite_diagnostics") or {}
+        ratio = diag.get("sqlite_to_rollout_ratio")
+        comparison = (f' On {int(diag.get("overlap_threads") or 0):,} overlapping threads, SQLite reported '
+                      f'{ratio:.2f}× the rollout token total. This ratio cannot calibrate missing rollouts.'
+                      if ratio is not None else "")
         notice_sentences.append(
-            f'Codex SQLite-only threads ({totals["codex_sqlite_only_threads"]:,}) remain frozen separate from exact 4-bucket totals.'
+            f'Codex SQLite-only threads ({totals["codex_sqlite_only_threads"]:,}) report '
+            f'{_fmt_tok(int(totals.get("codex_sqlite_cumulative_tokens_unbucketed") or 0))} cumulative '
+            f'<code>threads.tokens_used</code> tokens. These may be inflated and are excluded from exact '
+            f'4-bucket totals and USD.{comparison}'
         )
+        roles = totals.get("codex_roles") or {}
+        ar, wk = roles.get("auto_review") or {}, roles.get("worker") or {}
+        if ar or wk:
+            notice_sentences.append(
+                f'Of those, {int(wk.get("sqlite_only_threads") or 0):,} are worker threads '
+                f'({_fmt_tok(int(wk.get("sqlite_only_tokens") or 0))} tokens) and '
+                f'{int(ar.get("sqlite_only_threads") or 0):,} are <code>codex-auto-review</code> approval-review overhead '
+                f'({_fmt_tok(int(ar.get("sqlite_only_tokens") or 0))} tokens); per-model split in <code>totals.codex_sqlite_only_by_model</code>.'
+            )
     nc = ir.get("nocheat_summary")
     if isinstance(nc, dict) and int(nc.get("total") or 0) > 0:
         ncv = nc.get("verdicts") or {}
@@ -991,20 +1061,14 @@ def render_observatory_html(
         )
     notice_html = " ".join(notice_sentences)
 
-    # Why VERIFIED is 0: only an exact 1:1 hook receipt verifies a session (an IR without the counter shows nothing)
+    # A receipt count alone cannot diagnose a missing transcript link.
     receipts_n = cb.get("provenance_receipts_count")
     verified_n = int((ab.get("VERIFIED_OUTCOME") or {}).get("sessions") or 0)
     verified_zero_html = ""
     if receipts_n is not None and verified_n == 0 and int(totals.get("measured_4bucket_sessions") or 0) > 0:
-        if int(receipts_n) == 0:
-            vz_txt = ('<strong>Why Verified is 0:</strong> 0 provenance receipts were recorded, so no session has an '
-                      'exact 1:1 commit link; SHA-Linked and Window-Linked are weaker evidence. To record exact links '
-                      'for Claude Code and Gemini CLI, run <code>tokenblame init</code>, then rebuild after the next '
-                      'agent commit.')
-        else:
-            vz_txt = (f'<strong>Why Verified is 0:</strong> {int(receipts_n):,} provenance receipt'
-                      f'{" was" if int(receipts_n) == 1 else "s were"} recorded but none matched a scanned commit and a '
-                      'harvested session (a rewritten commit or an unscanned repository falls back to the weaker tiers).')
+        vz_txt = ('<strong>No verified outcomes.</strong> No exact transcript link qualified. '
+                  f'{int(receipts_n):,} provenance receipt{"" if int(receipts_n) == 1 else "s"} recorded. '
+                  'Writer v3 uses hooks as discovery hints by default. Legacy exact links require opt-in.')
         verified_zero_html = f'<div class="notice" id="verified-zero">{vz_txt}</div>'
 
     # Two-tier telemetry (IR keys from the joiner; recomputed from the feed for an IR built before v2.3)
@@ -1019,6 +1083,36 @@ def render_observatory_html(
     bloat_sec = _bloat_section(ir.get("bloat"))
     bloat_html = f"\n\n  {bloat_sec}" if bloat_sec else ""
 
+    # Fail closed: "none detected" only when episodes were actually loaded; 0 loaded is not a clean bill.
+    n_episodes = int(totals.get("episodes") or 0)
+    burden_empty_html = (
+        "<p class=muted>No high-burden episodes detected.</p>" if n_episodes > 0
+        else "<p class=muted><b>UNWIRED / UNMEASURED (0 episodes loaded)</b>: burden and oracle discipline are "
+             "not measured by this build.</p>"
+    )
+    # rc5 (D-A): commits counted without an author filter are never shown silently (both views).
+    _af = totals.get("author_filter") or {}
+    author_banner_html = (
+        f'\n    <div class="sub" role="alert" style="color:var(--warn);font-weight:700">'
+        f'&#9888; Author filter {_esc(_af.get("status", ""))} (source={_esc(_af.get("source", ""))}): '
+        f'{_esc(_af["warning"])}</div>'
+        if _af.get("warning") else ""
+    )
+    for w in totals.get("format_warnings") or []:
+        author_banner_html += (f'\n    <div class="sub" role="alert" style="color:var(--warn);font-weight:700">'
+                               f'&#9888; Changed log format, {_esc(warning_text(w))}</div>')
+    if unsplit_text(totals["measured_buckets"]):
+        author_banner_html += f'\n    <div class="sub">{_esc(unsplit_text(totals["measured_buckets"]))}</div>'
+    if totals.get("claude_background"):
+        author_banner_html += f'\n    <div class="sub">{_esc(background_text(totals["claude_background"]))}</div>'
+    src = totals.get("outcome_sources") or {}
+    src_parts = []
+    for key in ("episodes", "handoffs"):
+        row = src.get(key)
+        if isinstance(row, dict):
+            state = "wired" if row.get("wired") else "UNWIRED"
+            src_parts.append(f"{key}: {_esc(row.get('env', ''))} {state}, {int(row.get('loaded') or 0)} loaded")
+    sources_html = f'<p class="muted">Outcome sources · {" · ".join(src_parts)}</p>' if src_parts else ""
     right_panel_html = (
         '<div class="panel">'
         '<h2>Repository Survival &amp; Burn Leaderboard</h2>'
@@ -1027,7 +1121,8 @@ def render_observatory_html(
         if is_public
         else '<div class="panel">'
              '<h2>D3 Burden &amp; Unverified Oracle Episodes</h2>'
-             f'{"".join(burden_cards) or "<p class=muted>No high-burden episodes detected.</p>"}'
+             f'{"".join(burden_cards) or burden_empty_html}'
+             f'{sources_html}'
              '</div>'
     )
     outcomes_btn = '' if is_public else '<button type="button" class="kind-btn" data-kind="episode" aria-pressed="false">Outcomes</button>'
@@ -1137,14 +1232,14 @@ summary.day-head::-webkit-details-marker{{display:none}}
 <main class="w">
   <header class="hero">
     <div class="eyebrow">{_esc(eyebrow_txt)}</div>
-    <h1>TokenBlame &mdash; AI Token &amp; Patch Survival Observatory</h1>
+    <h1>TokenBlame &mdash; AI Token &amp; Patch Survival Observatory</h1>{author_banner_html}
     <div class="sub">Generated {_esc(ir["generated_at"])} · Schema {_esc(ir["schema"])} · {ir.get("discovered_repos_count", 0)} Git Repos · {subtitle_tail}</div>
     <div class="kpis">
       <div class="kpi"><strong>{_fmt_tok(gen_out)}</strong><span>Generated Output Tokens</span><small>incl. {_fmt_tok(reas_out)} reasoning/thinking</small></div>
       <div class="kpi"><strong>{_fmt_tok(fresh_in)}</strong><span>Fresh Input Tokens</span><small>uncached + cache write</small></div>
-      <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio</small></div>
+      <div class="kpi"><strong>{_fmt_tok(cached_rd)}</strong><span>Cache Read Tokens</span><small>{cache_hit_pct}% cache hit ratio{(" · " + _esc(line_surv_txt_cal)) if line_surv_txt_cal else ""}</small></div>
       <div class="kpi"><strong>{_cost_text(totals.get("api_equiv_cost_usd"))}</strong><span>Priced API-Equiv Est.</span><small>{(totals.get("pricing_coverage") or {}).get("unpriced_output_pct", 0.0)}% out unpriced · incl. alias/fast{kpi_est_txt}</small></div>
-      <div class="kpi"><strong>{commit_surv}%</strong><span>AI Commit Survival</span><small>{_esc(line_surv_txt)} · {dur.get("ai_reverted_commits", 0)} reverted</small></div>
+      <div class="kpi"><strong>{hero_value}%</strong><span>{hero_label}</span><small>{_esc(line_surv_txt)}</small></div>
       {kpi6_html}
     </div>
     <div class="attr-strip">{"".join(attr_cards_html)}</div>

@@ -104,12 +104,15 @@ class TestParallelRepoProbe(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             roots = _repos(td, 3)
             calls = []
-            real = joiner._probe_one_repo
-            env = {k: v for k, v in os.environ.items() if k != "TOKENBLAME_SCAN_ROOTS"}
+            # rc5 review r3: the build probes through `_probe_one_repo_status` (probe + failed/empty state)
+            real = joiner._probe_one_repo_status
+            env = {k: v for k, v in os.environ.items()
+                   if k not in {"TOKENBLAME_SCAN_ROOTS", "TOKENBLAME_AUTHOR_ALLOW"}}
             # discovery must not see the real home's repos (Path.home() reads USERPROFILE on Windows)
             env["HOME"] = env["USERPROFILE"] = str(Path(td) / "empty-home")
             with mock.patch.dict(os.environ, env, clear=True), \
-                    mock.patch.object(joiner, "_probe_one_repo", side_effect=lambda r: calls.append(r) or real(r)):
+                    mock.patch.object(joiner, "_probe_one_repo_status",
+                                      side_effect=lambda r: calls.append(r) or real(r)):
                 ir = joiner.build_observatory_ir([], [], [], {r: ("Projects", Path(r).name) for r in roots}, {},
                                                  discover_repos=True, extra_scan_roots=[], compute_survival=False)
         self.assertEqual(sorted(calls), sorted(roots))

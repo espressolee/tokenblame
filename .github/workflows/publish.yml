@@ -1,5 +1,7 @@
 name: Publish to PyPI
 
+# A published release: check, build, test the built files, upload exactly those files.
+# Started by hand: the same without the upload.
 on:
   release:
     types: [published]
@@ -9,37 +11,67 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build sdist and wheel
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+  ci:
+    name: CI on this commit
+    uses: ./.github/workflows/ci.yml
 
-      - uses: actions/setup-python@v5
+  build:
+    name: Build and check sdist and wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      sums: ${{ steps.sums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          fetch-depth: 0  # the guard asks whether this commit is on main
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: Run unit tests before build
+      - name: Stop unless pyproject.toml, __init__.py and README name one version
+        run: python -B tests/release_check.py version
+
+      - name: Stop unless the release tag is that version and the commit is on main
+        if: github.event_name == 'release'
         env:
-          PYTHONPATH: .
-        run: python -B -m unittest discover -s tests -q
+          TAG: ${{ github.event.release.tag_name }}
+        run: python -B tests/release_check.py tag "$TAG"
 
       - name: Build distributions
         run: |
           python -m pip install --upgrade pip build twine
           python -m build
-          python -m twine check dist/*
+          python -m twine check --strict dist/*
+
+      - name: Stop if the wheel or the sdist holds anything that is not on the list
+        run: python -B tests/release_check.py contents dist
+
+      - name: Install the built wheel in a clean environment and run the smoke test
+        run: |
+          python -m venv "$RUNNER_TEMP/clean"
+          "$RUNNER_TEMP/clean/bin/python" -m pip install --no-index dist/*.whl
+          python -B tests/smoke_check.py "$RUNNER_TEMP/clean/bin/tokenblame"
+
+      - name: Remember the checksums of the tested files
+        id: sums
+        run: echo "sums=$(sha256sum dist/* | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Upload distribution artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: python-package-distributions
           path: dist/
+          if-no-files-found: error
 
   pypi-publish:
     name: Publish to PyPI (OIDC Trusted Publisher)
-    needs: [build]
+    if: github.event_name == 'release'
+    needs: [ci, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/tokenblame
@@ -47,10 +79,17 @@ jobs:
       id-token: write
     steps:
       - name: Download distribution artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           name: python-package-distributions
           path: dist/
 
+      - name: Stop unless these are the two tested files
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          echo "$SUMS" | base64 -d | sha256sum --check --strict
+          test "$(ls dist | wc -l)" -eq 2
+
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

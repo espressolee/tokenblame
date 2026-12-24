@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
 from typing import Any
 
+from tokenblame import patch_match
 from tokenblame.optin import optional_settings
 from tokenblame.provenance import resolve_default_observatory_dir
 from tokenblame.schema import resolve_local_tz
@@ -53,75 +53,6 @@ def _has_installed_hook(settings: dict[str, Any], event_key: str, provider: str)
     return False
 
 
-def _inject_hook(settings: dict[str, Any], spec: dict[str, Any], provider: str, command_bin: str) -> bool:
-    """Idempotently inject TokenBlame record-hook without touching unrelated settings. Returns True if changed."""
-    if _has_installed_hook(settings, spec["event_key"], provider):
-        return False
-    hooks_root = settings.setdefault("hooks", {})
-    if not isinstance(hooks_root, dict):
-        raise ValueError(f"Unexpected non-object `hooks` field for {provider}")
-    entries = hooks_root.setdefault(spec["event_key"], [])
-    if not isinstance(entries, list):
-        raise ValueError(f"Unexpected non-list `hooks.{spec['event_key']}` field for {provider}")
-    entries.append(
-        {
-            "matcher": spec["matcher"],
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": f"{command_bin} {spec['cmd_suffix']}",
-                }
-            ],
-        }
-    )
-    return True
-
-
-def _remove_hook(settings: dict[str, Any], spec: dict[str, Any], provider: str) -> bool:
-    """Remove only TokenBlame record-hook entries while preserving all user hooks. Returns True if changed."""
-    hooks_root = settings.get("hooks")
-    if not isinstance(hooks_root, dict):
-        return False
-    event_key = spec["event_key"]
-    entries = hooks_root.get(event_key)
-    if not isinstance(entries, list):
-        return False
-
-    changed = False
-    kept_entries: list[Any] = []
-    for entry in entries:
-        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
-            kept_entries.append(entry)
-            continue
-        orig_inner = entry["hooks"]
-        filtered_inner = [h for h in orig_inner if not _is_tokenblame_hook_entry(h, provider)]
-        if len(filtered_inner) != len(orig_inner):
-            changed = True
-            if filtered_inner:
-                new_entry = dict(entry)
-                new_entry["hooks"] = filtered_inner
-                kept_entries.append(new_entry)
-        else:
-            kept_entries.append(entry)
-
-    if changed:
-        if kept_entries:
-            hooks_root[event_key] = kept_entries
-        else:
-            hooks_root.pop(event_key, None)
-        if not hooks_root:
-            settings.pop("hooks", None)
-    return changed
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tokenblame.tmp"
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
-
-
 def init_hooks(
     *,
     home_dir: Path | None = None,
@@ -129,111 +60,59 @@ def init_hooks(
     uninstall: bool = False,
     dry_run: bool = False,
     command_bin: str = "tokenblame",
+    include_guard: bool = False,
 ) -> dict[str, Any]:
-    """Safely install or uninstall 1:1 commit provenance hooks with automatic backup."""
-    home = Path(home_dir).resolve() if home_dir is not None else Path.home()
-    if providers == ("auto",):
-        selected = [
-            name for name, spec in _HOOK_TARGETS.items()
-            if (home / spec["dir_name"]).is_dir()
-        ]
-    else:
-        selected = [p for p in providers if p in _HOOK_TARGETS]
-
-    results: list[dict[str, Any]] = []
-    for provider in selected:
-        spec = _HOOK_TARGETS[provider]
-        settings_path = home / spec["settings_rel"]
-        backup_path = settings_path.parent / f"{settings_path.name}.tokenblame.bak"
-
-        if settings_path.is_file():
-            try:
-                settings = json.loads(settings_path.read_text(encoding="utf-8"))
-                if not isinstance(settings, dict):
-                    raise ValueError("settings.json root must be a JSON object")
-            except (OSError, ValueError) as exc:
-                results.append(
-                    {
-                        "provider": provider,
-                        "settings_path": str(settings_path),
-                        "status": "error",
-                        "error": str(exc),
-                    }
-                )
-                continue
-        else:
-            if uninstall:
-                results.append(
-                    {
-                        "provider": provider,
-                        "settings_path": str(settings_path),
-                        "status": "not_installed",
-                    }
-                )
-                continue
-            settings = {}
-
-        changed = (
-            _remove_hook(settings, spec, provider)
-            if uninstall
-            else _inject_hook(settings, spec, provider, command_bin)
-        )
-        if not changed:
-            results.append(
-                {
-                    "provider": provider,
-                    "settings_path": str(settings_path),
-                    "status": "not_installed" if uninstall else "already_installed",
-                }
-            )
-            continue
-
-        action_status = "would_uninstall" if uninstall else "would_install"
-        if not dry_run:
-            if settings_path.is_file() and not backup_path.exists():
-                shutil.copy2(settings_path, backup_path)
-                os.chmod(backup_path, 0o600)
-            _atomic_write_json(settings_path, settings)
-            action_status = "uninstalled" if uninstall else "installed"
-
-        results.append(
-            {
-                "provider": provider,
-                "settings_path": str(settings_path),
-                "backup_path": str(backup_path) if backup_path.exists() else None,
-                "status": action_status,
-            }
-        )
-
-    return {
-        "mode": "uninstall" if uninstall else "install",
-        "dry_run": dry_run,
-        "home_dir": str(home),
-        "providers_targeted": selected,
-        "results": results,
-    }
-
-
-INIT_FIX = "tokenblame init"
+    """Keep automatic detection limited to the original two providers."""
+    home = Path(home_dir).absolute() if home_dir is not None else Path.home()
+    selected = ([p for p, spec in _HOOK_TARGETS.items() if (home / spec["dir_name"]).is_dir()]
+                if providers == ("auto",) else list(dict.fromkeys(providers)))
+    apply = patch_match.plan_4agent_hooks if dry_run else patch_match.apply_4agent_hooks
+    try:
+        summary = apply(home, providers=selected, include_guard=include_guard,
+                        uninstall=uninstall, command_bin=command_bin)
+    except (ValueError, OSError, RecursionError) as exc:
+        return {"mode": "uninstall" if uninstall else "install", "dry_run": dry_run,
+                "home_dir": str(home), "providers_targeted": selected,
+                "results": [{"provider": p, "settings_path": str(home / patch_match.HOOK_PATHS.get(p, "")),
+                             "status": "error", "error": str(exc)} for p in selected]}
+    for row in summary["results"]:
+        # A unified diff may contain unrelated private settings.
+        row.pop("diff", None)
+        if row["status"] in {"already_installed", "not_installed"}:
+            row.pop("backup_path", None)
+    return summary
 
 
 def verified_zero_hint(spool_records: int, hooks_status: dict[str, str]) -> dict[str, Any] | None:
-    """Why VERIFIED_OUTCOME is 0 when the provenance spool holds no receipt (None when it holds some).
-
-    Only an exact 1:1 hook receipt makes a session VERIFIED; without one, commits link only by a SHA
-    seen in a transcript or by the time window, which are reported as weaker tiers."""
+    """Describe the optional legacy spool without inferring VERIFIED_OUTCOME from it."""
     if spool_records > 0:
         return None
+    proof = "Writer v3 uses EXACT_TRANSCRIPT_OID as primary exact proof. Hooks are discovery hints by default."
     if spool_records < 0:
         return {"cause": "SPOOL_UNREADABLE", "fix": None,
-                "why": "VERIFIED is 0: commit_provenance.jsonl exists but could not be read, so no receipt counts."}
+                "why": f"Could not read commit_provenance.jsonl. {proof}"}
     if any(v == "installed" for v in hooks_status.values()):
         return {"cause": "HOOK_INSTALLED_NO_RECEIPT_YET", "fix": None,
-                "why": "VERIFIED is 0: record-hook is installed but has written no receipt yet; "
-                       "sessions become VERIFIED after an agent with the hook makes a commit and you rebuild."}
-    return {"cause": "NO_RECEIPTS_NO_HOOK", "fix": INIT_FIX,
-            "why": "VERIFIED is 0: there are 0 provenance receipts and no record-hook is installed, so no session "
-                   "has an exact 1:1 commit link (commits link only by SHA in transcripts or by time window)."}
+                "why": f"Record-hook installed with no receipts yet. {proof}"}
+    return {"cause": "NO_RECEIPTS_NO_HOOK", "fix": None,
+            "why": f"No hook receipts. Legacy 1:1 Hook (opt-in) is optional. {proof}"}
+
+
+def doctor_author_filter() -> dict[str, Any]:
+    """The author filter a build would apply outside any one repo (env list, opt-out, or the machine's global
+    git identity / GIT_AUTHOR_EMAIL, read from the config files: doctor spawns no git). Counts only; per-repo
+    identities are resolved at build time."""
+    from tokenblame.config import DEFAULT_LOCAL_BOT_AUTHORS, author_filter_warning, resolve_author_allow_no_git
+
+    pats, source = resolve_author_allow_no_git()
+    n = len(pats) if source == "env" else (sum(1 for p in pats if p not in DEFAULT_LOCAL_BOT_AUTHORS)
+                                          if source == "git_config_auto" else 0)
+    return {
+        "source": source,
+        "status": "FILTERED" if source in ("env", "git_config_auto") else "UNFILTERED",
+        "allow_patterns": n,
+        "warning": author_filter_warning(source),
+    }
 
 
 def run_doctor(
@@ -281,7 +160,22 @@ def run_doctor(
             spool_records = -1
 
     sqlite_path = obs_dir / "observatory.sqlite"
+    af = doctor_author_filter()
+    # review r3: the last build's own author-filter status (from last_build.json; doctor never loads the IR), so a
+    # build with repos that could not be enumerated is reported here too, not only in the build summary / IR.
+    from tokenblame.changes import load_changes
+
+    cur = (load_changes(obs_dir) or {}).get("current") or {}
+    last = {"status": cur.get("author_filter_status"), "warning": cur.get("author_filter_warning"),
+            "enumeration_failed_repos": int(cur.get("enumeration_failed_repos") or 0),
+            "generated_at": cur.get("generated_at")}
+    warnings = [af["warning"]] if af.get("warning") else []
+    if last["status"] in ("PARTIAL", "UNFILTERED") and last["warning"]:
+        warnings.append(f"Last build ({last['generated_at']}) {last['status']}: {last['warning']}")
     return {
+        "author_filter": af,
+        "last_build_author_filter": last,
+        "warnings": warnings,
         "verified_zero": verified_zero_hint(spool_records, hooks_status),
         "optional_settings": optional_settings(obs_dir),
         "status": "OK" if git_path and sys.version_info >= (3, 11) else "WARN",

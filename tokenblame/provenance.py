@@ -8,14 +8,15 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import subprocess
 import sys
 import time
 from typing import Any, Mapping, Optional
 
+from tokenblame.config import command_name, looks_absolute, shell_split
 from tokenblame.filelock import lock_exclusive, unlock
+from tokenblame.patch_match import compute_commit_patch_id
 from tokenblame.fsutil import open_private_file, same_file_as_name
 from tokenblame.gitenv import clean_git_env, utf8_text
 
@@ -70,7 +71,7 @@ def resolve_main_from_git_file(git_file: Path) -> Optional[str]:
 
 def _split_tokens(segment: str) -> list[str]:
     try:
-        return shlex.split(segment)
+        return shell_split(segment)
     except ValueError:
         return segment.split()
 
@@ -94,7 +95,7 @@ def extract_git_commit_hint(command_str: str) -> Optional[tuple[str, Optional[st
         # Locate `git` or `*/git` invocation (optionally preceded by env VAR=VAL)
         git_idx = None
         for i, tok in enumerate(tokens):
-            base = tok.rsplit("/", 1)[-1]
+            base = command_name(tok)
             if base == "git":
                 git_idx = i
                 break
@@ -114,7 +115,7 @@ def extract_git_commit_hint(command_str: str) -> Optional[tuple[str, Optional[st
             tok = tokens[i]
             if tok == "-C" and i + 1 < len(tokens):
                 cdir = tokens[i + 1]
-                if tracked_cd and not Path(cdir).is_absolute():
+                if tracked_cd and not looks_absolute(cdir):
                     target_dir = str(Path(tracked_cd) / cdir)
                 else:
                     target_dir = cdir
@@ -122,7 +123,7 @@ def extract_git_commit_hint(command_str: str) -> Optional[tuple[str, Optional[st
                 continue
             if tok.startswith("-C") and len(tok) > 2:
                 cdir = tok[2:]
-                target_dir = str(Path(tracked_cd) / cdir) if (tracked_cd and not Path(cdir).is_absolute()) else cdir
+                target_dir = str(Path(tracked_cd) / cdir) if (tracked_cd and not looks_absolute(cdir)) else cdir
                 i += 1
                 continue
             if tok in _GIT_OPTS_WITH_ARG and i + 1 < len(tokens):
@@ -396,6 +397,9 @@ def record_hook_invocation(
         oid_source = "recency_ambiguous"
         ambiguous = True
 
+    # Compute outside the ledger lock. An unavailable diff leaves the original receipt usable.
+    commits = [dict(c, patch_id=compute_commit_patch_id(c["worktree_path"], c["commit_oid"]))
+               for c in commits]
     env_map = os.environ if env is None else env
     session_id = str(payload.get("session_id") or payload.get("sessionId") or payload.get("thread_id") or "")
     # Which environment variables identify a pane/terminal/worktree is configuration, not code:
@@ -476,6 +480,7 @@ def _build_receipts(
             "ts": ts_iso,
             "epoch_sec": round(now, 3),
             "commit_oid": c["commit_oid"],
+            "patch_id": c.get("patch_id"),
             "author_epoch": c["author_epoch"],
             "committer_epoch": c["committer_epoch"],
             "subject_sha256": c["subject_sha256"],

@@ -1,9 +1,13 @@
-# TokenBlame (`v2.6.0`)
+# TokenBlame (`v3.1.0`)
 
-**What's the estimated cost of your AI coding, and how much of that AI-assisted code is still there 30, 60, and 90 days after it's committed?**\
-*TokenBlame estimates cost at API rates and samples commits to show how many added lines remain at each interval. It also shows how many commits it measured out of those eligible.*
+TokenBlame reads the logs that AI coding agents leave on your computer. It shows the tokens per session, an estimated cost at API rates, the Git commits a session led to, and how many of those lines are still there 30, 60 and 90 days later.
+- It works offline and changes neither your logs nor your repositories.
+- It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
+- Costs are estimates: a model without a known price has no cost, and the Claude figures are [a lower bound](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#claude-cost-is-a-lower-bound). In the newest 400 sessions of one machine they held 4.5 % fewer tokens and 2.7 % less cost than Claude Code counts itself, because some of its background requests are not in the logs.
 
-![TokenBlame Overview — Shareable Redacted Edition](docs/assets/tokenblame-overview.png)
+Run `uvx tokenblame`. It prints the last 7 days; `tokenblame open` then shows the full page.
+
+![TokenBlame Overview — Shareable Redacted Edition](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-overview.png)
 
 **TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **OpenCode** (its SQLite store, opened strictly read-only), **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
 
@@ -19,7 +23,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v2.6.0`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v3.1.0`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
@@ -30,10 +34,10 @@ Token accounting, commit attribution, and code survival each have strong existin
 
 ## High-Burn Root-Cause Forensics & Multi-Grain Heatmap
 
-![TokenBlame Heatmap and High-Burn Forensics Radar](docs/assets/tokenblame-radar.png)
+![TokenBlame Heatmap and High-Burn Forensics Radar](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-radar.png)
 
 - **Allowlisted Tool Forensics (Zero Leakage):** Extracts peak turn spikes (`Peak #T: Out / Fresh`) and exit-code-aware loop classifications (`FAILURE_LOOP(Bash:pytest x6, err=4)` vs normal `ITERATION_LOOP(Bash:pytest x4)`) using an allowlist of tool/command basenames — **never** storing command arguments, stdout/stderr, file paths, or prompts.
-- **Privacy-Sealed `--shareable` Mode:** `tokenblame build --shareable` produces a standalone offline HTML dashboard (`shareable-observatory.html`) with salted SHA-256 aliases (`repo-01`, `c-9a4f1b2c`) and **zero** local paths, usernames, or commit subjects. A demo built only from synthetic repositories and made-up model names is at [`docs/demo/shareable-observatory.html`](docs/demo/shareable-observatory.html); `python docs/demo/make_demo.py` rebuilds it byte-for-byte.
+- **Privacy-Sealed `--shareable` Mode:** `tokenblame build --shareable` produces a standalone offline HTML dashboard (`shareable-observatory.html`) with salted SHA-256 aliases (`repo-01`, `c-9a4f1b2c`) and **zero** local paths, usernames, or commit subjects. A demo built only from synthetic repositories and made-up model names is at [`docs/demo/shareable-observatory.html`](https://github.com/espressolee/tokenblame/blob/main/docs/demo/shareable-observatory.html); `python docs/demo/make_demo.py` rebuilds it byte-for-byte.
 
 ---
 
@@ -47,7 +51,7 @@ uvx tokenblame
 uv tool install tokenblame
 # or: pip install tokenblame
 
-# Harvest logs + build offline HTML + print 30-day summary in one command:
+# Harvest logs + build offline HTML + print the last 7 days in one command:
 tokenblame
 
 # Also emit privacy-redacted shareable HTML + IR:
@@ -69,9 +73,18 @@ tokenblame open --shareable
 tokenblame summary --days 7
 tokenblame summary --days 30 --lane my-repo --json
 
-# Calibrate weekly subscription capacity & project runway (see docs/quota-calibration.md):
+# Calibrate weekly subscription capacity & project runway (see docs/quota-calibration.md).
+# The window and used % come from the provider's own local rate-limit records when present:
+tokenblame quota --provider codex
+tokenblame quota --provider claude
 tokenblame quota --reset-anchor "Sat 18:00 +08:00" --used-pct 42 --save
-tokenblame build --quota-file ~/.local/share/tokenblame/quota_calibration.json
+
+# Tokens and API-equivalent USD per work item, split at each dispatched worker's preamble
+# (item-list JSON from a file, or from TOKENBLAME_ITEMS_COMMAND; see docs/advanced.md):
+tokenblame items --days 7 --items-json items.json
+
+# Read the saved quota calibration from a named file (this is the path on macOS; Linux: ~/.local/share/tokenblame/):
+tokenblame build --quota-file ~/"Library/Application Support/tokenblame/quota_calibration.json"
 
 # Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines:
 tokenblame export-ledger --host-tag linux-gpu --since 30 --output remote.jsonl
@@ -84,8 +97,18 @@ tokenblame bloat --top 10 --min-turns 5 --json
 # Check environment, detected agent logs, timezone, and hook status:
 tokenblame doctor
 
-# One-click provenance hook setup for Claude Code and Gemini CLI only (Codex and Antigravity are not auto-installed;
-# automatic backup & --uninstall):
+# Check a session or rank providers without building a store:
+tokenblame guard --session turns.jsonl --json
+tokenblame route --task impl < provider-windows.json
+
+# Read the local store, or supply a JSON snapshot:
+tokenblame prescribe
+tokenblame roi --input snapshot.json --json
+
+# Auto-detect Claude Code and Gemini CLI. Preview all four before opting in:
+tokenblame init --all --guard --dry-run
+tokenblame init --all --guard
+tokenblame init --all --uninstall
 tokenblame init
 tokenblame init --dry-run
 tokenblame init --uninstall
@@ -94,7 +117,7 @@ tokenblame init --uninstall
 tokenblame summary --days 7 --tz America/New_York
 ```
 
-For weekly subscription capacity calibration and runway projection (`tokenblame quota`), see [docs/quota-calibration.md](docs/quota-calibration.md).
+For weekly subscription capacity calibration and runway projection (`tokenblame quota`), see [docs/quota-calibration.md](https://github.com/espressolee/tokenblame/blob/main/docs/quota-calibration.md).
 
 **Platform support:** macOS and Linux are the primary supported platforms. Windows support is currently experimental (`continue-on-error` in CI while remaining Windows path edge cases are tracked separately).
 
@@ -113,14 +136,14 @@ By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `
 | `TOKENBLAME_OPEN_COMMAND` | Sets the command and arguments used to open the dashboard. TokenBlame appends the dashboard URL. | Uses the system browser. |
 | `TOKENBLAME_SCAN_ROOTS` | Adds Git discovery roots, separated by the platform's path-list separator. | Scans the default roots listed above. |
 
-Optional settings are described in [docs/advanced.md](docs/advanced.md). They cover discovery labels, imported worklog, episode and handoff records, `record-hook` context keys, the result-file and protective tiers, the control-plane column and the NoCheat plugin. Each one is off until you set it.
+Optional settings are described in [docs/advanced.md](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md). They cover discovery labels, imported worklog, episode and handoff records, `record-hook` context keys, the result-file and protective tiers, the control-plane column and the NoCheat plugin. Each one is off until you set it.
 
 ### Summary telemetry and extra columns
 
 `tokenblame summary --json` also reports, over the same window:
 
 - **Tier-1 prefix health:** cache hit rate on turns 1–2 of each session segment and on short sessions (≤ 5 turns), per model.
-- **Tier-2 loop inflation:** cache reads per `VERIFIED_OUTCOME` session, and `RETRY_LOOP` flags when one tool repeats in more than 19 consecutive turns or more than 30 times in a session. Both thresholds are unvalidated defaults.
+- **Tier-2 loop inflation:** cache reads per `VERIFIED_OUTCOME` session, and `RETRY_LOOP` flags. A flag needs one of two things inside a window of 16 consecutive turns: 5 observed failures of one tool in a row, with no success of it and no file edit between them, or the same call (same arguments) in 8 turns, with no success, file edit or changed result since it began. The three numbers are unvalidated defaults.
 - **Blind-spot columns:**
   - `ttl_cliff`: Claude cache writes after gaps longer than 5 minutes.
   - `claude_reasoning`: includes `CHAR_FALLBACK`, which estimates thinking tokens as characters ÷ 4 when a request has thinking text but reports no `thinking_tokens`.
@@ -135,7 +158,7 @@ Survival keeps AI commits that are not reachable from the measured snapshot, and
 
 ## Optional 1:1 Commit Provenance Hook (`record-hook`)
 
-To upgrade concurrent same-repo agent sessions from time-window heuristics (`[-2h, +12h]`) to **`EXACT_HOOK_OID`** attribution without adding files, trailers, or git notes to your repositories. A receipt counts as exact only when its original full commit OID is present among the scanned commits and its session ID matches a harvested session; a commit that was rewritten after the receipt (rebase, amend) is **not** matched by author time or subject and falls back to the lower tiers. Exactness is per session (one cost row per session), not per commit:
+The hook records receipts outside the repository. Transcript evidence supplies exact links by default. The optional legacy fallback reserves `EXACT_HOOK_OID` for qualifying pre-cutover receipts with the original commit ID. After a rebase, a unique stable patch match can yield `PATCH_ID_HOOK` and `PATCH_ID_OUTCOME`. Equivalent diffs alone cannot establish authorship. See [inputs and limits](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#offline-commands).
 
 ### Claude Code (`~/.claude/settings.json`)
 ```json
@@ -200,4 +223,4 @@ If you also run the NoCheat gate and it appends receipts to `nocheat_verdicts.js
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE).
+Apache-2.0 — see [LICENSE](https://github.com/espressolee/tokenblame/blob/main/LICENSE).

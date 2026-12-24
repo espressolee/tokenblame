@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:  # publish.yml runs all of this on the released commit first
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -14,106 +18,93 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 70
     # macOS and Ubuntu are primary blocking platforms; Windows support is experimental (see README.md).
-    # Step-level continue-on-error keeps Windows non-blocking without marking the job check-run failed.
+    # Step-level continue-on-error keeps Windows non-blocking without marking the job check-run failed;
+    # the last step puts the number of failed tests into the job summary.
 
     steps:
       - name: Keep LF line endings on checkout (CRLF handling is tested explicitly)
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Run adversarial unit tests (zero runtime deps)
         continue-on-error: ${{ runner.os == 'Windows' }}
+        timeout-minutes: 50  # below the job's limit, so that a hanging Windows run still reaches the summary
         env:
           PYTHONPATH: .
-        run: python -B -m unittest discover -s tests -v
+        shell: bash  # with pipefail: the result is that of the tests, not of `tee`
+        run: python -B -m unittest discover -s tests -v 2>&1 | tee test-output.txt
 
       - name: Verify no personal paths or owner-only names in any tracked file (case-insensitive)
         run: python tests/owner_scan.py
 
       - name: Clean-HOME package install & zero-config E2E smoke test
+        id: smoke
         continue-on-error: ${{ runner.os == 'Windows' }}
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install .
-          python - <<'PY'
-          import datetime, json, os, subprocess, tempfile
-          from pathlib import Path
+          python tests/smoke_check.py
 
-          # Session timestamp is relative to "now" so `summary --days 30` never ages out.
-          session_ts = (
-              datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
-          ).strftime("%Y-%m-%dT%H:%M:%SZ")
+      - name: Say in the job summary how many tests failed
+        if: always()
+        shell: bash
+        env:
+          LABEL: ${{ matrix.os }}, Python ${{ matrix.python-version }}
+          SMOKE: ${{ steps.smoke.outcome }}
+        run: python -B tests/release_check.py summary test-output.txt "$LABEL" "$SMOKE" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          with tempfile.TemporaryDirectory() as td:
-              fake_home = Path(td) / "home"
-              fake_home.mkdir()
-              repo = fake_home / "code" / "demo-service"
-              repo.mkdir(parents=True)
-              git_env = {
-                  **os.environ,
-                  "HOME": str(fake_home),
-                  "GIT_AUTHOR_NAME": "CI",
-                  "GIT_AUTHOR_EMAIL": "ci@example.com",
-                  "GIT_COMMITTER_NAME": "CI",
-                  "GIT_COMMITTER_EMAIL": "ci@example.com",
-              }
-              subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=git_env)
-              (repo / "app.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
-              subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, env=git_env)
-              subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat: init"], check=True, env=git_env)
+  docker:
+    name: Docker image (the way for Windows users)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
-              cdir = fake_home / ".claude" / "projects" / "demo-service"
-              cdir.mkdir(parents=True)
-              (cdir / "s1.jsonl").write_text(
-                  json.dumps({
-                      "sessionId": "ci-sess-1",
-                      "requestId": "req-1",
-                      "timestamp": session_ts,
-                      "cwd": str(repo),
-                      "message": {
-                          "model": "claude-opus-5-5",
-                          "usage": {
-                              "input_tokens": 1200,
-                              "cache_read_input_tokens": 8000,
-                              "output_tokens": 3500,
-                          },
-                      },
-                  }) + "\n",
-                  encoding="utf-8",
-              )
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
 
-              env = {
-                  "PATH": os.environ["PATH"],
-                  "HOME": str(fake_home),
-                  "USERPROFILE": str(fake_home),  # Path.home() on Windows
-                  "XDG_DATA_HOME": str(fake_home / ".local" / "share"),
-                  # Windows processes need these to start; absent elsewhere
-                  **{k: os.environ[k] for k in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP") if k in os.environ},
-              }
-              p_build = subprocess.run(
-                  ["tokenblame", "build", "--shareable", "--json"],
-                  env=env, capture_output=True, text=True, check=True,
-              )
-              res = json.loads(p_build.stdout)
-              assert Path(res["html_path"]).is_file()
-              assert Path(res["sqlite_path"]).is_file()
-              assert Path(res["shareable_html_path"]).is_file()
-              assert "demo-service" not in Path(res["shareable_html_path"]).read_text(encoding="utf-8")
+      - name: Build the image and compare a container run with a direct run
+        run: python -B tests/docker_check.py
 
-              p_sum = subprocess.run(
-                  ["tokenblame", "summary", "--days", "30", "--json"],
-                  env=env, capture_output=True, text=True, check=True,
-              )
-              summary = json.loads(p_sum.stdout)
-              assert summary["query_engine"] == "sqlite_indexed"
-              assert summary["totals"]["generated_output"] == 3500
-              print("CI_CLEAN_HOME_E2E_OK")
-          PY
+  upgrade:
+    name: Package contents, and upgrade from the published 2.2.5
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Build, and stop if the wheel or the sdist holds anything that is not on the list
+        run: |
+          python -m pip install build
+          python -m build
+          python -B tests/release_check.py contents dist
+
+      - name: Install the old version from PyPI and the built wheel, each in its own environment
+        run: |
+          python -m venv "$RUNNER_TEMP/old"
+          "$RUNNER_TEMP/old/bin/python" -m pip install tokenblame==2.2.5
+          python -m venv "$RUNNER_TEMP/new"
+          "$RUNNER_TEMP/new/bin/python" -m pip install --no-index dist/*.whl
+
+      - name: Let the old version write a store and upgrade it
+        run: python -B tests/upgrade_check.py "$RUNNER_TEMP/old/bin/python" "$RUNNER_TEMP/new/bin/python"
