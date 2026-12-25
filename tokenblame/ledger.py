@@ -402,6 +402,11 @@ def _check_parts(obj: dict[str, Any], row: dict[str, Any], line_no: int, source:
     for k in _INT_FIELDS:
         if sum(p[k] for p in out) != row[k]:
             raise ValueError(f"{where}: {k} does not add up to the {k} of the session")
+    # A record without a price is left out of the sum; without any price the session has none either.
+    total, costs = row["api_equiv_cost_usd"], [c for p in out if (c := p["api_equiv_cost_usd"]) is not None]
+    rounding = 0.5e-4 + 0.5e-7 * len(costs) + 1e-9  # the export writes 4 digits for a session, 7 for a part
+    if (total is None) != (not costs) or costs and not math.isclose(sum(costs), total, rel_tol=1e-9, abs_tol=rounding):
+        raise ValueError(f"{where}: api_equiv_cost_usd does not add up to the api_equiv_cost_usd of the session")
     return out
 
 

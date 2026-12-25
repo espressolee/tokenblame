@@ -35,6 +35,8 @@ One line per session: the agent, a hash in place of the session id, the label fr
 
 It does not contain prompts, answers, commands, paths, file names, branch names, commit subjects, or the name of the repository. The hash of a commit in a public repository can be looked up, though, and leads to that repository. Leave `--with-commits` out if that matters; the tokens stay the same. In a public repository, others can download the file of a run too.
 
+The label from `--host-tag` is written into the file as given, so do not use a repository name.
+
 ## Limits
 
 - The agent must write its logs in the home folder of the user that runs the export. An agent in a container of its own, or with another `HOME`, leaves nothing to count, and the file is then empty.
