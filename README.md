@@ -1,8 +1,23 @@
 # TokenBlame (`v3.1.1`)
 
-TokenBlame finds where AI coding agents burnt tokens, above all in long sessions that led to no commit, and lets you check its count against the one the vendor shows. It reads the logs that the agents leave on your computer.
+Your AI coding agents burnt more tokens than you expected, and you want to know which sessions did it and led to no commit.
 
-Run `uvx tokenblame`. It prints the last 7 days; `tokenblame open` then shows the full page.
+```bash
+uvx tokenblame
+```
+
+It prints the last 7 days. This is the output for made-up data:
+
+```text
+TokenBlame (last 7 days): 10 sessions, 9 commits, $0.93 estimated at API rates
+Tokens: 186,973 output | 250,627 fresh input | 3,370,429 cache read
+4 of 10 sessions have no price, or only in part, and are not fully in the cost
+
+Largest sessions without a linked commit (research and review also look like this):
+1. 2026-11-28 | demo-service | demo-ide-model | 75,365 output | no price | FAILURE_LOOP(Bash:pytest x11, err=5)
+
+Details: tokenblame open
+```
 
 | What you see | Command |
 | --- | --- |
@@ -10,6 +25,8 @@ Run `uvx tokenblame`. It prints the last 7 days; `tokenblame open` then shows th
 | Sessions that were read once stay in the totals after their logs are deleted. | `tokenblame build`, then `tokenblame summary --days 90` |
 | A warning when a log format changed and a number may be too low. | `tokenblame build` |
 | The tokens that Claude Code counts itself but that are not in the logs, on their own line. Claude Code only. | `tokenblame build` |
+
+TokenBlame finds where AI coding agents burnt tokens, above all in long sessions that led to no commit, and lets you check its count against the one the vendor shows. It reads the logs that the agents leave on your computer. `tokenblame open` shows the full page.
 
 **Beside [`ccusage`](https://github.com/ccusage/ccusage):** use `ccusage` for daily, weekly and monthly totals; it reads many more agents. Use TokenBlame when you ask why a total is high, or why two totals differ.
 

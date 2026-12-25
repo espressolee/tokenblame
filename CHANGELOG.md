@@ -4,6 +4,8 @@ Older versions: [releases on GitHub](https://github.com/espressolee/tokenblame/r
 
 ## 3.1.1
 
+Update from 3.1.0 if you import ledger files: their totals per model were wrong and are now right. Update also if you use Python 3.13 on Windows: nothing could be written there.
+
 **Ledger files (`export-ledger`, `--import-ledger`)**
 
 - An imported file now gives the same totals per model as a direct run. Before, all models of a session were counted under one of them.

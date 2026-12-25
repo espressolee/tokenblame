@@ -2,13 +2,17 @@
 shareable demo is reproducible, small, and carries no real path or model name."""
 from __future__ import annotations
 
+import contextlib
+import datetime as dt
 import importlib.util
+import io
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -75,6 +79,33 @@ class TestSyntheticDemo(unittest.TestCase):
             fresh = (Path(td) / mod.OUT_NAME).read_bytes()
         self.assertEqual(fresh, self.DEMO.read_bytes(),
                          "docs/demo is stale: run `python docs/demo/make_demo.py` and commit the result")
+
+    def test_the_sample_in_the_readme_is_what_the_program_prints(self):
+        """The first screen of plain `tokenblame` for the sessions of the demo, on the day the demo is made for."""
+        from tokenblame import cli, store
+        mod = self._builder()
+        join, printed = mod.build_observatory_ir, io.StringIO()
+
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return mod.AS_OF.astimezone(tz)
+
+        def join_and_print(sessions, commits, *args, **kwargs):
+            ir = join(sessions, commits, *args, **kwargs)
+            with tempfile.TemporaryDirectory() as td:
+                out = Path(td)
+                store.write_observatory_store(out / "observatory.sqlite", ir, sessions, commits, [])
+                with mock.patch.object(dt, "datetime", Clock), contextlib.redirect_stdout(printed):
+                    cli.summary_command(out, out, out, days=7, first_screen=True)
+            return ir
+
+        with mock.patch.object(mod, "build_observatory_ir", join_and_print):
+            mod.build_demo_html()
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        sample = re.search(r"made-up data:\n\n```text\n(.*?)```", readme, re.S)
+        self.assertIsNotNone(sample)
+        self.assertEqual(sample[1], printed.getvalue())
 
     def test_demo_ignores_ambient_git_config_and_env(self):
         """CI run 48712319128: a user-level `diff.algorithm=histogram` changed the sampled-line count
