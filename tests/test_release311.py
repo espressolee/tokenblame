@@ -35,8 +35,9 @@ def windows_313():
 
     names = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC")
     saved = {n: getattr(os, n) for n in names if hasattr(os, n)}
-    with mock.patch.object(os, "open", no_folders), mock.patch.object(os, "fchmod", getattr(os, "fchmod", os.chmod),
-                                                                       create=True), \
+    # A Windows before 3.13 has no `os.fchmod`, and its `os.chmod` takes no file number: there the stand-in does nothing.
+    fchmod = getattr(os, "fchmod", lambda fd, mode: None)
+    with mock.patch.object(os, "open", no_folders), mock.patch.object(os, "fchmod", fchmod, create=True), \
             mock.patch.multiple(fsutil, _NOFOLLOW=0, _NONBLOCK=0, _CLOEXEC=0), \
             mock.patch.multiple(harvesters, _O_NOFOLLOW=0, _O_DIRECTORY=0, _O_NONBLOCK=0, _O_CLOEXEC=0):
         for n in saved:
