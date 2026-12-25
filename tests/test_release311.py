@@ -183,6 +183,28 @@ class FilesFromSomewhereElse(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "larger than 64 MiB.*several times"):
             ledger.load_imported_ledgers([self.file])
 
+    def test_a_deeply_nested_line_is_refused_like_any_other(self):
+        good = line(1, "2026-12-01")
+        # Python 3.11 reads about 1,000 levels, 3.12 and 3.13 about 10,000: the last two get past the reader there.
+        for name, bad in (("list", "[" * 15_000 + "1" + "]" * 15_000), ("dict", '{"a":' * 15_000 + "1" + "}" * 15_000),
+                          *((k, line(2, "2026-12-01", **{k: "NEST"}).replace('"NEST"', "[" * 5000 + "]" * 5000))
+                            for k in ("model", "schema_version", "speed_tier", "turn_count", "parts",
+                                      "api_equiv_cost_usd"))):
+            self.file.write_text(good + bad.strip() + "\n", encoding="utf-8")
+            for command in ("build", "quota", "bloat"):
+                more = ("--reset-anchor", "Sat 18:00") if command == "quota" else ()
+                with self.subTest(name=name, command=command):
+                    code, err = self.main(command, "--import-ledger", self.file, "--out-dir", self.w.out, *more)
+                    self.assertEqual(code, 2, err[-300:])
+                    self.assertIn(f"{self.file}:2: ", err)
+                    self.assertNotIn("[[", err)
+
+    def test_bytes_that_are_not_utf8_name_the_file_and_the_line(self):
+        self.file.write_bytes(line(1, "2026-12-01").encode() * 2 + b'{"model": "abc\xc3')
+        code, err = self.main("build", "--import-ledger", self.file, "--out-dir", self.w.out)
+        self.assertEqual(code, 2)
+        self.assertIn(f"{self.file}:3: not valid UTF-8", err)
+
     @unittest.skipIf(os.name == "nt", "symbolic links need a special right on Windows")
     def test_links(self):
         self.file.write_text(line(1, "2026-12-01"), encoding="utf-8")

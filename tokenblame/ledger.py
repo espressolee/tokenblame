@@ -379,6 +379,8 @@ def parse_ledger_row(raw_line: str, line_no: int = 1, source: str = "<ledger>") 
         raise ValueError(f"{source}:{line_no}: duplicate JSON member {exc.args[0]!r}") from None
     except ValueError as exc:
         raise ValueError(f"{source}:{line_no}: malformed JSON ({exc})") from exc
+    except RecursionError:  # above about 1,000 levels in Python 3.11, 10,000 in 3.12 and 3.13; a ledger row has 4
+        raise ValueError(f"{source}:{line_no}: JSON is nested too deeply") from None
     if not isinstance(obj, dict):
         raise ValueError(f"{source}:{line_no}: ledger row must be a JSON object")
     parsed = _check_row(obj, line_no, source)
@@ -422,6 +424,11 @@ def _check_parts(obj: dict[str, Any], row: dict[str, Any], line_no: int, source:
     return out
 
 
+def _shown(value: Any) -> str:
+    """A refused value for the message; of a list or an object only the kind, as it can be nested thousands deep."""
+    return type(value).__name__ if isinstance(value, (list, dict)) else repr(value)
+
+
 def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]:
     missing = sorted(_REQUIRED_IMPORT_KEYS - set(obj.keys()))
     if missing:
@@ -429,16 +436,16 @@ def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]
 
     sv = obj.get("schema_version")
     if isinstance(sv, bool) or not isinstance(sv, str) or sv not in _SUPPORTED_SCHEMA_VERSIONS:
-        raise ValueError(f"{source}:{line_no}: unsupported schema_version {sv!r}")
+        raise ValueError(f"{source}:{line_no}: unsupported schema_version {_shown(sv)}")
 
     speed_tier = obj.get(SPEED_TIER_KEY, "standard")
     if not isinstance(speed_tier, str) or speed_tier not in _SPEED_TIERS:
-        raise ValueError(f"{source}:{line_no}: speed_tier must be 'standard' or 'fast' (got {speed_tier!r})")
+        raise ValueError(f"{source}:{line_no}: speed_tier must be 'standard' or 'fast' (got {_shown(speed_tier)})")
 
     for sfield in ("provider", "session_id", "model", "started_at", "ended_at"):
         val = obj.get(sfield)
         if isinstance(val, bool) or not isinstance(val, str) or not val.strip():
-            raise ValueError(f"{source}:{line_no}: {sfield} must be a non-empty string (got {val!r})")
+            raise ValueError(f"{source}:{line_no}: {sfield} must be a non-empty string (got {_shown(val)})")
         try:
             val.encode("utf-8")
         except UnicodeEncodeError:
@@ -464,7 +471,7 @@ def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]
         v = obj.get(ifield)
         if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > _MAX_COUNTER:
             raise ValueError(
-                f"{source}:{line_no}: {ifield} must be an integer in [0, 2**53-1] (got {str(v)[:40]!r})"
+                f"{source}:{line_no}: {ifield} must be an integer in [0, 2**53-1] (got {_shown(v)[:40]})"
             )
         parsed_ints[ifield] = v
 
@@ -489,7 +496,7 @@ def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]
         if not math.isfinite(cost_val) or not 0 <= cost_val <= _MAX_COST_USD:
             raise ValueError(
                 f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 and at most {_MAX_COST_USD:,.0f} "
-                f"(got {str(cost_raw)[:40]!r})"
+                f"(got {_shown(cost_raw)[:40]})"
             )
 
     parsed = {
@@ -536,7 +543,11 @@ def load_imported_ledgers(paths: Iterable[Path]) -> list[dict[str, Any]]:
         if len(raw) > MAX_LEDGER_BYTES:
             raise ValueError(f"imported ledger {p} is larger than {MAX_LEDGER_BYTES // 2**20} MiB; split it by lines "
                              "and give --import-ledger several times")
-        text = raw.decode("utf-8")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            lineno = len((raw[:exc.start].decode("utf-8") + "?").splitlines())
+            raise ValueError(f"{p}:{lineno}: not valid UTF-8") from None
         for lineno, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
             if not stripped:
