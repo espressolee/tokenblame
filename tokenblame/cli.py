@@ -1338,6 +1338,7 @@ def export_ledger_command(
     host_tag: Optional[str] = None,
     since: Optional[str] = None,
     no_refresh: bool = False,
+    with_commits: bool = False,
     as_json: bool = False,
 ) -> int:
     """Export prompt-free, path-free 4-bucket session ledger records as JSONL."""
@@ -1345,11 +1346,14 @@ def export_ledger_command(
         clean_tag = sanitize_host_tag(host_tag)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
+        elif with_commits:  # only a build links sessions to commits
+            with _no_cycle_collection():
+                _, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
             out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(out_dir, 0o700)
             rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
-        records = export_ledger_records(rows, host_tag=clean_tag, since=since)
+        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits)
         if output is not None:
             write_ledger_jsonl(output, records)
             summary = {
@@ -1640,6 +1644,8 @@ def main(argv=None) -> int:
     el.add_argument("--output", type=Path, default=None, help="Output JSONL file path (default: stdout)")
     el.add_argument("--host-tag", type=str, default=None, help="Optional safe label for this host (no filesystem paths)")
     el.add_argument("--since", type=str, default=None, help="Filter sessions since N days (e.g. '7' or '7d') or ISO-8601 timestamp")
+    el.add_argument("--with-commits", action="store_true",
+                    help="Also write the full hashes of the linked commits (a public repository can be found by them)")
     el.add_argument("--no-refresh", action="store_true", help="Read existing store instead of re-harvesting logs")
     el.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary (or JSON object when stdout)")
     el.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
@@ -1895,6 +1901,7 @@ def main(argv=None) -> int:
             host_tag=args.host_tag,
             since=args.since,
             no_refresh=args.no_refresh,
+            with_commits=args.with_commits,
             as_json=args.as_json,
         )
     if args.cmd == "items":

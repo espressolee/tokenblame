@@ -86,7 +86,7 @@ tokenblame items --days 7 --items-json items.json
 # Read the saved quota calibration from a named file (this is the path on macOS; Linux: ~/.local/share/tokenblame/):
 tokenblame build --quota-file ~/"Library/Application Support/tokenblame/quota_calibration.json"
 
-# Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines:
+# Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines (CI job: docs/ci-ledger.md):
 tokenblame export-ledger --host-tag linux-gpu --since 30 --output remote.jsonl
 tokenblame build --import-ledger remote.jsonl --shareable
 tokenblame quota --import-ledger remote.jsonl

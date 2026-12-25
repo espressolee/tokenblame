@@ -19,7 +19,7 @@ What the tool does today, what comes next, and what it will not do.
 ## Next
 
 - Check the survival numbers against small repositories where the right answer is known.
-- Try the export and import of a ledger from a CI job once, and show it as an example.
+- Tokens of an agent in a CI job: [the export and the import](https://github.com/espressolee/tokenblame/blob/main/docs/ci-ledger.md) work with made-up logs; try them in one real GitHub run.
 - Better support where users ask for it: [open an issue](https://github.com/espressolee/tokenblame/issues).
 
 ## Not planned, and not claimed

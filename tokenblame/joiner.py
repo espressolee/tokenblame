@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
+from collections import Counter
 import contextlib
 from dataclasses import dataclass
 import datetime as dt
@@ -2280,6 +2281,11 @@ def build_observatory_ir(
         prefix_resolve=_prefix_resolver(memo), git_dirs=_git_dirs_lookup(memo)))
     transcript_exact: dict[str, str] = v3["exact"]
     exclusively_claimed_oids.update(transcript_exact)
+    imported_oids: set[str] = set()
+    for s in sessions:
+        if s.imported_commits and s.imported_commit_link != "TIME_WINDOW_HEURISTIC":
+            imported_oids.update(s.imported_commits)
+    exclusively_claimed_oids.update(imported_oids)
     tad: dict[str, Any] = v3["diag"]
     harvest_diag: dict[str, int] = {}
     for s in sessions:
@@ -2460,6 +2466,8 @@ def build_observatory_ir(
 
     # Strongest stage wins across sessions. Patch equivalence is weaker than either exact stage.
     stage_rank = {"EXACT": 5, "LEGACY_HOOK_EXACT": 4, "PATCH_ID_HOOK": 3, "SHA_META": 2, "WINDOW": 1}
+    tier_stage = {EXACT_TRANSCRIPT_TIER: "EXACT", "EXACT_HOOK_OID": "LEGACY_HOOK_EXACT", "PATCH_ID_HOOK": "PATCH_ID_HOOK",
+                  "GIT_SHA_META": "SHA_META", "TIME_WINDOW_HEURISTIC": "WINDOW"}
     commit_stage: dict[str, str] = {}
 
     def _note_stage(oid: str, stage: str) -> None:
@@ -2474,8 +2482,14 @@ def build_observatory_ir(
     eff_control_plane = control_plane_paths()
 
     for s in sessions:
-        linked_oids: set[str] = set()
+        linked_oids: set[str] = set(s.imported_commits)
+        if s.imported_commit_link == "TIME_WINDOW_HEURISTIC":  # a guess; the other machine did not know every claim
+            linked_oids -= exclusively_claimed_oids
         blocked_base_oids: set[str] = set()
+        if linked_oids:
+            s.causality_tier = s.imported_commit_link or "TIME_WINDOW_HEURISTIC"
+            for _o in linked_oids:
+                _note_stage(_o, tier_stage[s.causality_tier])
         if s.exact_oids:
             linked_oids.update(s.exact_oids)
             s.causality_tier = EXACT_TRANSCRIPT_TIER
@@ -2636,8 +2650,10 @@ def build_observatory_ir(
     for s in sessions:
         if s.status == "MEASURED":
             for oid in s.linked_oids:
-                ai_oids_all.add(oid)
                 c_obj = commits_by_oid.get(oid)
+                if c_obj is None:
+                    continue  # linked on another machine; nothing is known here about what became of it
+                ai_oids_all.add(oid)
                 if c_obj and c_obj.get("repo_root"):
                     all_list = ai_commits_all_by_repo.setdefault(c_obj["repo_root"], [])
                     if not any(x["oid"] == oid for x in all_list):
@@ -2755,7 +2771,7 @@ def build_observatory_ir(
         c["reverted_by"] = global_reverts.get(c["oid"])
 
     for s in sessions:
-        if not s.linked_oids:
+        if not any(oid in commits_by_oid for oid in s.linked_oids):
             s.reverted_oids = []
             s.outcome_durability = "N/A"
             continue
@@ -3255,8 +3271,10 @@ def build_observatory_ir(
         commit_stage_counts[commit_stage.get(c["oid"], "UNLINKED")] += 1
     # Writer v3 conservation: stage counts agree with the resolver and partition all commits; hint rows partition.
     cons = tad["conservation"]
-    cons["stage_exact_matches"] = commit_stage_counts["EXACT"] == tad["exact_commits"]
-    cons["stage_legacy_matches"] = commit_stage_counts["LEGACY_HOOK_EXACT"] == legacy["legacy_hook_exact"]
+    own = Counter(commit_stage[c["oid"]] for c in all_commits if c["oid"] in commit_stage and not (
+        c["oid"] in imported_oids and c["oid"] not in transcript_exact and c["oid"] not in legacy_oids))
+    cons["stage_exact_matches"] = own["EXACT"] == tad["exact_commits"]
+    cons["stage_legacy_matches"] = own["LEGACY_HOOK_EXACT"] == legacy["legacy_hook_exact"]
     cons["stage_partition"] = sum(commit_stage_counts.values()) == len(all_commits)
     cons["hints_partition"] = hints["hook_rows_total"] == sum(v for k, v in hints.items() if k != "hook_rows_total")
     cons["ok"] = all(v for k, v in cons.items() if k != "ok")

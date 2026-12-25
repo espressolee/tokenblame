@@ -587,6 +587,9 @@ class SessionRecord:
     imported_cost_usd: Optional[float] = None
     # Imported ledger rows only: the source host's session start (to_dict() adds `started_at` only when set).
     imported_started_at: Optional[str] = None
+    # Imported rows only: the commits the source host linked, and by which kind of evidence (a causality tier).
+    imported_commits: list[str] = field(default_factory=list)
+    imported_commit_link: Optional[str] = None
     # Writer v3: whole-transcript lifetime (min/max line timestamp, UTC epoch). `epoch_sec`/`timestamp` stay
     # the last turn of this record; these two bound every commit the session can have made (gate 5).
     session_start_epoch: float = 0.0
