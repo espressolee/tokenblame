@@ -37,6 +37,22 @@ It does not contain prompts, answers, commands, paths, file names, branch names,
 
 The label from `--host-tag` is written into the file as given, so do not use a repository name.
 
+## Files you can trust
+
+Do not run this job for pull requests of strangers, with `pull_request` or with `pull_request_target`, and do not start it by hand on such a branch. Their code runs in the job and can write any numbers into the file.
+
+An imported file is only read as data; nothing in it is run. But a false file can add sessions, tokens and costs that never existed, link them to commits, and take the place of one of your own sessions if it has the same id and more tokens. A `build` without that file shows your own numbers again.
+
+A file is refused as a whole, with the line that is wrong, if:
+
+- it is larger than 64 MiB. A session takes about 350 bytes, and about 1,000 with three models, so this is more than 60,000 sessions; split a larger file and give `--import-ledger` several times.
+- a session or a part of one costs more than 1,000,000,000 dollars, starts before 1970, or ends more than a day after the clock of your computer. No real session does. The year 1970 itself is allowed, because the export writes it for a log without any time.
+- the parts of a session do not add up to it, or lie outside its start and end.
+
+`--import-ledger` follows a symbolic link, as you name the file yourself. `export-ledger --output` does not write through one.
+
+The day view of the page draws the last 1,098 days up to the newest one and says so when older days are left out. The totals always include them.
+
 ## Limits
 
 - The agent must write its logs in the home folder of the user that runs the export. An agent in a container of its own, or with another `HOME`, leaves nothing to count, and the file is then empty.

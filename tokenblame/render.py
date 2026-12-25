@@ -199,6 +199,17 @@ def _script_sha256_b64() -> str:
     ).decode("ascii")
 
 
+MAX_HEATMAP_DAYS = 3 * 366  # one cell per calendar day, about 270 bytes each
+
+
+def _drawn_days(heatmap_days: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The active days within the last MAX_HEATMAP_DAYS calendar days up to the newest one."""
+    if not heatmap_days:
+        return []
+    newest = dt.date.fromisoformat(heatmap_days[-1]["day"]).toordinal()
+    return [d for d in heatmap_days if newest - dt.date.fromisoformat(d["day"]).toordinal() < MAX_HEATMAP_DAYS]
+
+
 def _heatmap_markup(heatmap_days: list[dict[str, Any]]) -> tuple[str, int]:
     if not heatmap_days:
         return "", 1
@@ -727,7 +738,13 @@ def render_observatory_html(
     kpi_est_txt = (f" · {_cost_text(subs.get('estimated_usd'))} of it alias/estimated"
                    if subs.get("estimated_usd") is not None else "")
 
-    heat_html, week_count = _heatmap_markup(ir["heatmap"])
+    drawn = _drawn_days(ir["heatmap"])
+    heat_html, week_count = _heatmap_markup(drawn)
+    heat_note = ""
+    if len(drawn) < len(ir["heatmap"]):
+        heat_note = (f'<p class="notice" id="heat-window">Only the last {MAX_HEATMAP_DAYS:,} calendar days are drawn. '
+                     f'{len(ir["heatmap"]) - len(drawn):,} older active day(s) are left out here; '
+                     'the totals include them.</p>')
 
     # True High-Burn No-Commit Radar
     burn_cards = []
@@ -1283,7 +1300,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
         <button type="button" class="grain-btn" data-grain="cost" aria-pressed="false">Est. Cost ($)</button>
       </div>
     </div>
-    <div class="heat-scroll"><div class="heat" style="--weeks:{week_count}">{heat_html}</div></div>
+    <div class="heat-scroll"><div class="heat" style="--weeks:{week_count}">{heat_html}</div></div>{heat_note}
   </section>
 
   <section class="grid-2">

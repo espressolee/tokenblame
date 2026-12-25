@@ -29,6 +29,11 @@ SPEED_TIER_KEY = "speed_tier"
 _SPEED_TIERS = frozenset({"standard", "fast"})
 # Largest integer every JSON reader represents exactly; larger counters are refused, not silently overflowed.
 _MAX_COUNTER = 2**53 - 1
+# A ledger file may come from somewhere else, so one line must not be able to spoil the sums, the page or the memory.
+_MAX_COST_USD = 1e9  # of one session or part; with it, no file below the size limit can add up to infinity
+_FIRST_TIME = dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)  # what the export writes for a log without any time
+_CLOCK_SLACK = dt.timedelta(days=1)  # a session ends in the past; this much for clocks that differ
+MAX_LEDGER_BYTES = 64 * 1024 * 1024  # of one file: more than 60,000 sessions, each with three models
 
 EXPORT_KEYS = (
     "schema_version",
@@ -123,27 +128,30 @@ def parse_since_epoch(
     *,
     as_of: Optional[dt.datetime] = None,
 ) -> Optional[float]:
-    """Parse `--since` as `<N>` / `<N>d` days ago or an ISO-8601 date/timestamp."""
+    """Parse `--since` as `<N>` / `<N>d` days ago or an ISO-8601 date/timestamp. A refusal never echoes the value."""
     if since is None:
         return None
     if isinstance(since, bool) or not isinstance(since, str):
-        raise ValueError(f"invalid --since value {since!r}")
+        raise ValueError(f"--since must be a string (got {type(since).__name__})")
     s = since.strip()
     if not s:
         raise ValueError("--since cannot be empty")
     ref = as_of if as_of is not None else dt.datetime.now(resolve_local_tz())
     m = re.fullmatch(r"(\d+)d?", s, re.IGNORECASE)
     if m:
-        days = int(m.group(1))
-        if days <= 0:
-            raise ValueError(f"--since days must be > 0 (got {since!r})")
-        return (ref - dt.timedelta(days=days)).timestamp()
+        try:
+            days = int(m.group(1))
+            if days > 0:
+                return (ref - dt.timedelta(days=days)).timestamp()
+        except (OverflowError, ValueError):  # more days than the calendar has, or more digits than int() reads
+            raise ValueError("--since goes back too many days") from None
+        raise ValueError("--since days must be > 0")
     try:
         parsed = parse_iso_dt(s, default_tz=resolve_local_tz())
-    except ValueError as exc:
+    except ValueError:
         raise ValueError(
-            f"invalid --since {since!r}: expected positive day count (e.g. '7' or '7d') or ISO-8601 timestamp"
-        ) from exc
+            "invalid --since: expected positive day count (e.g. '7' or '7d') or ISO-8601 timestamp"
+        ) from None
     return parsed.timestamp()
 
 
@@ -161,6 +169,10 @@ def _row_to_fields(item: SessionRecord | dict[str, Any]) -> Optional[dict[str, A
             return None
         return item
     return None
+
+
+def _time(text: str) -> dt.datetime:
+    return parse_iso_dt(text, default_tz=dt.timezone.utc)
 
 
 def _iso_from_epoch(ep: float) -> str:
@@ -282,9 +294,9 @@ def export_ledger_records(
                 "speed_tier": speed_tier,
                 "_dom_out": seg_out,
                 "started_at": started_at,
-                "_start_ep": parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp(),
+                "_start": _time(started_at),
                 "ended_at": ended_at,
-                "_end_ep": ended_ep,
+                "_end": _time(ended_at),
                 "turn_count": max(0, turns),
                 "uncached_input": max(0, u_in),
                 "cache_write": max(0, c_wr),
@@ -306,13 +318,11 @@ def export_ledger_records(
                 cur["model"] = model_clean
                 cur["speed_tier"] = speed_tier
                 cur["_dom_out"] = seg_out
-            s_ep = parse_iso_dt(started_at, default_tz=dt.timezone.utc).timestamp()
-            if s_ep < cur["_start_ep"]:
-                cur["_start_ep"] = s_ep
-                cur["started_at"] = started_at
-            if ended_ep > cur["_end_ep"]:
-                cur["_end_ep"] = ended_ep
-                cur["ended_at"] = ended_at
+            # By the text, not by `epoch_sec`, which is rounded: every part lies within the start and end written here.
+            if _time(started_at) < cur["_start"]:
+                cur["_start"], cur["started_at"] = _time(started_at), started_at
+            if _time(ended_at) > cur["_end"]:
+                cur["_end"], cur["ended_at"] = _time(ended_at), ended_at
             if cost is not None:
                 cur["api_equiv_cost_usd"] = (cur["api_equiv_cost_usd"] or 0.0) + cost
 
@@ -349,7 +359,7 @@ def export_ledger_records(
 
 def write_ledger_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     """Write deterministic JSONL records to `path` with private 0600 permissions."""
-    payload = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in records)
+    payload = "".join(json.dumps(r, separators=(",", ":"), allow_nan=False) + "\n" for r in records)
     raw = payload.encode("utf-8")
     fd = open_private_file(Path(path), os.O_RDWR | os.O_TRUNC)
     try:
@@ -398,6 +408,8 @@ def _check_parts(obj: dict[str, Any], row: dict[str, Any], line_no: int, source:
             if not isinstance(link, str) or link not in _COMMIT_LINKS:
                 raise ValueError(f"{where}: unknown commit_link")
             part.update(commits=sorted(oids), commit_link=link)
+        if _time(part["started_at"]) < _time(row["started_at"]) or _time(part["ended_at"]) > _time(row["ended_at"]):
+            raise ValueError(f"{where}: a part lies outside the start and end of the session")
         out.append(part)
     for k in _INT_FIELDS:
         if sum(p[k] for p in out) != row[k]:
@@ -442,6 +454,10 @@ def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]
         raise ValueError(f"{source}:{line_no}: invalid timestamp ({exc})") from exc
     if ended_dt < started_dt:
         raise ValueError(f"{source}:{line_no}: ended_at {obj['ended_at']!r} is before started_at {obj['started_at']!r}")
+    if started_dt < _FIRST_TIME:
+        raise ValueError(f"{source}:{line_no}: started_at {obj['started_at']!r} is before 1970")
+    if ended_dt > dt.datetime.now(dt.timezone.utc) + _CLOCK_SLACK:
+        raise ValueError(f"{source}:{line_no}: ended_at {obj['ended_at']!r} is in the future by the clock of this computer")
 
     parsed_ints: dict[str, int] = {}
     for ifield in _INT_FIELDS:
@@ -470,9 +486,10 @@ def _check_row(obj: dict[str, Any], line_no: int, source: str) -> dict[str, Any]
             cost_val = float(cost_raw)  # an integer beyond float range raises OverflowError here
         except (TypeError, OverflowError):
             cost_val = math.nan
-        if not math.isfinite(cost_val) or cost_val < 0:
+        if not math.isfinite(cost_val) or not 0 <= cost_val <= _MAX_COST_USD:
             raise ValueError(
-                f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 (got {str(cost_raw)[:40]!r})"
+                f"{source}:{line_no}: api_equiv_cost_usd must be null or finite >= 0 and at most {_MAX_COST_USD:,.0f} "
+                f"(got {str(cost_raw)[:40]!r})"
             )
 
     parsed = {
@@ -507,14 +524,19 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_imported_ledgers(paths: Iterable[Path]) -> list[dict[str, Any]]:
-    """Load and validate one or more exported JSONL ledger files."""
+    """Load and validate one or more exported JSONL ledger files. A symbolic link is followed: the user names it."""
     rows: list[dict[str, Any]] = []
     for raw_p in paths or ():
         p = Path(raw_p)
         try:
-            text = p.read_text(encoding="utf-8")
+            with p.open("rb") as f:
+                raw = f.read(MAX_LEDGER_BYTES + 1)
         except OSError as exc:
             raise ValueError(f"cannot read imported ledger {p}: {exc}") from exc
+        if len(raw) > MAX_LEDGER_BYTES:
+            raise ValueError(f"imported ledger {p} is larger than {MAX_LEDGER_BYTES // 2**20} MiB; split it by lines "
+                             "and give --import-ledger several times")
+        text = raw.decode("utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             stripped = line.strip()
             if not stripped:

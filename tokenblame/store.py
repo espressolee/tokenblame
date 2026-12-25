@@ -244,11 +244,11 @@ def write_observatory_store(
             [
                 ("schema", str(ir.get("schema", ""))),
                 ("generated_at", str(ir.get("generated_at", ""))),
-                ("totals_json", json.dumps(ir.get("totals", {}))),
-                ("models_json", json.dumps(ir.get("models", []))),
-                ("futile_burn_json", json.dumps(ir.get("futile_burn", []))),
-                ("surviving_efficiency_json", json.dumps(ir.get("surviving_efficiency", {}))),
-                ("bloat_json", json.dumps(ir.get("bloat", {}))),
+                ("totals_json", json.dumps(ir.get("totals", {}), allow_nan=False)),
+                ("models_json", json.dumps(ir.get("models", []), allow_nan=False)),
+                ("futile_burn_json", json.dumps(ir.get("futile_burn", []), allow_nan=False)),
+                ("surviving_efficiency_json", json.dumps(ir.get("surviving_efficiency", {}), allow_nan=False)),
+                ("bloat_json", json.dumps(ir.get("bloat", {}), allow_nan=False)),
             ],
         )
 
@@ -295,10 +295,10 @@ def write_observatory_store(
                 s.buckets.generated_output,
                 s.buckets.reasoning_output,
                 round(cost, 4) if cost is not None else None,
-                json.dumps(s.forensics) if s.forensics else None,
+                json.dumps(s.forensics, allow_nan=False) if s.forensics else None,
                 s.buckets.uncached_input,  # fresh_input = uncached_input + cache_write, kept for old readers
                 s.buckets.cache_write,
-                json.dumps(d),   # the full IR row, so window queries can recompute telemetry/columns
+                json.dumps(d, allow_nan=False),   # the full IR row, so window queries can recompute telemetry/columns
                 encode_order(order) if order is not None else None,
                 order_digest(order) if order is not None else None,
                 fx.get("first_test_turn"),
