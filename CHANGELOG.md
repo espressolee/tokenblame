@@ -1,0 +1,23 @@
+# Changelog
+
+Older versions: [releases on GitHub](https://github.com/espressolee/tokenblame/releases).
+
+## 3.1.1
+
+**Ledger files (`export-ledger`, `--import-ledger`)**
+
+- An imported file now gives the same totals per model as a direct run. Before, all models of a session were counted under one of them.
+- `export-ledger --with-commits` also writes the full hashes of the linked commits. It is off by default, because the hash of a public commit leads to its repository.
+- Session ids are always written as a hash.
+- The file format is 1.1. Version 3.1.0 refuses such a file, so update both machines. Files of older versions still import.
+- A session whose parts do not add up to its tokens or its cost is refused.
+- New page: [tokens used inside a CI job](https://github.com/espressolee/tokenblame/blob/main/docs/ci-ledger.md), with an example workflow.
+
+**Windows (experimental)**
+
+- Fixed: with Python 3.13, nothing could be written, because the program tried to open a folder.
+
+**Also**
+
+- `python bench/build_time.py` measures a first and a repeated build with made-up logs.
+- The start of the README says what the tool is for, and how it differs from `ccusage`.

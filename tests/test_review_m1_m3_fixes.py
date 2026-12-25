@@ -90,10 +90,10 @@ class ReviewFixes(unittest.TestCase):
                     self.assertEqual(result.errors + result.failures + result.skipped, [])
                     self.assertEqual(os.environ["TOKENBLAME_AUTHOR_ALLOW"], "other_author")
 
-    def test_readme_310_and_clean_apache_license(self):
+    def test_readme_311_and_clean_apache_license(self):
         readme = (ROOT / "README.md").read_text(encoding="utf8")
-        self.assertIn("v3.1.0", readme.splitlines()[0])
-        self.assertIn("**`TokenBlame` (`v3.1.0`)**", readme)
+        self.assertIn("v3.1.1", readme.splitlines()[0])
+        self.assertIn("**`TokenBlame` (`v3.1.1`)**", readme)
         self.assertNotIn("v2.6.0", readme)
         terms = (ROOT / "LICENSE").read_bytes()
         self.assertNotRegex(terms.decode("utf8"), SHIPPED_BANNED)

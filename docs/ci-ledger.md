@@ -4,7 +4,7 @@ When an agent works in a CI job, its logs are deleted together with the runner. 
 
 This is useful if agents run in your CI and you want their tokens in the same totals as those of your computer. If agents run only on your computer, you do not need it.
 
-It needs a version after 3.1.0, in the job and at home. The export of 3.1.0 counts all models of a session under one of them, writes no commits and contains the session ids.
+It needs version 3.1.1 or later, in the job and at home. The export of 3.1.0 counts all models of a session under one of them, writes no commits and contains the session ids.
 
 ## Steps
 

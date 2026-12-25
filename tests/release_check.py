@@ -1,7 +1,7 @@
 """Guards of the two workflows; standard library only. Exit code 1 and one line per reason when something is wrong.
 
     python tests/release_check.py version             # pyproject.toml, __init__.py and README name one version
-    python tests/release_check.py tag v3.1.0          # ... and the tag is that version, and HEAD is on origin/main
+    python tests/release_check.py tag v3.1.1          # ... and the tag is that version, and HEAD is on origin/main
     python tests/release_check.py contents dist       # the wheel and the sdist hold only what is listed below
     python tests/release_check.py summary FILE LABEL [SMOKE]  # a Markdown line from the saved output of unittest"""
 from __future__ import annotations
