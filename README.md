@@ -1,11 +1,24 @@
 # TokenBlame (`v3.1.0`)
 
-TokenBlame reads the logs that AI coding agents leave on your computer. It shows the tokens per session, an estimated cost at API rates, the Git commits a session led to, and how many of those lines are still there 30, 60 and 90 days later.
-- It works offline and changes neither your logs nor your repositories.
-- It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
-- Costs are estimates: a model without a known price has no cost, and the Claude figures are [a lower bound](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#claude-cost-is-a-lower-bound). In the newest 400 sessions of one machine they held 4.5 % fewer tokens and 2.7 % less cost than Claude Code counts itself, because some of its background requests are not in the logs.
+TokenBlame finds where AI coding agents burnt tokens, above all in long sessions that led to no commit, and lets you check its count against the one the vendor shows. It reads the logs that the agents leave on your computer.
 
 Run `uvx tokenblame`. It prints the last 7 days; `tokenblame open` then shows the full page.
+
+| What you see | Command |
+| --- | --- |
+| The sessions with the highest use and no linked commit. Research and review look like this too. | `tokenblame` |
+| Sessions that were read once stay in the totals after their logs are deleted. | `tokenblame build`, then `tokenblame summary --days 90` |
+| A warning when a log format changed and a number may be too low. | `tokenblame build` |
+| The tokens that Claude Code counts itself but that are not in the logs, on their own line. Claude Code only. | `tokenblame build` |
+
+**Beside [`ccusage`](https://github.com/ccusage/ccusage):** use `ccusage` for daily, weekly and monthly totals; it reads many more agents. Use TokenBlame when you ask why a total is high, or why two totals differ.
+
+**How large the gap is:** measured on 2026-12-25 against Claude Code's own sum in its local logs (Anthropic; an estimate at API rates, not an invoice). In the newest 400 sessions of one machine that have such a sum (logs under 60 MB), our cost was 32 % lower before 3.1.0 and is 2.7 % lower since; the tokens are 4.5 % lower. The rest are mostly background requests that are not in the logs. Other machines will differ, and other vendors were not measured. [Details](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#claude-cost-is-a-lower-bound)
+
+- It works offline and changes neither your logs nor your repositories.
+- It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
+- Costs are estimates; a model without a known price has no cost.
+- A build of 100 made-up sessions (60 MB of logs) takes 3.5 s the first time and 0.1 s when nothing has changed (median of 5; Apple M4 Pro, macOS 27.3, Python 3.12). Repeat it from a checkout: `python bench/build_time.py`.
 
 ![TokenBlame Overview — Shareable Redacted Edition](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-overview.png)
 
