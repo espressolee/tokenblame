@@ -1,4 +1,4 @@
-# TokenBlame (`v3.1.1`)
+# TokenBlame (`v3.1.2`)
 
 Your AI coding agents burnt more tokens than you expected, and you want to know which sessions did it and led to no commit.
 
@@ -53,7 +53,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v3.1.1`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v3.1.2`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.

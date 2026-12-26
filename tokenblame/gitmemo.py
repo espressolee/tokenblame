@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Any, Iterable, Optional
 
 #: Bump when a stored value changes its meaning. Never bump the harvest cache's schema for this: that would drop
@@ -95,11 +96,19 @@ class GitMemo:
 
 
 def _read(path: str) -> bytes:
+    # A repository can name any path here (a link, an include): only a plain file is read. A FIFO would block for ever.
     try:
-        with open(path, "rb") as f:
-            return f.read()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                with open(fd, "rb", closefd=False) as f:
+                    return f.read()
+        finally:
+            os.close(fd)
     except OSError:
-        return b"\0absent"
+        pass
+    return b"\0absent"
 
 
 def git_dirs_from_files(root: str) -> Optional[tuple[str, str]]:
@@ -192,6 +201,12 @@ def _config_bytes(path: str, depth: int = 0) -> bytes:
             p = os.path.expanduser(os.fsdecode(m.strip()))
             raw += _config_bytes(os.path.join(os.path.dirname(path), p), depth + 1)
     return raw
+
+
+def is_partial_clone(root: str) -> bool:
+    """Git left objects out on purpose (`git clone --filter`): what is missing now may be there tomorrow."""
+    common = (git_dirs_from_files(root) or (root, root))[1]
+    return re.search(rb"(?i)promisor|partialclone", _config_bytes(os.path.join(common, "config"))) is not None
 
 
 def _diff_settings(raw: bytes) -> bytes:

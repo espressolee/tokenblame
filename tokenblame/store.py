@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 
-from tokenblame.fsutil import open_private_file
+from tokenblame.fsutil import open_private_file, refuse_side_links
 from tokenblame.observations import encode_order, model_pair, order_digest, tool_category
 from tokenblame.redact import _public_tool_name
 from tokenblame.schema import SessionRecord
@@ -52,6 +52,7 @@ def query_observations(db_path: Path, shareable: bool) -> Optional[dict]:
     """Read a single snapshot, including legacy stores, without running a build or modifying facts."""
     if not db_path.is_file():
         return None
+    refuse_side_links(db_path)
     try:
         with closing(sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
             conn.execute("BEGIN")
@@ -376,6 +377,7 @@ def query_summary_from_store(
     """Query `observatory.sqlite` directly in <10ms without loading multi-MB JSON into RAM."""
     if not db_path.is_file():
         return None
+    refuse_side_links(db_path)
     conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -547,6 +549,7 @@ def query_window_rows(
     """Every session row of the summary window (decoded `session_json`); None for a store built before v2.3."""
     if not Path(db_path).is_file():
         return None
+    refuse_side_links(db_path)
     conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
@@ -578,6 +581,7 @@ def query_commit_columns(db_path: Path) -> Optional[tuple[dict[str, int], list[d
     A store built before v2.3 has no diff_bytes column and yields an empty map."""
     if not Path(db_path).is_file():
         return None
+    refuse_side_links(db_path)
     conn = None
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)

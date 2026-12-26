@@ -2,7 +2,7 @@
 
 What the tool does today, what comes next, and what it will not do.
 
-## Done (3.1.1)
+## Done (3.1.2)
 
 - Counts tokens per session, model and day from the logs of Claude Code, Codex CLI, Gemini CLI, Antigravity and OpenCode.
 - Counts the advisor calls of Claude Code, and shows apart from the totals what only Claude Code's own sum holds.

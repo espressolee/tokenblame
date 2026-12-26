@@ -559,10 +559,16 @@ def load_quota_file(path: Path) -> dict[str, Any]:
     """Read a saved quota calibration JSON file; raise ValueError on malformed input."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"cannot read quota file {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"quota file {path} must be a JSON object")
+    filters = data.get("filters") if isinstance(data.get("filters"), dict) else {}
+    odd = [k for k in ("reset_anchor", "next_reset", "plan", "used_pct", "usd_per_pct", "usd_per_1pct")
+           if isinstance(data.get(k), (dict, list))]
+    odd += [k for k in ("provider", "model") if not isinstance(filters.get(k, ""), (str, type(None)))]
+    if odd:
+        raise ValueError(f"quota file {path}: not a usable value for {', '.join(odd)}")
     return data
 
 

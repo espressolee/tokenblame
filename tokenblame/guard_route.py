@@ -26,7 +26,7 @@ from typing import Any, TextIO
 
 from tokenblame.bloat import analyze_session_bloat
 from tokenblame.config import command_name, shell_lexer
-from tokenblame.gitenv import clean_git_env
+from tokenblame.gitenv import clean_git_env, pin_diff_config
 from tokenblame.quota import parse_iso_dt
 from tokenblame.schema import TokenBuckets
 
@@ -68,8 +68,8 @@ def check_git_index_concealment(repo_dir: str | Path) -> dict[str, int]:
     """Return counts only. A lower-case s combines both index bits."""
     try:
         result = subprocess.run(
-            ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-             "-C", str(repo_dir), "ls-files", "-v", "-z", "--full-name", "--", ":/"],
+            pin_diff_config(["git", "--no-optional-locks", "-C", str(repo_dir),
+                             "ls-files", "-v", "-z", "--full-name", "--", ":/"]),
             capture_output=True, timeout=2, check=True, env=clean_git_env())
     except (OSError, subprocess.SubprocessError) as exc:
         raise IndexUnavailable("Git index unavailable") from exc

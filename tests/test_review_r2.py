@@ -23,6 +23,7 @@ from unittest import mock
 import owner_scan
 from test_integrity import (
     POSIX_MODES, _claude_session, _commit_dict, _git, _hook_payload, _receipt, _repo_with_commit, _symlink_or_skip,
+    assert_git_call_is_closed,
 )
 import tokenblame
 from tokenblame import joiner, provenance, redact, schema
@@ -374,9 +375,7 @@ class TestPinnedRepairs(unittest.TestCase):
                 survival.measure_cohort_line_survival(str(repo), commit, as_of_epoch=time.time(), ref=oid)
         self.assertTrue(seen)
         for cmd, env in seen:
-            self.assertIn("--no-optional-locks", cmd, cmd)
-            self.assertIsNotNone(env, cmd)
-            self.assertFalse([k for k in env if k.startswith("GIT_")], cmd)
+            assert_git_call_is_closed(self, cmd, env)
 
     def test_build_observatory_ir_git_calls_are_all_clean(self):
         seen = []
@@ -401,8 +400,7 @@ class TestPinnedRepairs(unittest.TestCase):
                 )
         self.assertTrue(seen)
         for cmd, env in seen:
-            self.assertIn("--no-optional-locks", cmd, cmd)
-            self.assertFalse([k for k in (env or {"GIT_X": 1}) if k.startswith("GIT_")], cmd)
+            assert_git_call_is_closed(self, cmd, env)
 
     def test_loop_warning_and_worst_loop_exact_outputs(self):
         self.assertEqual(_safe_loop_warning("FAILURE_LOOP(Bash:pytest x6, err=4/9)"), "FAILURE_LOOP(Bash:pytest x6, err=4/9)")

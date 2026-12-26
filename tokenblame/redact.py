@@ -141,12 +141,12 @@ def is_plain_model_id(text: str) -> bool:
 
 
 def _model_ids(obj: Any, found: set[str]) -> None:
-    """Every model id in the IR: values of `model` keys and keys of `by_model` maps, at any depth."""
+    """Every model id in the IR: values of `model` keys and keys of `by_model` / `*_by_model` maps, at any depth."""
     if isinstance(obj, dict):
         for k, v in obj.items():
             if k == "model" and isinstance(v, str):
                 found.add(v)
-            elif k == "by_model" and isinstance(v, dict):
+            elif isinstance(k, str) and k.endswith("by_model") and isinstance(v, dict):
                 found.update(str(m) for m in v)
             _model_ids(v, found)
     elif isinstance(obj, list):

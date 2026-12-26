@@ -41,7 +41,7 @@ from tokenblame.config import (
 from tokenblame.config import report_command as _config_report_command
 from tokenblame.config import scan_roots as _config_scan_roots
 from tokenblame.fsutil import sqlite_uri
-from tokenblame.gitenv import DIFF_ALGORITHM, clean_git_env, pin_diff_config, utf8_text
+from tokenblame.gitenv import DIFF_ALGORITHM, FULL_OID, clean_git_env, given_up, run_git
 from tokenblame import gitmemo, log_format
 from tokenblame.gitmemo import GitMemo
 from tokenblame.harvesters import IncrementalCache
@@ -82,7 +82,7 @@ SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
 def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[str]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
-    return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
+    return run_git(cmd, **kw)
 
 # Evidence stage -> attribution name. Only an exact hook receipt (or a same-day episode record)
 # is "VERIFIED_OUTCOME"; SHA-in-transcript and time-window links keep their own names so a
@@ -532,7 +532,7 @@ _SLOW_TRIES = 2
 
 def _obs_git(repo: str, *args: str) -> bytes:
     return _git_run(["git", "--no-optional-locks", "--literal-pathspecs", "--no-replace-objects",
-                     "--no-lazy-fetch", "-C", repo, *args], capture_output=True, check=True, timeout=15).stdout
+                     "-C", repo, *args], capture_output=True, check=True, timeout=15).stdout
 
 
 def _observe_commit(repo: str, oid: str, head: str, reachable: Optional[set[str]]) -> Optional[dict[str, Any]]:
@@ -551,7 +551,7 @@ def _observe_commit(repo: str, oid: str, head: str, reachable: Optional[set[str]
             return {**out, "state": "merge"}
         if oid != head:
             if reachable is None:
-                r = _git_run(["git", "--no-optional-locks", "--no-replace-objects", "--no-lazy-fetch", "-C", repo,
+                r = _git_run(["git", "--no-optional-locks", "--no-replace-objects", "-C", repo,
                               "merge-base", "--is-ancestor", oid, head], capture_output=True, timeout=15)
                 if r.returncode not in (0, 1):
                     return {**out, "state": None}
@@ -698,7 +698,7 @@ def _record_linked_diff_bytes(sessions: list[SessionRecord], commits_by_oid: dic
             continue
         for oid in s.linked_oids:
             c = commits_by_oid.get(oid)
-            if c and c.get("repo_root") and "diff_bytes" not in c:
+            if c and c.get("repo_root") and "diff_bytes" not in c and FULL_OID.fullmatch(oid):
                 lst = by_repo.setdefault(c["repo_root"], [])
                 if oid not in lst:
                     lst.append(oid)
@@ -1393,7 +1393,9 @@ def load_git_worklog(gwl_run_dir: Optional[Path]) -> tuple[list[dict[str, Any]],
     for c in ledger.get("logical_commits", []):
         if is_internal_checkpoint_commit(c.get("subject", "")):
             continue
-        oid = c["full_oid"]
+        oid = c.get("full_oid")
+        if not isinstance(oid, str) or not FULL_OID.fullmatch(oid):
+            continue
         rnames, rroots = [], []
         for idx in c.get("occurrence_idx", []):
             if 0 <= idx < len(occurrences):
@@ -1904,6 +1906,7 @@ def build_observatory_ir(
     for s in sessions:
         if is_placeholder_model(s.model):
             s.model = unknown_model_for(s.provider)
+    given_up.clear()
     memo: Optional[GitMemo] = None
     memo_config = ""
     if cache_db:
@@ -2734,7 +2737,10 @@ def build_observatory_ir(
                         rroot, all_ai_repo, as_of_epoch=eff_as_of_ep, ref=head_oid, memo=memo
                     )
                     cached_surv = {"cohort_schema": "historical_v5", "as_of_day": as_of_day, "reverts": rev_map, "line_survival": lsurv, "cohorts": cohorts_r}
-                    if scache is not None and git_failures() == failures:  # a timeout is not an answer
+                    # a timeout is not an answer, nor is a file that a partial clone does not hold yet
+                    if scache is not None and git_failures() == failures and not (any(
+                            r["unobserved_lines"] or r.get("unobserved_commits") for r in (lsurv, *cohorts_r.values()))
+                            and gitmemo.is_partial_clone(rroot)):
                         scache.put_repo_survival(rroot, surv_cache_key, cached_surv)
                 global_reverts.update(cached_surv.get("reverts") or {})
                 ls = cached_surv.get("line_survival") or {}
@@ -3309,6 +3315,12 @@ def build_observatory_ir(
     bloat_summary = analyze_bloat(feed_session_rows, top=10, min_turns=2)
     format_warnings = log_format.format_warnings(sessions)
     background = log_format.background_requests(sessions)
+    silent = len(given_up - enumeration_failed)
+    if silent:
+        author_filter["status"] = "PARTIAL"
+        author_filter["warning"] = " ".join(filter(None, (author_filter["warning"], (
+            f"UNVERIFIED: Git does not answer in {silent} repos; lines, survival and reverts of their commits that are "
+            "not known from an earlier build are not measured in this build, not zero."))))
 
     return {
         "schema": SCHEMA_VERSION,

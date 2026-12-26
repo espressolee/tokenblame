@@ -18,7 +18,7 @@ from tokenblame.config import command_name, looks_absolute, shell_split
 from tokenblame.filelock import lock_exclusive, unlock
 from tokenblame.patch_match import compute_commit_patch_id
 from tokenblame.fsutil import open_private_file, same_file_as_name
-from tokenblame.gitenv import clean_git_env, utf8_text
+from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
 
 PROVENANCE_SCHEMA = "gwl-commit-provenance/1.0"
 
@@ -173,7 +173,7 @@ def capture_repo_provenance(
 
     try:
         rp = subprocess.run(
-            ["git", "--no-optional-locks", "-C", probe_str, "rev-parse", "--show-toplevel", "HEAD"],
+            pin_diff_config(["git", "--no-optional-locks", "-C", probe_str, "rev-parse", "--show-toplevel", "HEAD"]),
             capture_output=True,
             timeout=2,
             check=False,
@@ -195,7 +195,7 @@ def capture_repo_provenance(
                 repo_root = main_root
 
         lg = subprocess.run(
-            [
+            pin_diff_config([
                 "git",
                 "--no-optional-locks",
                 "-C",
@@ -204,7 +204,7 @@ def capture_repo_provenance(
                 "-n",
                 "8",
                 "--format=%H\x1f%at\x1f%ct\x1f%s",
-            ],
+            ]),
             capture_output=True,
             timeout=2,
             check=False,

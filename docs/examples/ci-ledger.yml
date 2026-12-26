@@ -26,7 +26,7 @@ jobs:
         if: always()
         run: |
           # -I: a file named pip.py in the checkout is not loaded. The exact version: no other one comes in later.
-          python -I -m pip install "tokenblame==3.1.1"
+          python -I -m pip install "tokenblame==3.1.2"
           tokenblame export-ledger --host-tag ci --with-commits --output "$RUNNER_TEMP/tokens.jsonl"
       - name: Keep the ledger
         if: always()
