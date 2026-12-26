@@ -8,7 +8,7 @@ import re
 import subprocess
 from typing import Any, Callable, Iterable, Optional
 
-from tokenblame.gitenv import clean_git_env, pin_diff_config, utf8_text
+from tokenblame.gitenv import FULL_OID, clean_git_env, run_git
 
 # EXACT_TRANSCRIPT_OID: writer v3 harvest-side EXACT; EXACT_HOOK_OID now only via opt-in legacy receipt fallback.
 CONFIRMED_CAUSALITY_TIERS = frozenset({"EXACT_TRANSCRIPT_OID", "EXACT_HOOK_OID", "GIT_SHA_META"})
@@ -21,7 +21,7 @@ def _git_run(cmd: list[str], **kw: Any) -> "subprocess.CompletedProcess[Any]":
     """Run a read-only git child with every inherited `GIT_*` variable removed."""
     kw.setdefault("env", clean_git_env())
     try:
-        return subprocess.run(pin_diff_config(cmd), **utf8_text(kw))
+        return run_git(cmd, **kw)
     except (OSError, subprocess.SubprocessError):
         _failures[0] += 1
         raise
@@ -195,6 +195,8 @@ def _extract_commit_added_lines(repo_root: str, oid: str, rel_p: str) -> list[st
                 "-C",
                 repo_root,
                 "show",
+                "--no-ext-diff",
+                "--no-textconv",
                 "--format=",
                 "--unified=0",
                 oid,
@@ -370,7 +372,7 @@ def measure_30d_line_survival(
     if not candidate_oids or not os.path.isdir(repo_root):
         return empty
 
-    unique_oids = list(dict.fromkeys(candidate_oids))
+    unique_oids = [o for o in dict.fromkeys(candidate_oids) if FULL_OID.fullmatch(o)]
     sampled_oids = unique_oids[:max_commits]
     oid_set = set(sampled_oids)
     empty["eligible_commits"] = len(unique_oids)
@@ -496,6 +498,7 @@ def measure_30d_line_survival(
                     repo_root,
                     "blame",
                     "--porcelain",
+                    "--no-textconv",
                     # an empty value clears blame.ignoreRevsFile / blame.ignoreRevs from the user's config
                     "--ignore-revs-file=",
                     resolved_snap,
@@ -670,7 +673,7 @@ def measure_cohort_line_survival(
     for c in commit_records:
         oid = str(c.get("oid") or "")
         ep = float(c.get("committer_epoch") or c.get("epoch_sec") or 0.0)
-        if oid and ep > 0 and oid not in seen:
+        if FULL_OID.fullmatch(oid) and ep > 0 and oid not in seen:
             seen[oid] = ep
 
     at_tip = memo.kind(repo_root, "snapshot", tip_oid) if memo is not None else ""

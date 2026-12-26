@@ -6,9 +6,10 @@ Each `build` writes `last_build.json` = {"previous": <snapshot>, "current": <sna
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Optional
+
+from tokenblame.fsutil import write_private_text
 
 SNAPSHOT_NAME = "last_build.json"
 _COUNTERS = ("sessions", "generated_output", "commits", "verified_sessions", "high_burn_sessions",
@@ -57,8 +58,7 @@ def record_build(out_dir: Path, ir: dict[str, Any]) -> dict[str, Any]:
     cur = snapshot(ir)
     rec = {"previous": prev, "current": cur, "delta": _delta(prev, cur) if prev else None}
     path = Path(out_dir) / SNAPSHOT_NAME
-    path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
-    os.chmod(path, 0o600)
+    write_private_text(path, json.dumps(rec, indent=2))
     return rec
 
 

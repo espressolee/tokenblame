@@ -15,12 +15,14 @@ import sqlite3
 from contextlib import closing
 import subprocess
 import sys
-from typing import Optional
+from typing import Any, Callable, Optional
 from urllib.parse import quote
 
 from tokenblame import __version__, guard_route, pr_roi, prescribe
 from tokenblame.calibration import stats_cache_calibration
 from tokenblame.config import board_root, env_path, wb_root as env_wb_root
+from tokenblame.fsutil import LinkRefused, claim_files, ensure_private_dir, refuse_side_links, write_private_text
+from tokenblame.gitenv import given_up
 from tokenblame.harvesters import IncrementalCache, harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
 from tokenblame.joiner import (
@@ -53,7 +55,7 @@ from tokenblame.store import (
     query_window_rows,
     write_observatory_store,
 )
-from tokenblame.changes import changes_line, load_changes, record_build
+from tokenblame.changes import SNAPSHOT_NAME, changes_line, load_changes, record_build
 from tokenblame.bloat import analyze_bloat, format_bloat_table
 from tokenblame.columns import column_report, columns_headline
 from tokenblame.ledger import (
@@ -338,7 +340,7 @@ def attribution_v3_command(
     out_real = os.path.realpath(str(out_dir))
     if out_real == default_real or out_real.startswith(default_real.rstrip(os.sep) + os.sep):
         raise ValueError("attribution-v3 refuses the default data directory; pass a scratch --out-dir")
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    claim_files(out_dir, "exact_v3.jsonl", "attribution_v3_diagnostics.json")
     cache_db = harvest_cache_path(out_dir)
     sessions, harvest_stats = harvest_all(cache_db=cache_db)
     prov = load_commit_provenance(provenance_file) if provenance_file else []
@@ -362,7 +364,7 @@ def attribution_v3_command(
     rows.sort(key=lambda r: (r["tier"], r["commit_oid"], r["session_id"]))
     exact_path = out_dir / "exact_v3.jsonl"
     diag_path = out_dir / "attribution_v3_diagnostics.json"
-    exact_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    write_private_text(exact_path, "".join(json.dumps(r) + "\n" for r in rows))
     t = ir["totals"]
     by_provider: dict[str, dict[str, int]] = {}
     for s in sessions:
@@ -386,9 +388,7 @@ def attribution_v3_command(
         "causality_breakdown": t["causality_breakdown"],
         "transcript_attribution_diagnostics": t["transcript_attribution_diagnostics"],
     }
-    diag_path.write_text(json.dumps(diag, indent=2, sort_keys=True, default=str), encoding="utf-8")
-    for p in (exact_path, diag_path):
-        os.chmod(p, 0o600)
+    write_private_text(diag_path, json.dumps(diag, indent=2, sort_keys=True, default=str))
     return {"exact_path": str(exact_path), "diagnostics_path": str(diag_path), "exact_rows": len(rows), **diag}
 
 
@@ -409,8 +409,8 @@ def _build_once(
     review_metadata: Optional[Path] = None,
     full: bool = False,
 ) -> tuple[dict, list[SessionRecord]]:
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(out_dir, 0o700)
+    claim_files(out_dir, "observatory-ir.json", "observatory.html", SNAPSHOT_NAME, "observatory.sqlite",
+                *(("shareable-ir.json", "shareable-observatory.html") if shareable else ()))
     cache_db = harvest_cache_path(out_dir)
     if full:
         cache = IncrementalCache(cache_db)
@@ -462,10 +462,8 @@ def _build_once(
     sqlite_path = out_dir / "observatory.sqlite"
     # Compact: `indent` forces json's pure-Python encoder (0.87 s vs 0.12 s on a 64 MB IR) and 1.7x the bytes.
     # A number that is not finite is an error here, not `Infinity` in a file that other programs then refuse.
-    ir_path.write_text(json.dumps(ir, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-    html_path.write_text(html_out, encoding="utf-8")
-    os.chmod(ir_path, 0o600)
-    os.chmod(html_path, 0o600)
+    write_private_text(ir_path, json.dumps(ir, separators=(",", ":"), allow_nan=False))
+    write_private_text(html_path, html_out)
 
     since_last_build = record_build(out_dir, ir)
     commits_for_store = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
@@ -491,10 +489,8 @@ def _build_once(
             s_ir, view_mode="public" if view_mode == "auto" else view_mode, feed_days=feed_days)
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
-        s_ir_path.write_text(json.dumps(s_ir, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-        s_html_path.write_text(s_html, encoding="utf-8")
-        os.chmod(s_ir_path, 0o600)
-        os.chmod(s_html_path, 0o600)
+        write_private_text(s_ir_path, json.dumps(s_ir, separators=(",", ":"), allow_nan=False))
+        write_private_text(s_html_path, s_html)
         result["shareable_ir_path"] = str(s_ir_path)
         result["shareable_html_path"] = str(s_html_path)
     return result, sessions
@@ -520,6 +516,8 @@ def read_problems(built: dict) -> list[str]:
     if stats.get("old_caches_unread"):
         out.append("WARNING could not read the cache of an older version (" + ", ".join(stats["old_caches_unread"])
                    + "); sessions of deleted logs that only it keeps are missing")
+    out += [f"WARNING Git does not answer in {repo}: nothing new was measured there in this build. If you do not know why, "
+            "look at the folder's .git" for repo in sorted(given_up)]
     return out
 
 
@@ -824,8 +822,7 @@ def _write_precheck_health(out_dir: Path, status: str, exit_code: int, **extra) 
             "exit_code": exit_code,
             **extra,
         }
-        health_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        os.chmod(health_path, 0o600)
+        write_private_text(health_path, json.dumps(payload, indent=2))
     except OSError:
         pass
 
@@ -836,6 +833,7 @@ def ack_burn_alert_command(out_dir: Path) -> int:
     if not pending_path.exists():
         print("no pending_burn_alert.json to acknowledge", file=sys.stderr)
         return 1
+    claim_files(out_dir, "burn_alert_state.json", pending_path.name)
     try:
         alert = json.loads(pending_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -851,12 +849,10 @@ def ack_burn_alert_command(out_dir: Path) -> int:
             print(f"corrupt burn_alert_state.json: {exc}", file=sys.stderr)
             return 2
     merged = list(dict.fromkeys(alerted_keys + candidate_keys))[-2000:]
-    state_path.write_text(json.dumps({"alerted_keys": merged}, indent=2), encoding="utf-8")
-    os.chmod(state_path, 0o600)
+    write_private_text(state_path, json.dumps({"alerted_keys": merged}, indent=2))
     alert["delivery_state"] = "DELIVERED_ACKED"
     alert["acked_at"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    pending_path.write_text(json.dumps(alert, indent=2), encoding="utf-8")
-    os.chmod(pending_path, 0o600)
+    write_private_text(pending_path, json.dumps(alert, indent=2))
     print(json.dumps({"acked": len(candidate_keys), "total_alerted_keys": len(merged)}, indent=2))
     return 0
 
@@ -880,8 +876,10 @@ def precheck_burn_command(
     Exit codes (fail-closed per H46):
       0 = threshold breached (alert candidate written to pending_burn_alert.json)
       1 = healthy / below threshold (no alert needed)
-      2 = telemetry build/read/parse error (recorded to precheck_health.json; never confused with 1)
+      2 = telemetry build/read/parse error (recorded to precheck_health.json; never confused with 1), or an output
+          file that is a link (not recorded)
     """
+    claim_files(out_dir, "burn_alert_state.json", "pending_burn_alert.json", "precheck_health.json")
     try:
         if not no_refresh:
             build_command(gwl_dir, wl_root, out_dir)
@@ -897,6 +895,8 @@ def precheck_burn_command(
             _write_precheck_health(out_dir, "ERROR", 2, error=msg)
             print(msg, file=sys.stderr)
             return 2
+    except LinkRefused:
+        raise  # nothing was written, and nothing is written beside the link either
     except Exception as exc:
         msg = f"precheck telemetry error: {type(exc).__name__}: {exc}"
         _write_precheck_health(out_dir, "ERROR", 2, error=msg)
@@ -988,8 +988,7 @@ def precheck_burn_command(
     }
     alert_payload["alert_text_ko"] = burn_alert_text_ko(alert_payload, new_sessions[0], defer_ack)
     pending_path = out_dir / "pending_burn_alert.json"
-    pending_path.write_text(json.dumps(alert_payload, indent=2), encoding="utf-8")
-    os.chmod(pending_path, 0o600)
+    write_private_text(pending_path, json.dumps(alert_payload, indent=2))
 
     # Emit the decision BEFORE the dedup write: an interruption (timeout kill, closed pipe) between the two
     # re-emits the alert on the next check (at-least-once) instead of suppressing keys that never reached the caller.
@@ -997,8 +996,7 @@ def precheck_burn_command(
 
     if not defer_ack:
         updated_keys = (alerted_keys + new_keys)[-2000:]
-        state_path.write_text(json.dumps({"alerted_keys": updated_keys}, indent=2), encoding="utf-8")
-        os.chmod(state_path, 0o600)
+        write_private_text(state_path, json.dumps({"alerted_keys": updated_keys}, indent=2))
 
     _write_precheck_health(
         out_dir,
@@ -1096,12 +1094,16 @@ def quota_command(
     if blank:
         print(f"tokenblame quota: {blank}", file=sys.stderr)
         return 2
+    if save:
+        claim_files(out_dir, "quota_calibration.json")
     cal_path = quota_file or (out_dir / "quota_calibration.json")
     stored: dict[str, Any] = {}
-    if quota_file is not None:
-        stored = load_quota_file(quota_file)
-    elif cal_path.is_file():
-        stored = load_quota_file(cal_path)
+    try:
+        if quota_file is not None or cal_path.is_file():
+            stored = load_quota_file(cal_path)
+    except ValueError as exc:
+        print(f"tokenblame quota: {exc}", file=sys.stderr)
+        return 2
 
     filters = stored.get("filters") if isinstance(stored.get("filters"), dict) else {}
     prov_req = provider.strip().lower() if provider and provider.strip() else None
@@ -1343,24 +1345,28 @@ def export_ledger_command(
     as_json: bool = False,
 ) -> int:
     """Export prompt-free, path-free 4-bucket session ledger records as JSONL."""
+    def writing(step: Callable[..., None], *args: Any) -> None:
+        try:
+            step(*args)
+        except OSError as exc:
+            why = "it is a symbolic link; name the file itself" if output.is_symlink() else exc
+            raise ValueError(f"cannot write {output}: {why}") from exc
+
     try:
         clean_tag = sanitize_host_tag(host_tag)
+        if output is not None:
+            writing(claim_files, output.parent, output.name)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
         elif with_commits:  # only a build links sessions to commits
             with _no_cycle_collection():
                 _, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
-            out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            os.chmod(out_dir, 0o700)
+            ensure_private_dir(out_dir)
             rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
         records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits)
         if output is not None:
-            try:
-                write_ledger_jsonl(output, records)
-            except OSError as exc:
-                why = "it is a symbolic link; name the file itself" if output.is_symlink() else exc
-                raise ValueError(f"cannot write {output}: {why}") from exc
+            writing(write_ledger_jsonl, output, records)
             summary = {
                 "exported": len(records),
                 "output_path": str(output),
@@ -1451,6 +1457,7 @@ def _report_rows(args):
         commits = data["commits"] if args.cmd == "roi" else []
     else:
         db = args.store or args.out_dir / "observatory.sqlite"
+        refuse_side_links(db)
         with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
@@ -1481,6 +1488,8 @@ def _report_command(args) -> int:
             render = pr_roi.format_roi_table
         print(json.dumps(report, allow_nan=False) if args.as_json else render(report))
         return 0
+    except LinkRefused:
+        raise
     except (OSError, sqlite3.Error, KeyError, ValueError, TypeError, AttributeError,
             ArithmeticError, RecursionError):
         print(f"{args.cmd}: invalid input or unreadable store", file=sys.stderr)
@@ -1488,6 +1497,14 @@ def _report_command(args) -> int:
 
 
 def main(argv=None) -> int:
+    try:
+        return _main(argv)
+    except LinkRefused as exc:
+        print(f"tokenblame: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="tokenblame")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--tz", type=str, default=None, help="IANA timezone override (default: OS local timezone)")
@@ -1516,7 +1533,8 @@ def main(argv=None) -> int:
     b.add_argument("--wb-root", type=Path, default=None, help=argparse.SUPPRESS)
     b.add_argument("--workspace-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
-    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
+    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json. "
+                   "A plain model name of your own (without a slash) stays in them as it is written")
     b.add_argument("--review-metadata", type=Path, metavar="JSON",
                    help='Local array of {"oid": full SHA, "pr" or "item": id, "rounds_to_merge": final count}')
     b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")

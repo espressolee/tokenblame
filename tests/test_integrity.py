@@ -35,6 +35,20 @@ from tokenblame.schema import SessionRecord, TokenBuckets
 
 PKG = Path(__file__).resolve().parent.parent / "tokenblame"
 
+#: What every git child gets, whatever the repository, the user or the environment says (keys are case-insensitive).
+PINS = {"log.showsignature": "false", "core.fsmonitor": "", "diff.submodule": "short", "fetch.bundleuri": ""}
+FENCE = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def assert_git_call_is_closed(tc: unittest.TestCase, cmd: list, env, extra: dict | None = None) -> None:
+    """The pins are in force (once each: a later `-c` with the same key would win) and no other GIT_* is there."""
+    tc.assertIn("--no-optional-locks", cmd, cmd)
+    settings = [cmd[i + 1].partition("=") for i in range(len(cmd) - 1) if cmd[i] == "-c"]
+    given = [(k.lower(), v) for k, _, v in settings if k.lower() in PINS]
+    tc.assertEqual(sorted(given), sorted(PINS.items()), cmd)
+    tc.assertIsNotNone(env, cmd)
+    tc.assertEqual({k: v for k, v in env.items() if k.startswith("GIT_")}, {**FENCE, **(extra or {})}, cmd)
+
 
 def _symlink_or_skip(tc: unittest.TestCase, target: Path, link: Path, is_dir: bool = False) -> None:
     """os.symlink, or skip the test where the OS refuses (Windows without the symlink privilege)."""
@@ -294,9 +308,7 @@ class TestRecorderRepairs(unittest.TestCase):
                 _fetch_repo_commits_cached(str(repo), "Projects", "demo", None)
         self.assertTrue(seen)
         for cmd, env in seen:
-            self.assertIn("--no-optional-locks", cmd, cmd)
-            self.assertIsNotNone(env, cmd)
-            self.assertFalse([k for k in env if k.startswith("GIT_")], cmd)
+            assert_git_call_is_closed(self, cmd, env)
 
     @unittest.skipIf(os.name == "nt", POSIX_MODES)
     def test_existing_parent_directory_is_tightened_to_0700(self):

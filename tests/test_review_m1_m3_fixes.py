@@ -92,8 +92,8 @@ class ReviewFixes(unittest.TestCase):
 
     def test_readme_311_and_clean_apache_license(self):
         readme = (ROOT / "README.md").read_text(encoding="utf8")
-        self.assertIn("v3.1.1", readme.splitlines()[0])
-        self.assertIn("**`TokenBlame` (`v3.1.1`)**", readme)
+        self.assertIn("v3.1.2", readme.splitlines()[0])
+        self.assertIn("**`TokenBlame` (`v3.1.2`)**", readme)
         self.assertNotIn("v2.6.0", readme)
         terms = (ROOT / "LICENSE").read_bytes()
         self.assertNotRegex(terms.decode("utf8"), SHIPPED_BANNED)

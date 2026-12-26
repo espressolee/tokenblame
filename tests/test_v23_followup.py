@@ -110,13 +110,13 @@ class TestLeaderboardHonestNull(unittest.TestCase):
 class TestVersionMatchesParser(unittest.TestCase):
     def test_package_version_is_the_parser_revision(self):
         self.assertEqual(PARSER_REVISION, "v3.1")
-        self.assertEqual(tokenblame.__version__, "3.1.1")
+        self.assertEqual(tokenblame.__version__, "3.1.2")
         py = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "3.1.1"', py)
+        self.assertIn('version = "3.1.2"', py)
 
     def test_html_title_names_the_parser_version(self):
         ir = _ir([_repo_session("s-x", "claude-opus-5-5", 2_000)])
-        self.assertIn("<title>TokenBlame v3.1.1 ", render_observatory_html(ir))
+        self.assertIn("<title>TokenBlame v3.1.2 ", render_observatory_html(ir))
 
 
 # --------------------------------------------------------------------------- claim 3

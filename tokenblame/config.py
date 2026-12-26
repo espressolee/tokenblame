@@ -314,16 +314,17 @@ def discover_author_emails(repo_root: Optional[str]) -> list[str]:
     With no repo (doctor) the config is read outside any repository. Invalid entries are dropped; lower-cased,
     order kept, de-duplicated."""
     import subprocess
+    from tokenblame.gitenv import clean_git_env, run_git
 
     raw: list[str] = []
     cmd = ["git", "--no-optional-locks"] + (["-C", str(repo_root)] if repo_root else []) + ["config", "--get-all", "user.email"]
     # Review r1 M1: the same isolation as commit enumeration (`gitenv.clean_git_env`): no inherited GIT_* variable
     # (GIT_DIR, GIT_CONFIG_GLOBAL / _COUNT / _PARAMETERS, ...) may point the lookup at another repository or
     # inject an identity. GIT_AUTHOR_EMAIL is read below on purpose, from our own environment.
-    child_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    child_env = clean_git_env()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False, env=child_env,
-                              cwd=None if repo_root else str(Path.home()))
+        proc = run_git(cmd, capture_output=True, text=True, timeout=5, check=False, env=child_env,
+                       cwd=None if repo_root else str(Path.home()))
         if proc.returncode == 0:
             raw.extend(proc.stdout.splitlines())
     except (OSError, subprocess.SubprocessError):

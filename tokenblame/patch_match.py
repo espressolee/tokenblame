@@ -20,7 +20,7 @@ import stat
 import subprocess
 from typing import Iterable, Mapping
 
-from tokenblame.gitenv import clean_git_env, pin_diff_config
+from tokenblame.gitenv import clean_git_env, run_git
 
 
 def _hex(value, *, patch=False):
@@ -35,15 +35,12 @@ def compute_commit_patch_id(repo_dir, oid) -> str | None:
     oid = _hex(oid)
     if not oid or not repo_dir:
         return None
-    git = pin_diff_config(["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
-                           "-C", os.fspath(repo_dir)])
+    git = ["git", "--no-optional-locks", "-C", os.fspath(repo_dir)]
     env = clean_git_env()
-    env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_NO_LAZY_FETCH="1",
-               GIT_TERMINAL_PROMPT="0")
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
 
     def read(*args, data=b""):
-        return subprocess.run([*git, *args], input=data, capture_output=True,
-                              check=True, timeout=5, env=env).stdout
+        return run_git([*git, *args], input=data, capture_output=True, check=True, timeout=5, env=env).stdout
 
     try:
         # Inspect real parent headers even at shallow boundaries. Neither
