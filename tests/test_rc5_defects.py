@@ -6,7 +6,7 @@ D-A  author filter when TOKENBLAME_AUTHOR_ALLOW is unset: tri-state (opt-out / e
 D-B  hub cwd inference for repos OUTSIDE the session cwd (fail closed on a tie or a split below the threshold).
 D-C  SHA_META reads the session start from `first_request_ts` (fallback `timestamp`).
 D-D  LICENSE keeps the Apache-2.0 terms verbatim without the unfilled appendix placeholder; NOTICE names the
-     copyright holder; version 3.1.0.
+     copyright holder; version 3.1.1.
 
 Fixtures are synthetic (placeholder names and addresses, temp-dir git repos with an isolated git config).
 """
@@ -588,7 +588,7 @@ class DDLicenseRelease(unittest.TestCase):
 
     def test_version_rc5(self):
         from tokenblame import __version__
-        self.assertEqual(__version__, "3.1.0")
+        self.assertEqual(__version__, "3.1.1")
 
 
 # Pinned from `git show 6b93d26:LICENSE`, cut after "END OF TERMS AND CONDITIONS\n" (harness/license_terms_sha.py).

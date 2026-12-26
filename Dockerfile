@@ -1,6 +1,6 @@
 # TokenBlame for Windows: see docs/advanced.md, "Windows (Docker)". Python, Git and zstd (Codex compresses its older logs), no network at run time.
 FROM python:3.12-slim
-LABEL org.opencontainers.image.version="3.1.0"
+LABEL org.opencontainers.image.version="3.1.1"
 # The mounted repositories belong to another user, so Git needs `safe.directory` to read them.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git zstd \

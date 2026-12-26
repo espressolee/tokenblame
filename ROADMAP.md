@@ -2,7 +2,7 @@
 
 What the tool does today, what comes next, and what it will not do.
 
-## Done (3.1.0)
+## Done (3.1.1)
 
 - Counts tokens per session, model and day from the logs of Claude Code, Codex CLI, Gemini CLI, Antigravity and OpenCode.
 - Counts the advisor calls of Claude Code, and shows apart from the totals what only Claude Code's own sum holds.
@@ -12,14 +12,15 @@ What the tool does today, what comes next, and what it will not do.
 - Shows how many sampled lines are still there after 30, 60 and 90 days, and how much of the history was measured.
 - Estimates cost at API rates, with one-hour and five-minute cache writes of Claude at their own rates; a model without a known price gets no cost instead of zero.
 - Says so when a log format changed and a number may be too low.
-- Merges the numbers of several machines through a file without prompts or paths.
+- Merges the numbers of several machines through a file without prompts or paths, also those of [an agent in a CI job](https://github.com/espressolee/tokenblame/blob/main/docs/ci-ledger.md), per model and per commit.
 - Writes a second page for sharing, without paths, repository names, session ids or commit subjects.
 - Understands Windows paths in logs, for a run in a Linux container (experimental).
 
 ## Next
 
 - Check the survival numbers against small repositories where the right answer is known.
-- Try the export and import of a ledger from a CI job once, and show it as an example.
+- Try the export and import of a CI job in a real GitHub run; so far it is tested with made-up logs.
+- Windows without Docker: make every test pass there.
 - Better support where users ask for it: [open an issue](https://github.com/espressolee/tokenblame/issues).
 
 ## Not planned, and not claimed

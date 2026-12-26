@@ -84,12 +84,12 @@ class TestF1Privacy(unittest.TestCase):
         b = ledger.export_ledger_records([session(session_id=canary)])[0]["session_id"]
         self.assertEqual(a, b)
 
-    def test_ordinary_model_and_session_ids_survive_export(self):
+    def test_ordinary_models_survive_export_and_session_ids_do_not(self):
         for model in ("claude-opus-5-5", "gpt-5.1-codex", "qwen3:8b", "claude-opus-4@20250514", "gemini-2.5-pro"):
             with self.subTest(model=model):
                 self.assertEqual(ledger.export_ledger_records([session(model=model)])[0]["model"], model)
         sid = "0b8f4c1e-6a2d-4f0e-9b1a-3c5d7e9f1a2b"
-        self.assertEqual(ledger.export_ledger_records([session(session_id=sid)])[0]["session_id"], sid)
+        self.assertRegex(ledger.export_ledger_records([session(session_id=sid)])[0]["session_id"], r"\Asess-[0-9a-f]{12}\Z")
 
     def _render(self, model):
         ir = build_observatory_ir(sessions=[session(model=model)], commits=[], episodes=[],

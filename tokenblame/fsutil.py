@@ -26,11 +26,11 @@ def ensure_private_dir(path: Path) -> None:
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise OSError(f"refusing symlinked or non-directory parent: {path}")
-    if not hasattr(os, "fchmod"):
-        # Windows < 3.13: no fchmod, and a directory cannot be opened with os.open.
+    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "fchmod"):
+        # Windows: a directory cannot be opened with os.open (os.fchmod exists there since Python 3.13).
         os.chmod(str(path), 0o700)
         return
-    dfd = os.open(str(path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC)
+    dfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
     try:
         os.fchmod(dfd, 0o700)
     finally:

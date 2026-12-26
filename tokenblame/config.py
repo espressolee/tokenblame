@@ -316,7 +316,7 @@ def discover_author_emails(repo_root: Optional[str]) -> list[str]:
     import subprocess
 
     raw: list[str] = []
-    cmd = ["git"] + (["-C", str(repo_root)] if repo_root else []) + ["config", "--get-all", "user.email"]
+    cmd = ["git", "--no-optional-locks"] + (["-C", str(repo_root)] if repo_root else []) + ["config", "--get-all", "user.email"]
     # Review r1 M1: the same isolation as commit enumeration (`gitenv.clean_git_env`): no inherited GIT_* variable
     # (GIT_DIR, GIT_CONFIG_GLOBAL / _COUNT / _PARAMETERS, ...) may point the lookup at another repository or
     # inject an identity. GIT_AUTHOR_EMAIL is read below on purpose, from our own environment.

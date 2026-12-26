@@ -461,7 +461,8 @@ def _build_once(
     html_path = out_dir / "observatory.html"
     sqlite_path = out_dir / "observatory.sqlite"
     # Compact: `indent` forces json's pure-Python encoder (0.87 s vs 0.12 s on a 64 MB IR) and 1.7x the bytes.
-    ir_path.write_text(json.dumps(ir, separators=(",", ":")), encoding="utf-8")
+    # A number that is not finite is an error here, not `Infinity` in a file that other programs then refuse.
+    ir_path.write_text(json.dumps(ir, separators=(",", ":"), allow_nan=False), encoding="utf-8")
     html_path.write_text(html_out, encoding="utf-8")
     os.chmod(ir_path, 0o600)
     os.chmod(html_path, 0o600)
@@ -490,7 +491,7 @@ def _build_once(
             s_ir, view_mode="public" if view_mode == "auto" else view_mode, feed_days=feed_days)
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
-        s_ir_path.write_text(json.dumps(s_ir, separators=(",", ":")), encoding="utf-8")
+        s_ir_path.write_text(json.dumps(s_ir, separators=(",", ":"), allow_nan=False), encoding="utf-8")
         s_html_path.write_text(s_html, encoding="utf-8")
         os.chmod(s_ir_path, 0o600)
         os.chmod(s_html_path, 0o600)
@@ -1325,7 +1326,7 @@ def quota_command(
 
     if save:
         save_quota_file(out_dir / "quota_calibration.json", payload)
-    print(json.dumps(payload, indent=2) if as_json else format_quota_table(payload))
+    print(json.dumps(payload, indent=2, allow_nan=False) if as_json else format_quota_table(payload))
     return 0
 
 
@@ -1338,6 +1339,7 @@ def export_ledger_command(
     host_tag: Optional[str] = None,
     since: Optional[str] = None,
     no_refresh: bool = False,
+    with_commits: bool = False,
     as_json: bool = False,
 ) -> int:
     """Export prompt-free, path-free 4-bucket session ledger records as JSONL."""
@@ -1345,13 +1347,20 @@ def export_ledger_command(
         clean_tag = sanitize_host_tag(host_tag)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
+        elif with_commits:  # only a build links sessions to commits
+            with _no_cycle_collection():
+                _, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
             out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(out_dir, 0o700)
             rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
-        records = export_ledger_records(rows, host_tag=clean_tag, since=since)
+        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits)
         if output is not None:
-            write_ledger_jsonl(output, records)
+            try:
+                write_ledger_jsonl(output, records)
+            except OSError as exc:
+                why = "it is a symbolic link; name the file itself" if output.is_symlink() else exc
+                raise ValueError(f"cannot write {output}: {why}") from exc
             summary = {
                 "exported": len(records),
                 "output_path": str(output),
@@ -1367,10 +1376,10 @@ def export_ledger_command(
                     "exported": len(records),
                     "host_tag": clean_tag,
                     "records": records,
-                }, indent=2))
+                }, indent=2, allow_nan=False))
             else:
                 for rec in records:
-                    print(json.dumps(rec, separators=(",", ":")))
+                    print(json.dumps(rec, separators=(",", ":"), allow_nan=False))
     except ValueError as exc:
         print(f"tokenblame export-ledger: {exc}", file=sys.stderr)
         return 2
@@ -1409,7 +1418,7 @@ def bloat_command(
     except ValueError as exc:
         print(f"tokenblame bloat: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(report, indent=2) if as_json else format_bloat_table(report))
+    print(json.dumps(report, indent=2, allow_nan=False) if as_json else format_bloat_table(report))
     return 0
 
 
@@ -1640,6 +1649,8 @@ def main(argv=None) -> int:
     el.add_argument("--output", type=Path, default=None, help="Output JSONL file path (default: stdout)")
     el.add_argument("--host-tag", type=str, default=None, help="Optional safe label for this host (no filesystem paths)")
     el.add_argument("--since", type=str, default=None, help="Filter sessions since N days (e.g. '7' or '7d') or ISO-8601 timestamp")
+    el.add_argument("--with-commits", action="store_true",
+                    help="Also write the full hashes of the linked commits (a public repository can be found by them)")
     el.add_argument("--no-refresh", action="store_true", help="Read existing store instead of re-harvesting logs")
     el.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary (or JSON object when stdout)")
     el.add_argument("--gwl-dir", type=Path, default=DEFAULT_GWL_CURRENT, help=argparse.SUPPRESS)
@@ -1895,6 +1906,7 @@ def main(argv=None) -> int:
             host_tag=args.host_tag,
             since=args.since,
             no_refresh=args.no_refresh,
+            with_commits=args.with_commits,
             as_json=args.as_json,
         )
     if args.cmd == "items":

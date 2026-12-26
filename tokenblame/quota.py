@@ -568,9 +568,9 @@ def load_quota_file(path: Path) -> dict[str, Any]:
 
 def save_quota_file(path: Path, payload: dict[str, Any]) -> None:
     """Atomically/privately write quota calibration JSON with 0600 permissions."""
+    raw = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
     fd = open_private_file(Path(path), os.O_RDWR | os.O_TRUNC)
     try:
-        raw = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
         view = memoryview(raw)
         written = 0
         while written < len(raw):

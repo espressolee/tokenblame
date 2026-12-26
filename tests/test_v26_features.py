@@ -711,7 +711,7 @@ class TestSurvivingEfficiency30d(unittest.TestCase):
 
 class TestV26MetadataAndHygiene(unittest.TestCase):
     def test_version_is_pinned(self):
-        self.assertEqual(tokenblame.__version__, "3.1.0")
+        self.assertEqual(tokenblame.__version__, "3.1.1")
 
     def test_bloat_module_has_machine_header(self):
         top = "\n".join((ROOT / "tokenblame" / "bloat.py").read_text(encoding="utf-8").splitlines()[:20])

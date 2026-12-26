@@ -182,7 +182,7 @@ class TestR1cSessionIdAllowlist(_TmpCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn(canary, text, "prefix-free secret session id survives store -> export CLI")
 
-    def test_known_provider_session_id_shapes_pass_verbatim(self):
+    def test_known_provider_session_id_shapes_are_hashed_too(self):
         for sid in ("0b8f4c1e-6a2d-4f0e-9b1a-3c5d7e9f1a2b",           # claude / gemini / antigravity / codex
                     "0B8F4C1E-6A2D-4F0E-9B1A-3C5D7E9F1A2B",
                     "rollout-2026-10-01T10-00-00-0b8f4c1e-6a2d-4f0e-9b1a-3c5d7e9f1a2b",  # codex file stem
@@ -191,7 +191,8 @@ class TestR1cSessionIdAllowlist(_TmpCase):
                     "session-2026-10-01T10-00-4a1b2c3d",               # gemini file stem
                     "3f9a0c7e1b2d4e6f"):                               # bare hex id
             with self.subTest(sid=sid):
-                self.assertEqual(ledger.export_ledger_records([session(session_id=sid)])[0]["session_id"], sid)
+                self.assertRegex(ledger.export_ledger_records([session(session_id=sid)])[0]["session_id"],
+                                 r"\Asess-[0-9a-f]{12}\Z")
 
     def test_hashed_session_id_is_stable_across_reexport(self):
         first = ledger.export_ledger_records([session(session_id="free-text-id")])[0]

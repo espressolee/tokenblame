@@ -114,15 +114,18 @@ def _hash_token(prefix: str, raw: str, salt: str, length: int = 8) -> str:
 
 # A plain model id (`claude-opus-5-5`, `gemini-2.5-pro`, `qwen3:8b`, `x@2025`). Anything else, such as a local model
 # file path, a URL or a `vendor/name` id, can carry a user, host or directory name and is replaced when shared.
-_PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]*$")
+# So is anything longer than 128 characters: known ids stay below 60.
+_PLAIN_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,127}$")
 # Shapes that a plain id regex still lets through but that carry personal or secret bytes:
 # an email address, or a credential with a well-known vendor prefix (`sk-...`, `ghp_...`, a JWT, ...).
 # Prefixes match case-insensitively (`SK-...`, `Ghp_...`): over-scrubbing a model id costs a readable label only.
+# `ASIA` and a short `pypi-` match only as they are issued, so that `asia-northeast1` and `pypi-publish` stay labels.
 _EMAIL_LIKE_RE = re.compile(r"[^@\s]+@[^@\s]*\.[A-Za-z]{2,}")
 _SECRET_LIKE_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])(?:sk|pk|rk)[-_]"
     r"|gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA[0-9A-Z]{8}|AIza[0-9A-Za-z_-]{8}"
-    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\.",
+    r"|(?:^|[^A-Za-z0-9])(?:hf|npm)_[A-Za-z0-9]{8}|eyJ[A-Za-z0-9_-]{8,}\."
+    r"|whsec_|(?-i:ASIA[0-9A-Z]{8}|pypi-AgE)|pypi-[A-Za-z0-9_-]{30}",
     re.IGNORECASE,
 )
 

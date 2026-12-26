@@ -1,11 +1,41 @@
-# TokenBlame (`v3.1.0`)
+# TokenBlame (`v3.1.1`)
 
-TokenBlame reads the logs that AI coding agents leave on your computer. It shows the tokens per session, an estimated cost at API rates, the Git commits a session led to, and how many of those lines are still there 30, 60 and 90 days later.
+Your AI coding agents burnt more tokens than you expected, and you want to know which sessions did it and led to no commit.
+
+```bash
+uvx tokenblame
+```
+
+It prints the last 7 days. This is the output for made-up data:
+
+```text
+TokenBlame (last 7 days): 10 sessions, 9 commits, $0.93 estimated at API rates
+Tokens: 186,973 output | 250,627 fresh input | 3,370,429 cache read
+4 of 10 sessions have no price, or only in part, and are not fully in the cost
+
+Largest sessions without a linked commit (research and review also look like this):
+1. 2026-11-28 | demo-service | demo-ide-model | 75,365 output | no price | FAILURE_LOOP(Bash:pytest x11, err=5)
+
+Details: tokenblame open
+```
+
+| What you see | Command |
+| --- | --- |
+| The sessions with the highest use and no linked commit. Research and review look like this too. | `tokenblame` |
+| Sessions that were read once stay in the totals after their logs are deleted. | `tokenblame build`, then `tokenblame summary --days 90` |
+| A warning when a log format changed and a number may be too low. | `tokenblame build` |
+| The tokens that Claude Code counts itself but that are not in the logs, on their own line. Claude Code only. | `tokenblame build` |
+
+TokenBlame finds where AI coding agents burnt tokens, above all in long sessions that led to no commit, and lets you check its count against the one the vendor shows. It reads the logs that the agents leave on your computer. `tokenblame open` shows the full page.
+
+**Beside [`ccusage`](https://github.com/ccusage/ccusage):** use `ccusage` for daily, weekly and monthly totals; it reads many more agents. Use TokenBlame when you ask why a total is high, or why two totals differ.
+
+**How large the gap is:** measured on 2026-12-25 against Claude Code's own sum in its local logs (Anthropic; an estimate at API rates, not an invoice). In the newest 400 sessions of one machine that have such a sum (logs under 60 MB), our cost was 32 % lower before 3.1.0 and is 2.7 % lower since; the tokens are 4.5 % lower. The rest are mostly background requests that are not in the logs. Other machines will differ, and other vendors were not measured. [Details](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#claude-cost-is-a-lower-bound)
+
 - It works offline and changes neither your logs nor your repositories.
 - It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
-- Costs are estimates: a model without a known price has no cost, and the Claude figures are [a lower bound](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#claude-cost-is-a-lower-bound). In the newest 400 sessions of one machine they held 4.5 % fewer tokens and 2.7 % less cost than Claude Code counts itself, because some of its background requests are not in the logs.
-
-Run `uvx tokenblame`. It prints the last 7 days; `tokenblame open` then shows the full page.
+- Costs are estimates; a model without a known price has no cost.
+- A build of 100 made-up sessions (60 MB of logs) takes 3.5 s the first time and 0.1 s when nothing has changed (median of 5; Apple M4 Pro, macOS 27.3, Python 3.12). Repeat it from a checkout: `python bench/build_time.py`.
 
 ![TokenBlame Overview — Shareable Redacted Edition](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-overview.png)
 
@@ -23,7 +53,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v3.1.0`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v3.1.1`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
@@ -86,7 +116,7 @@ tokenblame items --days 7 --items-json items.json
 # Read the saved quota calibration from a named file (this is the path on macOS; Linux: ~/.local/share/tokenblame/):
 tokenblame build --quota-file ~/"Library/Application Support/tokenblame/quota_calibration.json"
 
-# Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines:
+# Export prompt-free, path-free 4-bucket ledger from a remote host & merge across machines (CI job: docs/ci-ledger.md):
 tokenblame export-ledger --host-tag linux-gpu --since 30 --output remote.jsonl
 tokenblame build --import-ledger remote.jsonl --shareable
 tokenblame quota --import-ledger remote.jsonl
@@ -203,8 +233,8 @@ The hook records receipts outside the repository. Transcript evidence supplies e
 ## Epistemic Integrity Guarantees
 
 - **Strict Fidelity Separation:** Unexposed IDE transcripts or legacy unbucketed SQLite threads are never blended into exact 4-bucket totals; estimated byte-volume side ledgers (`ESTIMATED_TRANSCRIPT`) are reported separately.
-- **Honest API-Equivalent Pricing:** Uses a pinned rate table (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals. A total, day, category or model row with no priced session behind it is `null` in JSON and `UNMEASURED` in text and HTML, never `$0.00`. Rates are a static per-model snapshot with no per-request date, service-tier or modality. `gemini-2.5-flash` uses the Standard *text* rates from the 2026-12-01 Google AI Studio capture and is tagged `standard_text_assumed`, not `official`; audio, Batch and Free-tier usage, and Google's 2026-12-01 automatic routing to another model, are not modelled.
-- **Transparent Causality Tiers:** Separately badges `1:1 HOOK` (receipt OID matched an existing commit and session ID), `SHA_META`, `WINDOW_HEURISTIC`, and `DAY_EPISODE` links. `DAY_EPISODE` has no commit evidence and still maps to the `VERIFIED_OUTCOME` attribution label for compatibility.
+- **Honest API-Equivalent Pricing:** Uses a pinned rate table (`input`, `cache_write`, `cache_read`, `output`), labels alias/fast-mode tiers explicitly, and leaves unpriced preview models as `unpriced` rather than fabricating USD totals. A total, day, category or model row with no priced session behind it is `null` in JSON and `UNMEASURED` in text and HTML (`Unpriced` in the model table), never `$0.00`. Rates are a static per-model snapshot with no per-request date, service-tier or modality. `gemini-2.5-flash` uses the Standard *text* rates from the 2026-12-01 Google AI Studio capture and is tagged `standard_text_assumed`, not `official`; audio, Batch and Free-tier usage, and Google's 2026-12-01 automatic routing to another model, are not modelled.
+- **Transparent Causality Tiers:** Separately badges `1:1 TRANSCRIPT` (the session's own log shows that it made the commit), `LEGACY 1:1 HOOK (opt-in)` (receipt OID matched an existing commit and session ID; only with `--legacy-receipt-fallback`), `SHA_META`, `WINDOW_HEURISTIC`, `RESULT_FILE`, and `DAY_EPISODE` links. `DAY_EPISODE` has no commit evidence and still maps to the `VERIFIED_OUTCOME` attribution label for compatibility.
 - **Survival Does Not Depend on Your Git Config:** Every read-only `git` child that feeds survival, blame or numstat runs with `diff.algorithm=myers` (git's default), `diff.indentHeuristic=true`, `diff.renames=false` and an empty blame ignore-revs list, so the same repository gives the same line counts under any user-level `.gitconfig`. The pinned algorithm is recorded in the IR as `durability.diff_algorithm`. Survival numbers cached under an earlier build are recomputed (the cache key includes the algorithm).
 
 ---
