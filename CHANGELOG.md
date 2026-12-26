@@ -2,6 +2,36 @@
 
 Older versions: [releases on GitHub](https://github.com/espressolee/tokenblame/releases).
 
+## 3.1.3 (2026-12-27)
+
+Privacy update. If you have given files of TokenBlame to others, look at them again: they could say more than we promised.
+
+**What was shown that should not have been**
+
+- **Private model names.** `shareable-ir.json`, `shareable-observatory.html` and the ledgers of `export-ledger` showed the model name from the agent's settings as it is written there. A name of your own can hold a customer, a project, a user or a computer (`gpt-5.5-acme`, `zoe@studio`). Only names with a slash were replaced, and in a ledger so that somebody could try out names until one fits.
+- **The time of each commit.** `shareable-ir.json` held the exact time of every commit and the size of its change. By that, a commit can be found in a public repository, and with it the repository.
+- **Texts from your own optional files.** `shareable-ir.json` held the status of handoffs, the `oracle` and the names of cost fields of episodes, and two notes from the quota file. The status and the `oracle` stood in the workbench view of the shareable page too.
+
+These files are made only when you ask for them. TokenBlame itself sends nothing anywhere.
+
+**What you may want to delete or make again**
+
+- Every `shareable-ir.json`, `shareable-observatory.html` and exported ledger that an older version made and that somebody else can see. They stay as they are until you delete them. Make them again with `tokenblame build --shareable` or `tokenblame export-ledger`.
+- Folders called `tokenblame-sqlite-…` in your folder for temporary files: copies of an agent's database that stay behind when the computer goes off during a build. TokenBlame now deletes those that are older than an hour.
+
+**What changes for you**
+
+- Only fields on a fixed list go into the shareable files. A model name stays only if it is made of words from public model names; any other becomes `local-model-…`, also a new public one that is not known yet. A commit has its day only. What such a file still tells is [written down](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#what-a-shared-file-still-tells).
+- In a ledger, the alias of a private model is made with a random text that stays in your data folder. A session that is in an old and in a new ledger still counts once.
+- `build --out-dir`, `export-ledger --output` and the other commands no longer change the rights of a folder that was there before. If an older version closed a shared folder to others, open it again yourself.
+- One time in a log that cannot be read no longer stops `export-ledger`. Its record keeps the tokens and gets the date 1970-01-01, and a warning says how many sessions hold one; with `--since` or `--no-refresh` it is left out.
+- `export-ledger` now says on the error output what it could not read in the logs.
+- A log in which TokenBlame recognises nothing at all is named, because its tokens are missing from the totals.
+- Text from logs can no longer send control characters to the terminal or into a page.
+- A compressed Codex log is no longer called damaged when the `zstd` program ends a moment after its output.
+
+Tokens, cost and commits of your own page do not change.
+
 ## 3.1.2 (2026-12-27)
 
 Security update. Please update, above all if you unpack or copy repositories from other people into a folder that TokenBlame looks through.

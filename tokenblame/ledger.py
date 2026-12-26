@@ -15,9 +15,9 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Optional
 
-from tokenblame.fsutil import open_private_file
+from tokenblame.fsutil import open_private_file, write_private_text
 from tokenblame.quota import parse_iso_dt
-from tokenblame.redact import is_plain_model_id, looks_sensitive_identifier
+from tokenblame.redact import is_public_model_id, looks_sensitive_identifier, public_model_name
 from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
 
 # 1.1: the session id is always a hash, and a session with several records (model, day, sub-agent) or with commit
@@ -97,14 +97,23 @@ def sanitize_host_tag(host_tag: Any) -> Optional[str]:
     return s
 
 
-def _sanitize_export_model(model: Any) -> str:
-    raw = str(model or "").strip()
-    if not raw:
-        return "unknown"
-    if is_plain_model_id(raw):
-        return raw
-    digest = hashlib.sha256(f"export-model:{raw}".encode("utf-8", errors="replace")).hexdigest()[:6]
-    return f"local-model-{digest}"
+def _sanitize_export_model(model: Any, salt: str = "") -> str:
+    return public_model_name(str(model or "").strip(), salt) or "unknown"
+
+
+def export_salt(folder: Path) -> str:
+    """A random text that is kept in the private data folder: with it nobody can try out names until one gives the alias
+    of a model in an export, and every export of this folder still has the same alias."""
+    path = Path(folder) / "export_salt"
+    try:
+        with os.fdopen(open_private_file(path), encoding="ascii") as f:
+            salt = f.read(100).strip()
+    except UnicodeDecodeError:
+        salt = ""
+    if not re.fullmatch(r"[0-9a-f]{32}", salt):
+        salt = os.urandom(16).hex()
+        write_private_text(path, salt + "\n")
+    return salt
 
 
 def _sanitize_session_id(session_id: Any) -> str:
@@ -175,6 +184,14 @@ def _time(text: str) -> dt.datetime:
     return parse_iso_dt(text, default_tz=dt.timezone.utc)
 
 
+def _is_time(text: str) -> bool:
+    """A time from 1970 on: a log can hold any text in its place, and an import refuses an earlier one."""
+    try:
+        return _time(text).timestamp() >= 0
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
 def _iso_from_epoch(ep: float) -> str:
     return dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).isoformat()
 
@@ -186,29 +203,14 @@ def _extract_timestamps(d: dict[str, Any]) -> tuple[str, str, float]:
     ended_raw = d.get("ended_at")
     started_raw = d.get("started_at")
 
-    ended_str = ended_raw if isinstance(ended_raw, str) and ended_raw.strip() else None
-    if not ended_str and isinstance(ts_raw, str) and ts_raw.strip():
-        ended_str = ts_raw.strip()
-    if not ended_str and ep > 0:
-        ended_str = _iso_from_epoch(ep)
-    if not ended_str:
-        ended_str = "1970-01-01T00:00:00+00:00"
+    def first_usable(*texts: Any) -> Optional[str]:
+        return next((t.strip() for t in texts if isinstance(t, str) and _is_time(t)), None)
 
+    ended_str = first_usable(ended_raw, ts_raw) or (_iso_from_epoch(ep) if ep > 0 else _FIRST_TIME.isoformat())
     if ep <= 0:
-        try:
-            ep = parse_iso_dt(ended_str, default_tz=dt.timezone.utc).timestamp()
-        except ValueError:
-            ep = 0.0
-
-    started_str = started_raw if isinstance(started_raw, str) and started_raw.strip() else ended_str
-    try:
-        start_ep = parse_iso_dt(started_str, default_tz=dt.timezone.utc).timestamp()
-    except ValueError:
-        start_ep = ep
-        started_str = ended_str
-    if ep > 0 and start_ep > ep:
-        started_str = ended_str
-    return started_str, ended_str, ep
+        ep = _time(ended_str).timestamp()
+    started_str = first_usable(started_raw) or ended_str
+    return (started_str if _time(started_str) <= _time(ended_str) else ended_str), ended_str, ep
 
 
 def export_ledger_records(
@@ -218,9 +220,11 @@ def export_ledger_records(
     since: Optional[str] = None,
     as_of: Optional[dt.datetime] = None,
     with_commits: bool = False,
+    salt: str = "",
 ) -> list[dict[str, Any]]:
     """Build deterministic, prompt-free, path-free 4-bucket ledger rows from MEASURED 4_bucket sessions.
 
+    The name of a model that is not public becomes an alias made with `salt` (see `export_salt`).
     `with_commits` adds the hashes of the commits that the joiner linked, with the kind of evidence."""
     clean_tag = sanitize_host_tag(host_tag)
     since_ep = parse_since_epoch(since, as_of=as_of)
@@ -246,7 +250,7 @@ def export_ledger_records(
         v_out = int(bk.get("visible_output") or 0)
         r_out = int(bk.get("reasoning_output") or 0)
         turns = int(d.get("turn_count") if d.get("turn_count") is not None else (d.get("request_count") or 0))
-        model_clean = _sanitize_export_model(d.get("model"))
+        model_clean = _sanitize_export_model(d.get("model"), salt)
         speed_tier = "fast" if d.get("speed_tier") == "fast" else "standard"
         cost_raw = d.get("api_equiv_cost_usd")
         if isinstance(cost_raw, (int, float)) and not isinstance(cost_raw, bool) and math.isfinite(cost_raw):
@@ -636,10 +640,13 @@ def imported_row_to_session_records(row: dict[str, Any]) -> list[SessionRecord]:
 
 
 def _measurement(row: dict[str, Any]) -> dict[str, Any]:
-    """Everything a row asserts about the session except which host label carried it."""
+    """Everything a row asserts about the session except which host label carried it. The name of a model that is not
+    public counts as one word: up to version 3.1.2 it was written out, and its alias differs by computer."""
     out = {k: v for k, v in row.items() if k not in ("host_tag", "_ended_epoch")}
+    if not is_public_model_id(out["model"]) or out["model"].startswith("local-model-"):
+        out["model"] = "local-model"
     if PARTS_KEY in out:
-        out[PARTS_KEY] = [_measurement(p) for p in out[PARTS_KEY]]
+        out[PARTS_KEY] = sorted((_measurement(p) for p in out[PARTS_KEY]), key=lambda p: json.dumps(p, sort_keys=True))
     return out
 
 

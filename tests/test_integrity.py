@@ -311,7 +311,7 @@ class TestRecorderRepairs(unittest.TestCase):
             assert_git_call_is_closed(self, cmd, env)
 
     @unittest.skipIf(os.name == "nt", POSIX_MODES)
-    def test_existing_parent_directory_is_tightened_to_0700(self):
+    def test_existing_parent_directory_keeps_its_rights(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             repo, oid = _repo_with_commit(root)
@@ -320,7 +320,7 @@ class TestRecorderRepairs(unittest.TestCase):
             os.chmod(parent, 0o755)
             spool = parent / "commit_provenance.jsonl"
             record_hook_invocation(_hook_payload(repo, oid), "claude", spool_path=spool)
-            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
             self.assertEqual(stat.S_IMODE(spool.stat().st_mode), 0o600)
 
 

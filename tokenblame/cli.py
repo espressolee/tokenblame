@@ -21,7 +21,9 @@ from urllib.parse import quote
 from tokenblame import __version__, guard_route, pr_roi, prescribe
 from tokenblame.calibration import stats_cache_calibration
 from tokenblame.config import board_root, env_path, wb_root as env_wb_root
-from tokenblame.fsutil import LinkRefused, claim_files, ensure_private_dir, refuse_side_links, write_private_text
+from tokenblame.fsutil import (
+    LinkRefused, PrintableStream, claim_files, ensure_private_dir, printable, refuse_side_links, write_private_text,
+)
 from tokenblame.gitenv import given_up
 from tokenblame.harvesters import IncrementalCache, harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
@@ -60,12 +62,13 @@ from tokenblame.bloat import analyze_bloat, format_bloat_table
 from tokenblame.columns import column_report, columns_headline
 from tokenblame.ledger import (
     export_ledger_records,
+    export_salt,
     merge_session_dicts_with_ledgers,
     merge_sessions_with_ledgers,
     sanitize_host_tag,
     write_ledger_jsonl,
 )
-from tokenblame.log_format import background_text, unsplit_text, warning_text
+from tokenblame.log_format import background_text, format_warnings, unsplit_text, warning_text
 from tokenblame.optin import optional_settings_lines
 from tokenblame.quota import (
     CLAUDE_WEEK_SEC,
@@ -463,7 +466,7 @@ def _build_once(
     # Compact: `indent` forces json's pure-Python encoder (0.87 s vs 0.12 s on a 64 MB IR) and 1.7x the bytes.
     # A number that is not finite is an error here, not `Infinity` in a file that other programs then refuse.
     write_private_text(ir_path, json.dumps(ir, separators=(",", ":"), allow_nan=False))
-    write_private_text(html_path, html_out)
+    write_private_text(html_path, printable(html_out))
 
     since_last_build = record_build(out_dir, ir)
     commits_for_store = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
@@ -490,7 +493,7 @@ def _build_once(
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
         write_private_text(s_ir_path, json.dumps(s_ir, separators=(",", ":"), allow_nan=False))
-        write_private_text(s_html_path, s_html)
+        write_private_text(s_html_path, printable(s_html))
         result["shareable_ir_path"] = str(s_ir_path)
         result["shareable_html_path"] = str(s_html_path)
     return result, sessions
@@ -814,7 +817,7 @@ def open_command(
 def _write_precheck_health(out_dir: Path, status: str, exit_code: int, **extra) -> None:
     """Record explicit fail-closed precheck status so crashes never masquerade as clean skips (H46)."""
     try:
-        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ensure_private_dir(out_dir)
         health_path = out_dir / "precheck_health.json"
         payload = {
             "checked_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1358,13 +1361,22 @@ def export_ledger_command(
             writing(claim_files, output.parent, output.name)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
+            built = {"totals": {}}
         elif with_commits:  # only a build links sessions to commits
             with _no_cycle_collection():
-                _, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
+                built, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
             ensure_private_dir(out_dir)
-            rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
-        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits)
+            rows, stats = harvest_all(cache_db=harvest_cache_path(out_dir))
+            built = {"harvest_stats": stats, "totals": {"format_warnings": format_warnings(rows)}}
+        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits,
+                                        salt=export_salt(out_dir))
+        for line in read_problems(built):  # not into the output, which may be the ledger itself
+            print(line, file=sys.stderr)
+        undated = sum(rec["started_at"].startswith("1970-01-01") for rec in records)
+        if undated:
+            print(f"WARNING {undated} of {len(records)} sessions hold a record without a readable time; "
+                  "in the ledger it has the date 1970-01-01", file=sys.stderr)
         if output is not None:
             writing(write_ledger_jsonl, output, records)
             summary = {
@@ -1497,11 +1509,14 @@ def _report_command(args) -> int:
 
 
 def main(argv=None) -> int:
-    try:
-        return _main(argv)
-    except LinkRefused as exc:
-        print(f"tokenblame: {exc}", file=sys.stderr)
-        return 2
+    """Run one command. Names and texts from logs are printed in many places, so what is printed is filtered here."""
+    with contextlib.redirect_stdout(PrintableStream(sys.stdout)), \
+            contextlib.redirect_stderr(PrintableStream(sys.stderr)):
+        try:
+            return _main(argv)
+        except LinkRefused as exc:
+            print(f"tokenblame: {exc}", file=sys.stderr)
+            return 2
 
 
 def _main(argv=None) -> int:
@@ -1533,8 +1548,7 @@ def _main(argv=None) -> int:
     b.add_argument("--wb-root", type=Path, default=None, help=argparse.SUPPRESS)
     b.add_argument("--workspace-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
-    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json. "
-                   "A plain model name of your own (without a slash) stays in them as it is written")
+    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
     b.add_argument("--review-metadata", type=Path, metavar="JSON",
                    help='Local array of {"oid": full SHA, "pr" or "item": id, "rounds_to_merge": final count}')
     b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")

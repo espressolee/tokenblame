@@ -1,0 +1,449 @@
+"""Nothing goes into a file for others that the user was not told about: the shareable page, its JSON and the ledger."""
+from __future__ import annotations
+
+import ast
+import base64
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT), str(ROOT / "tests")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import planted_home  # noqa: E402
+from planted_home import T0, World, forms, iso, jsonl, ms, search, table, tb  # noqa: E402
+from tokenblame import harvesters, joiner, ledger, log_format, quota, redact  # noqa: E402
+
+POSIX = "folder rights and the made-up home are those of macOS and Linux"
+# Fields of the private report that stay on this computer. A new field belongs here or into the lists of redact.py.
+STAYS_HOME = frozenset("""
+    epoch_sec committer_epoch clock_ts diff_bytes git_trailer_model survival_snapshot repo_roots result_candidates
+    claude_background files_scanned antigravity_copy_conflict_ids codex_sqlite_error old_caches_unread""".split())
+
+
+def _decided(value, name="", path=""):
+    """Every field of a report that neither redact.py nor STAYS_HOME knows, with its place."""
+    if isinstance(value, list):
+        for v in value:
+            yield from _decided(v, name, path)
+    elif isinstance(value, dict) and name not in ("forensics", "d3_burden"):  # rebuilt from six fields; names from a file
+        for key, v in value.items():
+            if name in redact._MAPS:
+                yield from _decided(v, "", f"{path}.*")
+            elif key in redact._BOXES or key in redact._MAPS or key in redact._FIELDS:
+                yield from _decided(v, key, f"{path}.{key}")
+            elif key not in STAYS_HOME:
+                yield f"{path}.{key}"
+
+
+def _with_new_fields(value, name=""):
+    """The report with a new text, number, list and object in every object of it."""
+    if isinstance(value, list):
+        return [_with_new_fields(v, name) for v in value]
+    if not isinstance(value, dict):
+        return value
+    more = {k: _with_new_fields(v, k) for k, v in value.items()}
+    return more if name in (*redact._MAPS, "tool_counts") else {**more,
+            "zq_text": "ZQNEW", "zq_number": 987654321, "zq_list": ["ZQNEW"], "zq_object": {"ZQNEW": {"model": "ZQNEW"}}}
+
+
+@unittest.skipIf(os.name == "nt", POSIX)
+class PlantedWords(unittest.TestCase):
+    """Five agents, episodes, hand-offs, a quota file, an imported ledger: a word in every text field, one build."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = Path(tempfile.mkdtemp(prefix="tb-planted-")).resolve()
+        cls.addClassCleanup(shutil.rmtree, folder, ignore_errors=True)
+        cls.w = w = World(folder / "home").all_agents()
+        args, env = w.settings()
+        data = w.home / "tb-data"
+        cls.shared = {}
+
+        def run(*argv):
+            r = tb(w.home, *argv, **env)
+            if r.returncode:
+                raise AssertionError(r.stderr.decode("utf-8", "replace")[-2000:])
+            return r.stdout
+        for view in ("public", "workbench"):
+            run("build", "--shareable", "--view", view, "--full-feed", *args)
+            for name in ("shareable-ir.json", "shareable-observatory.html"):
+                cls.shared[f"{view}: {name}"] = (data / name).read_bytes()
+        cls.private = json.loads((data / "observatory-ir.json").read_text(encoding="utf-8"))
+        cls.private_bytes = b"".join((data / n).read_bytes() for n in ("observatory-ir.json", "observatory.html"))
+        cls.shared["ledger of the store"] = run("export-ledger", "--no-refresh")
+        cls.shared["ledger"] = run("export-ledger", "--with-commits")
+        cls.rows = list(w.P.rows.values())
+
+    def test_no_planted_word_in_a_file_for_others(self):
+        for name, data in self.shared.items():
+            # What an imported ledger says about itself was given away by its owner.
+            rows = [r for r in self.rows if "store" not in name or r[1:3] not in (
+                ["imported ledger", "provider"], ["imported ledger", "host tag"])]
+            found = [(m, agent, field, form) for m, agent, field, form, _ in search(data, rows)
+                     if "ledger" not in name or not form.startswith("program's ledger session hash")]
+            with self.subTest(name):
+                self.assertEqual(found, [])
+
+    def test_the_search_finds_what_is_there(self):
+        self.assertGreater(len(self.rows), 140)
+        seen = [r for r in self.rows if r[0].encode() in self.private_bytes]
+        self.assertGreater(len(seen), 40)  # the words did reach the private report
+        agents = {s["provider"] for f in self.private["feed"] for s in f["session_list"]}
+        self.assertGreaterEqual(agents, {"claude", "codex", "opencode", "gemini_cli", "antigravity"})
+        value, rows = "/home/zoe/x/ZQMARK900", [["ZQMARK900", "by hand", "by hand", "/home/zoe/x/ZQMARK900"]]
+        for name, data in self.shared.items():
+            self.assertFalse(search(data, rows), name)
+        half = len(data) // 2
+        for form, (needle, _) in forms("ZQMARK900", value).items():
+            self.assertTrue(search(data[:half] + needle + data[half:], rows), form)
+        self.assertTrue(all(search(base64.b64encode(b"x" * n + b"ZQMARK900yz"), rows) for n in range(6)))
+
+    def test_every_field_of_the_report_is_decided(self):
+        self.assertEqual(sorted(set(_decided(self.private))), [], "add it to redact.py with its type, or to STAYS_HOME")
+        self.assertEqual(list(_decided({"totals": {"new_field": 1}})), [".totals.new_field"])
+
+    def test_a_new_field_stays_home(self):
+        out = json.dumps(redact.build_shareable_ir(_with_new_fields(self.private), salt="s"))
+        self.assertEqual(json.loads(out), redact.build_shareable_ir(self.private, salt="s"))
+        self.assertNotIn("ZQNEW", out)
+
+    def test_a_commit_has_its_day_and_no_time(self):
+        times = set()
+        for repo in (self.w.repo_a, self.w.repo_b):
+            log = planted_home.git(repo, "log", "--format=%ct", home=self.w.home)
+            times.update(dt.datetime.fromtimestamp(int(t), dt.timezone.utc) for t in log.split())
+        self.assertEqual(len(times), 4)
+        zone = dt.timezone(dt.timedelta(hours=5, minutes=45))
+        for name, data in self.shared.items():
+            for t in times:
+                for text in (str(int(t.timestamp())), t.strftime("T%H:%M:%S"), t.astimezone(zone).strftime("T%H:%M:%S")):
+                    self.assertFalse(text.encode() in data, f"{name}: {text}")
+        commits = [c for f in json.loads(self.shared["workbench: shareable-ir.json"])["feed"] for c in f["commit_list"]]
+        private = [c for f in self.private["feed"] for c in f["commit_list"]]
+        self.assertEqual([c["day"] for c in commits], [c["day"] for c in private])  # the order of the list says the rest
+        linked = {o for f in json.loads(self.shared["workbench: shareable-ir.json"])["feed"] for s in f["session_list"]
+                  for o in s["linked_oids"]}
+        self.assertTrue(linked & {c["short_oid"] for c in commits})
+
+    def test_the_numbers_are_those_of_the_private_report(self):
+        shown = json.loads(self.shared["workbench: shareable-ir.json"])
+        for key in ("measured_buckets", "api_equiv_cost_usd", "commits", "episodes", "handoffs", "durability"):
+            self.assertEqual(shown["totals"][key], self.private["totals"][key], key)
+        self.assertEqual(shown["heatmap"], self.private["heatmap"])
+
+
+class ListedFields(unittest.TestCase):
+    def shown(self, **ir):
+        return redact.build_shareable_ir(ir, salt="s")
+
+    def test_a_text_that_somebody_typed_becomes_other(self):
+        ep = {"episode_id": "e", "day": "2026-12-01", "created_at": "2026-12-01T10:00:00Z", "line": "x", "kind": "episode",
+              "oracle": "acme says yes", "oracle_scope": "test", "d3_burden": {"d3_blocked_hours": 2, "d3_acme": 1}}
+        out = self.shown(burden_episodes=[ep, {**ep, "oracle": "none", "day": "acme", "created_at": "acme", "kind": "acme"}],
+                         quota={"rate_origin": {"saved_rate_source": "acme", "calibration_window": "acme"}, "plan": "acme"})
+        one, two = out["burden_episodes"]
+        self.assertEqual((one["oracle"], one["oracle_scope"], one["d3_burden"]), ("other", "test", {"d3_blocked_hours": 2}))
+        self.assertEqual((two["oracle"], two["day"], two["created_at"], two["kind"]), ("none", "unknown", None, "other"))
+        self.assertNotIn("acme", json.dumps(out))
+
+    def test_own_sentences_stay_and_others_do_not(self):
+        some = {"env_patterns": 0, "auto_identities": 1, "bot_patterns": 0, "unverified_baseline": 12, "enumeration_failed": 3}
+        warnings = [joiner.author_filter_summary(found, **some)["warning"]
+                    for found in ({"git_config_auto": 5, "unconfigured": 21}, {"unconfigured": 345})]
+        with mock.patch.dict(os.environ, TOKENBLAME_AUTHOR_ALLOW="none"):
+            warnings.append(joiner.author_filter_summary({}, **some)["warning"])
+        source = Path(joiner.__file__).read_text(encoding="utf-8")
+        silent = re.search(r'f"(UNVERIFIED: Git does not answer in )\{silent\}(.*?)"\n\s+"(.*?)"', source)
+        warnings += [quota.ESTIMATE_NOTE, quota.STALE_RATE, silent[1] + "7" + silent[2] + silent[3]]
+        for text in warnings:
+            self.assertEqual(self.shown(totals={"author_filter": {"warning": text}})["totals"]["author_filter"]["warning"], text)
+            self.assertIsNone(self.shown(totals={"author_filter": {"warning": text + " Acme"}})["totals"]["author_filter"]["warning"])
+        reason = "7 consecutive {} failures within 16 turns"
+        for tool, public in (("Bash:pytest", "Bash:pytest"), ("acme_deploy", "custom"), ("mcp__acme", "mcp")):
+            row = self.shown(loop_inflation={"retry_loop": {"top": [{"label": tool, "reason": reason.format(tool)}]}})
+            self.assertEqual(row["loop_inflation"]["retry_loop"]["top"], [{"label": public, "reason": reason.format(public)}])
+
+    def test_every_field_name_that_a_reader_can_warn_about_is_listed(self):
+        # The names stand in the calls of `token_problems` and in pairs such as ("usage", log_format.MISSING).
+        used = {*harvesters._CLAUDE_FIELDS, log_format.LOG_FILE}
+        for node in ast.walk(ast.parse(Path(harvesters.__file__).read_text(encoding="utf-8"))):
+            pair = (isinstance(node, ast.Tuple) and len(node.elts) == 2 and isinstance(node.elts[1], ast.Attribute)
+                    and getattr(node.elts[1].value, "id", "") == "log_format")
+            if pair or isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "token_problems":
+                texts = [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+                used.update(part for text in texts for part in text.split(".") if part)
+        self.assertGreater(len(used), 12)
+        self.assertLessEqual(used, redact._LOG_FIELDS)
+        warn = {"agent": "opencode", "version": "1.2", "records": 1, "sessions_not_measured": 1}
+        out = self.shown(totals={"format_warnings": [
+            {**warn, "field": "cache.read", "problem": log_format.MISSING},
+            {**warn, "field": "acme", "problem": log_format.NOT_A_NUMBER},
+            {**warn, "field": "message", "problem": log_format.UNKNOWN_TYPE, "version": "1.acme"}]})["totals"]["format_warnings"]
+        self.assertEqual([(w["field"], w["version"]) for w in out],
+                         [("cache.read", "1.2"), (log_format.HIDDEN, "1.2"), (log_format.HIDDEN, None)])
+
+
+def _mode(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+@unittest.skipIf(os.name == "nt", POSIX)
+class FoldersAndCopies(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp(prefix="tb-rights-")).resolve()
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        jsonl(self.home / ".claude/projects/p/s.jsonl", [self.request("s1", iso(T0))])
+
+    @staticmethod
+    def request(sid, when, model="claude-opus-5-5"):
+        return {"type": "assistant", "sessionId": sid, "cwd": "/w", "timestamp": when, "requestId": f"r{sid}", "message": {
+            "id": f"m{sid}", "role": "assistant", "model": model, "content": [], "usage": {"input_tokens": 5, "output_tokens": 7}}}
+
+    def run_tb(self, *argv):
+        r = tb(self.home, *argv)
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        return r.stdout.decode(), r.stderr.decode()
+
+    def test_a_folder_that_was_there_keeps_its_rights(self):
+        for mode in (0o755, 0o775, 0o750):
+            for argv in (("export-ledger", "--output", "{}/l.jsonl"), ("build", "--out-dir", "{}")):
+                folder = self.home / f"shared-{mode:o}-{argv[0]}"
+                folder.mkdir()
+                folder.chmod(mode)
+                self.run_tb(*(a.format(folder) for a in argv))
+                with self.subTest(argv[0], mode=oct(mode)):
+                    self.assertEqual(oct(_mode(folder)), oct(mode))
+                files = [p for p in folder.iterdir() if p.is_file()]
+                self.assertTrue(files)
+                self.assertEqual({_mode(p) for p in files}, {0o600})
+
+    def test_a_folder_that_the_program_makes_is_private(self):
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        self.run_tb("export-ledger", "--output", str(self.home / "a/b/l.jsonl"))
+        self.run_tb("build", "--out-dir", str(self.home / "c/d"))
+        for name in ("a", "a/b", "c", "c/d", "tb-data"):
+            self.assertEqual(oct(_mode(self.home / name)), oct(0o700), name)
+
+    def test_the_copy_of_a_database_is_private_and_a_left_one_goes(self):
+        db = self.home / "agent.db"
+        table(db, "t", [{"a": 1}])
+        db.chmod(0o644)
+        temp = self.home / "tmpdir"
+        code = ("import os, sys, tempfile; from pathlib import Path; from tokenblame import harvesters\n"
+                "os.umask(0)\n"
+                "with harvesters._sqlite_snapshot(Path(sys.argv[1])): os._exit(9)")  # as when the computer goes off
+        env = planted_home.env_for(self.home)
+        self.assertEqual(subprocess.run([sys.executable, "-B", "-c", code, str(db)], env=env).returncode, 9)
+        (left,) = temp.glob("tokenblame-sqlite-*")
+        with self.subTest("rights of the copy"):
+            self.assertEqual({p.name: oct(_mode(p)) for p in left.iterdir()}, {"agent.db": oct(0o600)})
+        other, link = temp / "somebody-else", temp / "tokenblame-sqlite-link"
+        other.mkdir()
+        (other / "keep").write_text("x", encoding="utf-8")
+        link.symlink_to(other)
+        young = temp / "tokenblame-sqlite-young"
+        young.mkdir()
+        self.run_tb("build")
+        self.assertTrue(left.exists())  # another build may be at work with it
+        hour_ago = planted_home.NOW.timestamp() - 3700
+        for p in (left, other):
+            os.utime(p, (hour_ago, hour_ago))
+        self.run_tb("build")
+        self.assertEqual((left.exists(), young.exists(), link.is_symlink(), (other / "keep").exists()), (False, True, True, True))
+
+    def test_a_time_that_cannot_be_read_stops_no_export_and_its_text_stays_home(self):
+        jsonl(self.home / ".claude/projects/p/bad.jsonl", [self.request("s2", "ZQ next tuesday")])
+        self.run_tb("build", "--shareable")
+        for name in ("shareable-ir.json", "shareable-observatory.html"):
+            with self.subTest(name):
+                self.assertFalse("ZQ next" in (self.home / "tb-data" / name).read_text(encoding="utf-8"))
+        for more, rows in ((), 2), (("--with-commits",), 2), (("--no-refresh",), 1), (("--since", "2020-01-01"), 1):
+            # a report has no row without a day, and what has no date is not after any
+            with self.subTest("export-ledger", more=more):
+                out, err = self.run_tb("export-ledger", *more)
+                self.assertEqual([json.loads(line)["visible_output"] for line in out.splitlines()], [7] * rows)
+                self.assertNotIn("ZQ", out + err)
+                self.assertEqual("WARNING 1 of 2 sessions hold a record without a readable time" in err, rows == 2)
+
+    def test_an_export_names_what_it_could_not_read(self):
+        row = self.request("s2", iso(T0))
+        jsonl(self.home / ".claude/projects/p/bad.jsonl", [{**row, "message": {**row["message"], "usage": {"input_tokens": 5}}}])
+        for more in ((), ("--with-commits",), ("--json",)):
+            out, err = self.run_tb("export-ledger", *more)
+            self.assertIn("WARNING", err, more)
+            self.assertIn("output_tokens", err, more)
+            self.assertNotIn("WARNING", out, more)
+
+
+@unittest.skipIf(os.name == "nt", POSIX)
+class TerminalAndUnknownLogs(unittest.TestCase):
+    CONTROL = "[\0-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e]"
+    NEW = {"schema": "v9", "kind": "turn", "u": {"in": 900, "out": 77}}  # a row as no agent writes it today
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="tb-other-")).resolve()
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def test_no_command_prints_a_control_character(self):
+        w = World(self.folder / "home", "\x1b[31mRED\x07\x9b31m\u202e").all_agents()
+        args, env = w.settings()
+        h, bad = w.home, w.home / "bad.jsonl"
+        jsonl(bad, [{**json.loads((h / "remote.jsonl").read_text(encoding="utf-8")), "started_at": "\x1b]0;x\x07"}])
+        sess, ago = "sess_" + "a" * 20, [iso(planted_home.NOW - dt.timedelta(hours=n)) for n in (3, 2)]
+        jsonl(h / ".claude/projects/items/w1.jsonl", [  # `items` prints a title only beside a session that worked on it
+            {"type": "user", "sessionId": "w1", "timestamp": ago[0], "message": {"role": "user", "content": (
+                f"You are working inside Orca. You are a dispatched worker.\nYour Orca session ID is: {sess}\n\n"
+                f"orca send --from {sess} --to x --task-id task_abc --dispatch-id ctx_abc\n")}},
+            {"type": "assistant", "sessionId": "w1", "timestamp": ago[1], "requestId": "r", "message": {
+                "id": "m", "role": "assistant", "model": "claude-opus-5", "content": [], "usage": {"input_tokens": 50, "output_tokens": 70}}}])
+        (h / "items.json").write_text(json.dumps({"items": [
+            {"number": 5, "title": "\r" + w.P("item", "title"), "status": "open",
+             "links": [{"kind": "dispatch", "ref": "ctx_abc", "latest": "ctx_abc"}]}]}), encoding="utf-8")
+        commands = [["build", *args], [], ["build"], ["build", "--json"], ["build", "--import-ledger", str(bad)], ["summary"],
+                    ["summary", "--json"], ["items", "--items-json", str(h / "items.json")], ["bloat", "--no-refresh"], ["doctor"],
+                    ["doctor", "--json"], ["observations"], ["quota", "--quota-file", str(h / "quota.json"), "--no-refresh"],
+                    ["prescribe"], ["roi", "--include-heuristics"], ["open", "--dry-run"], ["export-ledger"],
+                    ["export-ledger", "--no-refresh"], ["attribution-v3", "--out-dir", str(h / "v3")],
+                    *(["precheck-burn", "--format", form, "--defer-ack", "--no-refresh", "--days", "9", "--min-output", "10"]
+                      for form in ("json", "ko"))]
+        seen = set()  # the commands that had a planted text on the screen
+        for argv in commands:
+            r = tb(h, *argv, **env)
+            text = (r.stdout + r.stderr).decode("utf-8")
+            name = " ".join(argv[:3])
+            with self.subTest(name, code=r.returncode):
+                self.assertFalse(re.findall(self.CONTROL, text))
+                self.assertNotIn("Traceback", text)
+                self.assertNotIn("usage: ", text)  # the command did run
+            if "ZQMARK" in text:
+                seen.add(name)
+        self.assertGreaterEqual(seen, {"", "summary", f"items --items-json {h / 'items.json'}", "bloat --no-refresh",
+                                       f"quota --quota-file {h / 'quota.json'}", "precheck-burn --format json", "precheck-burn --format ko"})
+
+    def logs(self, h, rows, message):
+        """One log of each agent with these `rows`; in OpenCode's store one message with the content `message`."""
+        jsonl(h / ".claude/projects/p/s.jsonl", rows["claude"])
+        jsonl(h / ".codex/sessions/2026/12/24/rollout-2026-12-24T06-07-13-aa.jsonl", rows["codex"])
+        jsonl(h / ".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl", rows["antigravity"])
+        chat = h / ".gemini/tmp/p/chats/session-1.json"
+        planted_home.mkdir(chat.parent)
+        chat.write_text(json.dumps(rows["gemini_cli"]), encoding="utf-8")
+        db, at = h / ".local/share/opencode/opencode.db", ms(T0)
+        table(db, "session_v2", [{"id": "s", "directory": str(h / "work"), "parent_id": None, "version": "1", "time_created": at,
+                                  "project_id": "p"}])
+        table(db, "session_message", [{"id": "m", "session_id": "s", "type": message.get("role", "turn"), "seq": 1,
+                                       "time_created": at, "data": json.dumps(message)}])
+        table(db, "session_part", [{"id": "p", "message_id": "m", "session_id": "s", "type": "text", "ordinal": 1,
+                                    "time_created": at, "data": json.dumps({"type": "text"})}])
+
+    def test_a_log_in_which_nothing_is_recognised_is_named(self):
+        h, lines = self.folder / "new", ("claude", "codex", "antigravity")
+        self.logs(h, {**dict.fromkeys(lines, [self.NEW] * 3), "gemini_cli": {"v9": [self.NEW]}}, self.NEW)
+        jsonl(h / ".codex/sessions/2026/12/24/rollout-2026-12-24T06-07-14-bb.jsonl", [self.NEW])
+        for _ in range(2):  # also when the empty result comes from the cache
+            r = tb(h, "build", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr.decode())
+            found = {w["agent"]: w["records"] for w in json.loads(r.stdout)["totals"].get("format_warnings", [])
+                     if w["problem"] == "nothing recognised"}
+            self.assertEqual(found, {**dict.fromkeys((*lines, "gemini_cli", "opencode"), 1), "codex": 2})
+        self.assertIn("codex (version unknown): 2 log files with no record of a kind that this version knows",
+                      tb(h, "build").stdout.decode("utf-8"))
+
+    def test_a_session_that_was_just_opened_is_ordinary(self):
+        h, at = self.folder / "quiet", iso(T0)
+        self.logs(h, {
+            "claude": [{"type": "user", "sessionId": "s", "timestamp": at, "message": {"role": "user", "content": "hi"}}],
+            "codex": [{"timestamp": at, "type": "session_meta", "payload": {"id": "a", "cwd": str(h / "work")}}],
+            "antigravity": [{"step_index": 0, "type": "USER_INPUT", "created_at": at, "content": "x"}],
+            "gemini_cli": {"sessionId": "a", "startTime": at, "messages": []},
+        }, {"role": "user"})
+        for _ in range(2):
+            r = tb(h, "build", "--json")
+            self.assertEqual(r.returncode, 0, r.stderr.decode())
+            self.assertFalse(json.loads(r.stdout)["totals"].get("format_warnings"))
+
+
+class ModelNames(unittest.TestCase):
+    PUBLIC = ("claude-opus-5-5", "claude-opus-4@20250514", "gpt-5.5", "o3", "o4-mini", "gemini-2.5-pro", "qwen3:8b", "us.anthropic.claude-opus-4-5-v1:0",
+              "codex-unknown", "local-model-0a1b2c")
+    PRIVATE = ("zoe@studio", "root@10.1.2.3", "10.1.2.3:8000", "llama.local:8080", "llama:11434", "/Users/zoe/m.gguf", "acme-gpt-5",
+               "https://acme.example/v1", "ft:acme-base:acme::x1", "ft:/acme/m:acme::x1", "qwen@acme")
+
+    def test_public_names_stay_and_others_become_an_alias(self):
+        for name in (*self.PUBLIC, *redact.MODEL_RATE_CARD_PER_1M):
+            self.assertEqual(redact.public_model_name(name, "s"), name)
+        for name in self.PRIVATE:
+            alias = redact.public_model_name(name, "s")
+            self.assertRegex(alias, r"^local-model-[0-9a-f]{6}$", name)
+            self.assertEqual(redact.public_model_name(alias, "other"), alias)
+            self.assertNotEqual(redact.public_model_name(name, "other"), alias)
+
+    def test_a_fine_tuned_model_keeps_its_family(self):
+        one, two = (redact.public_model_name(f"ft:gpt-5.5:acme-corp:{x}:abc", "s") for x in ("billing", "support"))
+        self.assertRegex(one, r"^fine-tuned-gpt-5\.5-[0-9a-f]{6}$")
+        self.assertNotEqual(one, two)
+        self.assertEqual(redact.public_model_name(one, "other"), one)
+
+    @staticmethod
+    def row(model, timestamp="2026-12-01T10:00:00Z", **salt):
+        record = harvesters.SessionRecord(session_id="s1", provider="opencode", model=model, status="MEASURED", bucket_fidelity="4_bucket",
+                                          day="2026-12-01", timestamp=timestamp, request_count=1,
+                                          buckets=harvesters.TokenBuckets(uncached_input=5, visible_output=7))
+        (out,) = ledger.export_ledger_records([record], **salt)
+        return out
+
+    def test_no_private_name_in_a_ledger(self):
+        for name in self.PRIVATE:
+            with self.subTest(name):
+                out = self.row(name)
+                self.assertRegex(out["model"], r"^local-model-[0-9a-f]{6}$")
+                self.assertNotIn("acme", json.dumps(out))
+
+    def test_a_time_kept_by_an_older_version_stops_no_export(self):
+        for text in ("ZQ next tuesday", "0001-01-01T00:00:00+14:00", "1961-04-12T06:07:00Z"):
+            with self.subTest(text):
+                out = self.row("gpt-5.5", timestamp=text)
+                self.assertEqual((out["started_at"], out["ended_at"]), ("1970-01-01T00:00:00+00:00",) * 2)
+                ledger.parse_ledger_row(json.dumps(out))  # and the file can be read again
+
+    def test_the_alias_in_a_ledger_needs_a_secret(self):
+        with tempfile.TemporaryDirectory() as td:
+            one, again = ledger.export_salt(Path(td)), ledger.export_salt(Path(td))
+            self.assertEqual(one, again)
+            self.assertRegex(one, r"^[0-9a-f]{32}$")
+            if os.name != "nt":
+                self.assertEqual(_mode(Path(td) / "export_salt"), 0o600)
+            (Path(td) / "export_salt").write_bytes(b"\xff not a salt")
+            self.assertRegex(ledger.export_salt(Path(td)), r"^[0-9a-f]{32}$")
+        self.assertNotEqual(self.row("acme-gpt-5", salt="a")["model"], self.row("acme-gpt-5", salt="b")["model"])
+
+    def test_an_old_and_a_new_export_of_a_session_count_once(self):
+        new, other = self.row("acme-gpt-5", salt="a"), self.row("acme-gpt-5", salt="b")
+        old = {**new, "model": "acme-gpt-5"}
+        with tempfile.TemporaryDirectory() as td:
+            paths = []
+            for i, row in enumerate((old, new, other)):
+                paths.append(Path(td) / f"{i}.jsonl")
+                paths[-1].write_text(json.dumps(row) + "\n", encoding="utf-8")
+            merged, meta = ledger.merge_sessions_with_ledgers([], paths)
+            self.assertEqual((len(merged), meta["deduplicated_rows"]), (1, 2))
+            paths[0].write_text(json.dumps({**old, "model": "gpt-5.5"}) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "disagree on model"):
+                ledger.merge_sessions_with_ledgers([], paths)
+
+
+if __name__ == "__main__":
+    unittest.main()

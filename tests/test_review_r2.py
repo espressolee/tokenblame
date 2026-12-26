@@ -537,13 +537,14 @@ class TestCacheIntegrity(unittest.TestCase):
             self.assertEqual(victim.read_bytes(), b"keep")
 
     @unittest.skipIf(os.name == "nt", POSIX_MODES)
-    def test_cache_parent_directory_is_owner_only(self):
+    def test_cache_is_owner_only_and_its_folder_keeps_its_rights(self):
         with tempfile.TemporaryDirectory() as td:
             parent = Path(td) / "obs"
             parent.mkdir(mode=0o755)
             os.chmod(parent, 0o755)
             IncrementalCache(parent / "harvest_cache.sqlite").close()
-            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o755)
+            self.assertEqual({stat.S_IMODE(p.stat().st_mode) for p in parent.iterdir()}, {0o600})
 
 
 # --------------------------------------------------------------------------- #10 / suspicions
