@@ -1,11 +1,11 @@
-"""Owner-only file helpers (refuse symlinked parents/files, hardlinks and special files), and what may be printed."""
+"""Owner-only file helpers (refuse symlinked parents/files, hardlinks and special files), and the way every log is opened."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Any, Iterable
+from typing import Any, BinaryIO, Iterable
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -44,6 +44,17 @@ class PrintableStream:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
+
+
+def open_log(path: Path) -> BinaryIO:
+    """Open a log for reading. Only a regular file is opened, also behind a link: a pipe or a device may never end."""
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError(f"not a regular file: {path}")
+    fd = os.open(path, os.O_RDONLY | _NONBLOCK | _CLOEXEC | _BINARY)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):  # replaced in between
+        os.close(fd)
+        raise OSError(f"not a regular file: {path}")
+    return os.fdopen(fd, "rb")
 
 
 def sqlite_uri(path: Path, query: str = "") -> str:

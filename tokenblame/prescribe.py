@@ -15,7 +15,8 @@ from tokenblame import bloat, columns, schema
 from tokenblame.config import is_windows_path, path_key
 
 _MAX = 2**53 - 1
-_PROVIDERS = {"claude", "codex", "opencode", "gemini_cli", "antigravity"}
+_PROVIDERS = {"claude", "codex", "opencode", "gemini_cli", "antigravity", "copilot", "kilo", "qwen",
+              "goose", "cline"}
 _BASE = "PROMPT_MCP_BASE_TAX"
 _ROTATE = "UNROTATED_SESSION_TAX"
 _TTL = "TTL_CLIFF_REWRITE_TAX"

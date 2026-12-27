@@ -49,7 +49,7 @@ docker run --rm --network none `
 
 Put your own time zone in the `TOKENBLAME_TZ` line (an IANA name, for example `America/New_York`). A container runs in UTC, so without that line a session late in the evening can land on the wrong day. You can change the zone later: the next run reads the logs again and moves every day. Only a deleted log that crossed midnight stays whole, on the day of its last request.
 
-Then open `observatory.html` in the `tokenblame` folder of your profile (`tokenblame open` cannot start a browser from the container). Leave out the line of an agent that you do not use. For other agents add a line each: `.gemini\tmp`, `.gemini\antigravity`, `.gemini\antigravity-cli` or `.local\share\opencode`, to the same place below `/home/tokenblame`. Logs and repositories are mounted read-only. The container writes the page to `/out` and its own database to the Docker volume `tokenblame`; the database makes the next run fast and keeps sessions whose logs were deleted.
+Then open `observatory.html` in the `tokenblame` folder of your profile (`tokenblame open` cannot start a browser from the container). Leave out the line of an agent that you do not use, and of a folder that you do not have: Docker stops if a folder is missing. For other agents add a line for each folder, to the same place below `/home/tokenblame`: `.gemini\tmp`, `.gemini\antigravity`, `.gemini\antigravity-cli`, `.local\share\opencode`, `.local\share\kilo`, `.copilot`, and for Qwen Code `.qwen\usage` and `.qwen\projects`. For Goose, mount the folder that holds its `sessions` folder to `/home/tokenblame/.local/share/goose`; where Goose keeps it on Windows was not checked. For Cline, mount `.cline\data\sessions` and, for the older store, the folders `tasks` and `state` of `AppData\Roaming\Code\User\globalStorage\saoudrizwan.claude-dev` to `/home/tokenblame/.config/Code/User/globalStorage/saoudrizwan.claude-dev`; this was not tried on Windows. An agent whose folder is not mounted is missing from the totals without a warning. Logs and repositories are mounted read-only. The folders of OpenCode, Kilo CLI, Copilot CLI and Goose are mounted whole, because the newest rows of a database can stand in a file beside it; they can also hold settings or a login, and the container has no network. The container writes the page to `/out` and its own database to the Docker volume `tokenblame`; the database makes the next run fast and keeps Claude Code, Codex CLI, Gemini CLI and Antigravity sessions whose logs were deleted, as long as you still mount the log folder of that agent; without its line they are missing from the totals until you mount it again. OpenCode, Copilot CLI, Kilo CLI, Qwen Code, Goose and Cline are counted only while their logs exist.
 
 | Variable | Effect | Default when unset |
 | --- | --- | --- |
@@ -65,6 +65,110 @@ Limits: Codex sessions that are only in `state_5.sqlite` are missing, because th
 - **Survival is a sample.** At most 30 repositories, 30 commits per repository and horizon, and 18 files per snapshot are measured, and the page shows how much that was. Renames are not followed, so lines in a renamed file can count as gone. The numbers have not been checked yet against repositories with a known answer.
 - **Prices are a fixed table in the program.** Old requests are priced at the rates of the installed version, not at those of their day. Rates for batch or free use and for audio are not known to it.
 - **Imported outcome records count as verified.** If you set `TOKENBLAME_WL_ROOT`, a record with the same day and repository name marks a session without a commit as `VERIFIED_OUTCOME` (`EPISODE_DAY_MATCH`).
+
+## Known limits of the newer readers
+
+The readers for GitHub Copilot CLI, Kilo CLI, Qwen Code, Goose and Cline are new, and the one for OpenCode was changed at the same time. In ordinary use no total is known to be too high. The tables list the rare cases in which a total is wrong: find what you did in the first column. "Warning" means a line in the output of `tokenblame build` and on the page.
+
+What the rules rest on: for Copilot, public sources and the real logs of one person (35 sessions); how forked and resumed sessions look is known from public sources only. For Kilo, Qwen, Goose and Cline, public sources only. Each case below was checked with made-up logs.
+
+### GitHub Copilot CLI
+
+An *old session* is one that began with a Copilot version that did not yet write every model call into the event file. Such files hold at most a sum at the end of each run (`session.shutdown`), and before version 0.0.422 no counts at all; newer ones have a `session.usage_record` line for every call (known from version 1.0.105 on). "If Copilot repeats the rows" means: if its database lists the calls of the original again under the fork. We do not know whether Copilot does that; if it does not, these cases are counted right.
+
+| What you did | Total | Warning |
+| --- | --- | --- |
+| **Forked** an old session | Too high if Copilot repeats the rows: the old calls count once more for every fork | Yes |
+| Forked a session, and the start of the fork's event file is gone (rotated away, cut or damaged) | Too high if Copilot repeats the rows | Usually, but it does not name the reason |
+| Forked a session, then **deleted or renamed** the folder of the fork | Too high if Copilot repeats the rows | No |
+| Renamed the folder of an old session, or deleted an old session that had been forked | Can be too high: its calls can count from the sum and from the database | No |
+| Forked a session that used sub-agents, then deleted the original | Can be too high; how Copilot names sub-agents there is not known | No |
+| Forked an old session, and there are no database rows | Can be too low if Copilot starts the sums of a fork at zero again; we assume that they go on | No |
+| **Resumed** an old session, and a later call did not reach the database (a crash, or a build during a call) | Too low: where the event file and the database each lack a call of the other, only the larger one counts | Yes; no if the session's folder is gone |
+| Resumed an old session whose database rows have no time (`created_at`) | Too high; today Copilot fills it | Yes |
+| Resumed an old session, and an old and a new call have exactly the same token counts | Can be too high by one call | Yes |
+| Nothing special, but two different calls have exactly the same token counts, and each is in only one of the two places | Too low by one call | No |
+| Have a **database** that lacks calls of an old session (deleted and rebuilt, or never complete) | Too low: its rows are used although the sum is larger | Yes |
+| Killed a run of an old session, or used a version before 0.0.422, and the database has no rows for it | Too low: those calls are nowhere | No |
+| Edited or damaged the start of an event file, and the database lacks those calls too | Too low | Not always |
+| Updated to a Copilot that names a token field differently, in a resumed old session, and the database lacks the call | Too low by the changed calls | No |
+
+The warning that two sources "do not agree" also appears when the total is right, for example because an old session was resumed after an update and the database holds its older calls as well, or because the two sources spell a model name differently. So it does not say that a number is wrong, only that you should look at this table.
+
+Calls that a fork copied from an old session without database rows count once, but can be shown under the fork, with its folder and branch; the original can then be missing from the list. With hundreds of old sessions and thousands of database rows of deleted sessions a build can take several seconds longer.
+
+### Kilo CLI and OpenCode
+
+| What you did | Total | Warning |
+| --- | --- | --- |
+| Imported a Kilo cloud session that is also in the local database | Too high: it counts twice, unless both copies carry the same generation id. The same holds for any copy that keeps the time of the original session | No |
+| Forked a session while an answer was still running | Too high by the steps of that answer finished so far, unless they carry a generation id | No |
+| Used another release channel of Kilo (`kilo-<channel>.db`) | Too low: only `kilo.db` is read. Set `KILO_DB` to the other file | No |
+| Have a database with both the older tables (`session`, `message`, `part`) and the newer ones (`session_v2`, `session_message`, `session_part`) | Too low if they hold different sessions: for OpenCode only the newer tables are read, for Kilo only the older ones | No |
+| Have a step without readable token counts (damaged, or an unknown version) | Too low: all requests of that session with the same model on the same day are left out | Yes |
+| Have a damaged row | Too low by that row, or by the whole session if it is the row of the session | Yes |
+
+### Qwen Code
+
+The *usage file* is the monthly file `usage/token-usage-YYYY-MM.jsonl`.
+
+| What you did | Total | Warning |
+| --- | --- | --- |
+| Branched a branch, then deleted both older chats | Too high: the calls of the first session count twice | No |
+| Nothing special, but the first call of a session is older in the chat file than in the usage file, and the two do not hold the same token counts (how often that happens in real files is not measured) | Too high by that call | No |
+| Used an OpenAI or Qwen sign-in in a session without lines in the usage file, and the provider reported reasoning tokens but no total | Too high by the reasoning tokens | No |
+| Switched usage statistics off, used a Qwen Code before 0.19 in a session that already had lines in the usage file, or deleted the newest usage file | Too low: from a session's first line on only the usage file counts, so the later calls are missing | No |
+| Updated from a Qwen Code without usage files while the clock was set back, or an older call has exactly the counts of a later one in the usage file | Too low by those older calls | No |
+| Keep the logs where TokenBlame may not read them (written by root or a container) | Too low; one closed folder can hide other projects too | Yes for a file, no for a folder |
+
+Qwen does not record cache writes on their own. With an Anthropic model they are part of the fresh input: the total is right, but the fresh input is too high and the cache writes stand at 0.
+
+### Goose
+
+The *ledger* is the table `usage_ledger`, which Goose has since its database version 15. *Older usage* is what the totals of a session hold beyond the ledger. It counts on the day on which the session began.
+
+| What you did | Total | Warning |
+| --- | --- | --- |
+| **Imported** a session of Claude Code, Codex or Pi | The imported part is left out, also where TokenBlame does not read the original (Pi, or a deleted log) | Yes |
+| Imported a session before Goose had the ledger, or one that kept the dates of the original (Goose marks an import nowhere that we know of) | Too high if no message is older than the session and the original log is still there | No |
+| Used an older Goose (up to database version 14) with the database of a newer one | Its calls are only in the totals of the session: they count on the day on which the session began. If the session has no message, they look like an import and are left out | Only if left out |
+| **Copied** a session before Goose had the ledger, and went on in the copy | Too low: its older usage looks like an import and is left out | Yes |
+| Used a provider that starts Claude Code, Codex or Gemini CLI | These sessions are left out; too low if that agent wrote no log, or if you changed to such a provider only later in the session | Yes |
+| Changed from such a provider to another one in the same session | Too high: only the last provider is recorded | No |
+| Have sessions from before Goose recorded the cache (database version 14) | Their older usage is left out, because the split into fresh and cached input is not known | Yes |
+| Began a session before Goose recorded the cache and went on after it | The total is right, but the older cached input stands as fresh input, and the cost is too high | No |
+| Changed the model in a session with older usage | The total is right; the older part has no price if the ledger shows several models, else it has the price of the last model | No |
+| Used a provider whose `total_tokens` is larger than input plus output | Too low by the difference, probably reasoning | Yes |
+| Have two databases, for example one under `Library/Application Support/Block/goose` | Too low: only the first one found is read. Set `GOOSE_PATH_ROOT` if yours has the folder `data/sessions` | No |
+
+### Cline
+
+The *newer store* holds sessions (`*.messages.json`), the *older store* tasks (`ui_messages.json`). A task that went on in the newer store counts with both parts. Cline copies the sum of the old requests onto one answer there; TokenBlame finds that sum by its four counts in `state/taskHistory.json`, or by Cline's note that an old conversation goes on, and leaves it out if the old requests are counted.
+
+| What you did | Total | Warning |
+| --- | --- | --- |
+| Used the older store with a provider that is not in the [list](https://github.com/espressolee/tokenblame#supported-agents), or have tasks from before Cline noted the provider | Too low: these requests are left out | Yes |
+| Went on with an older task in the newer store, and Cline's history no longer has its sums and the answer with the sum does not name the provider `unknown` | Too high by the old part | No |
+| Let Cline summarise a long conversation (compaction) | Too low by the call that writes the summary: Cline puts it nowhere on disk | No |
+| Restored a checkpoint after you changed the provider | The deleted requests stand in one sum, which is read by the rule of the one provider noted there: the total can be too high or too low by their cached input | No |
+| Used the provider `openai` or `litellm` in the older store | The total is right, but part of the cache writes can be ordinary fresh input | No |
+| Used `vercel-ai-gateway` in the older store with an older Cline (seen in 3.38.0) | Perhaps too high by the cache writes: they may stand in the input too | No |
+| Used `moonshot` in the older store with an older Cline (seen in 3.38.0) | The total is right, but cached input stands as fresh input, and the cost can be too high | No |
+| **Imported** a session of Claude Code, Codex or OpenCode | The imported part is left out, also where the original log is gone | No |
+| Imported a session, forked it and deleted the import | Too high by the imported part, if the original log is still there: the fork does not say that it was imported. Answers whose cached input is larger than their input are left out; Claude Code counts input without the cache, so its answers can look like that | Only for the answers left out |
+| Have a session whose manifest (`<session>.json`) is damaged, or an import without a readable time | Too low: it is left out, because it may be counted from another log | Yes |
+| Have a file that is cut, or that Cline was writing during the build | Too low until the next build that can read it | Yes |
+| Used Claude Code as the provider inside Cline | Left out; too low if Claude Code wrote no log | Yes |
+
+As long as a file of Cline cannot be read, every build reads all of its files again.
+
+### All agents
+
+- A folder of Claude Code, Codex CLI, Gemini CLI or Antigravity that may not be read is skipped without a warning too. A single log file that may not be read is named.
+- `tokenblame items` covers only Claude Code and Codex CLI. `tokenblame doctor` looks only for the log folders of Claude Code, Codex CLI, Gemini CLI and Antigravity.
+- If a build ends with `Could not determine home directory` or `Symlink loop`, check `QWEN_HOME`, `QWEN_RUNTIME_DIR`, `KILO_DB`, `COPILOT_HOME`, `GOOSE_PATH_ROOT`, `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and the variables that begin with `CLINE_`: one of them names a user or a link that does not work.
+- If one of TokenBlame's own databases is damaged, the build renames it to `<name>.damaged-1`, starts a new one and says so in every build until you move that file away. Sessions whose logs are deleted may be only in the damaged file.
+- The shareable files and `export-ledger` show a model name only if it is made of words from public model names, single letters, dates like `20250514` and numbers of up to four digits. Any other name, also a new public one or one with a longer number, appears as `local-model-` with six characters, and a fine-tuned model as, for example, `fine-tuned-gpt-4o-` with six characters. The page for yourself shows the full name.
 
 ## Claude cost is a lower bound
 
@@ -101,15 +205,19 @@ A session whose log has not changed is not looked up again; `build --full` does 
 
 ## When a log format changes
 
-If a token field that TokenBlame reads is missing or is not a whole number, the record it belongs to (session, model and day) is left out of all totals. The build goes on, and the terminal, the page and `totals.format_warnings` in the IR name the agent, its version if the log has one, the field and the number of records:
+If a token field that TokenBlame reads is missing or is not a whole number, the record it belongs to (session, model and day; for Goose and Cline only the request itself) is left out of all totals. A database of Kilo CLI, Copilot CLI or Goose without the expected tables, or any database without expected columns, is left out as a whole; an empty OpenCode database stays silent. The build goes on, and the terminal, the page and `totals.format_warnings` in the IR name the agent, its version if the log has one, the field and the number of records:
 
 ```text
-- WARNING changed log format, claude 9.9.1: token field output_tokens is missing in 1 records; 1 sessions not measured and left out of all totals
+- WARNING changed log format or empty database, claude 9.9.1: field or table output_tokens is missing in 1 records; 1 sessions not measured and left out of all totals (a whole database counts as 1). A newer TokenBlame may read it
 ```
+
+If another field has a value that it cannot have (a number as a model name, or in the five newer agents a time that is no time), or a line is damaged, only that line or row is left out. The warning names the field and how many records were left out. The last line of a log is no damaged one if its line end is missing, because the agent may still be writing it. `export-ledger` prints the same warnings on the error output and goes on with the other rows.
+
+If a log file holds something, but not one record of a kind that TokenBlame knows, the warning names the agent and the number of such files. A session that was only opened gives no warning.
 
 A record type that TokenBlame does not know but that carries token counts is named in the same way. The other requests of that session stay measured, so totals may then be too low. The shareable files leave out the name of such a type, because it is text from the log.
 
-If a log file holds something, but not one record of a kind that TokenBlame knows, the warning names the agent and the number of such files. Not every new format is noticed: a Gemini chat or an OpenCode database with a new inner structure is not. A session that was only opened gives no warning. `export-ledger` prints the same warnings on the error output and goes on with the other rows.
+Other warnings do not mean that a format changed. One counts log files that could not be read. One says that the store of OpenCode, Kilo CLI, Copilot CLI, Goose or Cline could not be read; it also appears when a folder above the store is closed to you and the agent was never installed. Others say that records were left out although they could be read, and how many tokens they hold: [Goose](#goose), [Cline](#cline). One names a file of Cline that is cut. The rest are about Copilot CLI: an event file that is missing, closed or outside its folder, and [two sources that do not agree](#github-copilot-cli).
 
 ## What a shared file still tells
 
@@ -126,7 +234,7 @@ A ledger of `export-ledger` tells the session times, the time zone, the exact to
 
 **Aliases in a ledger**
 
-- A session id is written as a hash without a secret. It has to be the same in every export, or a session that stands in two files would count twice. Whoever already knows a session id can therefore find its row. The agents use long random ids; if a log has none, the name of its file or folder takes its place, and that can be guessed.
+- A session id is written as a hash without a secret. It has to be the same in every export, or a session that stands in two files would count twice. Whoever already knows a session id can therefore find its row. Most agents use long random ids; those of Goose are a date and a number and can be guessed, and say no more than the start time beside them; if a log has none, the name of its file or folder takes its place, and that can be guessed.
 - The alias of a private model is made with a random text in your data folder (the file `export_salt`, only for you). It stays the same as long as that file does. Another computer, another `--out-dir` or a CI job that starts empty gives the same model another alias, so after a merge it can stand in several lines. The totals do not change.
 - Ledgers of older versions can still be imported. A session that is in an old and in a new export counts once, also if its private model has another name in each.
 
@@ -180,7 +288,7 @@ What does not fail safe — exact ownership can be wrong without any signal:
 - a header rewritten beyond the reworded shape (e.g. lines other than `Your …` before the session line) in a bound worker is likewise read as a quotation;
 - a reworded header for the dispatch already running changes nothing.
 
-Every request after a preamble, up to the next one, belongs to that dispatch. Files are the same set `build` reads (a Codex `.jsonl` and its `.jsonl.zst` twin count once; archives purged from disk that `build` still serves from its cache are not read). Segment tokens are exact differences of the stock parsers on file prefixes, so pricing and dedup match `build`; a Claude request whose usage is rewritten after a later preamble is withheld from every dispatch (`revised_across_boundary`), and each file's emitted rows are checked against its full parse (`reconciliation.mismatched_files`). Sub-agent transcripts inherit the root session's dispatch: exactly (`parent_link`) when the root has one dispatch, else by start time (`parent_time`, shown as heuristic and kept out of exact totals). Everything else lands in an explicit `unattributed` bucket by reason (`pre_dispatch`, `dispatch_unlinked`, `dispatch_multi_item`, `control_plane`, `no_dispatch`, `preamble_ambiguous`, `revised_across_boundary`); `totals.by_provider` splits all four totals per provider. Antigravity, Gemini CLI and OpenCode transcripts are not covered.
+Every request after a preamble, up to the next one, belongs to that dispatch. Files are the same set `build` reads (a Codex `.jsonl` and its `.jsonl.zst` twin count once; archives purged from disk that `build` still serves from its cache are not read). Segment tokens are exact differences of the stock parsers on file prefixes, so pricing and dedup match `build`; a Claude request whose usage is rewritten after a later preamble is withheld from every dispatch (`revised_across_boundary`), and each file's emitted rows are checked against its full parse (`reconciliation.mismatched_files`). Sub-agent transcripts inherit the root session's dispatch: exactly (`parent_link`) when the root has one dispatch, else by start time (`parent_time`, shown as heuristic and kept out of exact totals). Everything else lands in an explicit `unattributed` bucket by reason (`pre_dispatch`, `dispatch_unlinked`, `dispatch_multi_item`, `control_plane`, `no_dispatch`, `preamble_ambiguous`, `revised_across_boundary`); `totals.by_provider` splits all four totals per provider. Antigravity, Cline, Copilot CLI, Gemini CLI, Goose, Kilo CLI, OpenCode and Qwen Code are not covered.
 
 | Variable | Effect | Default when unset |
 | --- | --- | --- |

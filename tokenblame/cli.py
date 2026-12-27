@@ -6,6 +6,7 @@ from collections import Counter
 import contextlib
 import datetime as dt
 import gc
+import itertools
 import json
 import math
 import os
@@ -24,7 +25,8 @@ from tokenblame import __version__, guard_route, pr_roi, prescribe
 from tokenblame.calibration import stats_cache_calibration
 from tokenblame.config import board_root, env_path, wb_root as env_wb_root
 from tokenblame.fsutil import (
-    LinkRefused, PrintableStream, claim_files, ensure_private_dir, printable, refuse_side_links, write_private_text,
+    LinkRefused, PrintableStream, claim_files, ensure_private_dir, printable, refuse_side_links, sqlite_uri,
+    write_private_text,
 )
 from tokenblame.gitenv import given_up
 from tokenblame.harvesters import IncrementalCache, harvest_all, harvest_cache_path
@@ -72,7 +74,7 @@ from tokenblame.ledger import (
     sanitize_host_tag,
     write_ledger_jsonl,
 )
-from tokenblame.log_format import background_text, format_warnings, unsplit_text, warning_text
+from tokenblame.log_format import background_text, format_warnings, unrecorded_text, unsplit_text, warning_text
 from tokenblame.optin import optional_settings_lines
 from tokenblame.quota import (
     CLAUDE_WEEK_SEC,
@@ -428,9 +430,54 @@ def _checked(what: str, check: Callable[[], Any]) -> Any:
 
 
 _UNDATED, _OLD_SHARED = "for records without a readable time", "for files for others that an older version made"
+_DAMAGED = ".damaged"
 
 
-def _build_once(
+def _set_damaged_aside(out_dir: Path) -> bool:
+    """Rename each of our two databases that SQLite cannot read any more. Nothing is deleted: the cache may be the only
+    place that still has the sessions of deleted logs."""
+    moved = False
+    for db in (harvest_cache_path(out_dir), out_dir / "observatory.sqlite"):
+        refuse_side_links(db)
+        try:
+            with contextlib.closing(sqlite3.connect(sqlite_uri(db, "mode=ro"), uri=True)) as conn:
+                sound = conn.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+        except sqlite3.Error as exc:
+            sound = not _is_damage(exc)
+        if sound:
+            continue
+        n = next(i for i in itertools.count(1) if not (out_dir / f"{db.name}{_DAMAGED}-{i}").exists())
+        for suffix in ("-journal", "-wal", "-shm", ""):
+            if (out_dir / (db.name + suffix)).exists():
+                os.replace(out_dir / (db.name + suffix), out_dir / f"{db.name}{_DAMAGED}-{n}{suffix}")
+        moved = True
+    return moved
+
+
+def _is_damage(exc: BaseException) -> bool:
+    return getattr(exc, "sqlite_errorcode", 0) & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _despite_damage(out_dir: Path, work: Callable[[], Any]) -> Any:
+    """Do `work`; if it fails on a damaged database of ours, set that aside and do it once more."""
+    try:
+        return work()
+    except sqlite3.DatabaseError as exc:
+        if not _is_damage(exc) or not _set_damaged_aside(out_dir):
+            raise
+    return work()
+
+
+def _build_once(*args: Any, **kwargs: Any) -> tuple[dict, list[SessionRecord]]:
+    out_dir = args[2]
+    result, sessions = _despite_damage(out_dir, lambda: _build(*args, **kwargs))
+    damaged = sorted(p.name for p in out_dir.glob(f"*{_DAMAGED}-*") if not p.name.endswith(("-journal", "-wal", "-shm")))
+    if damaged:
+        result["damaged_files"] = damaged
+    return result, sessions
+
+
+def _build(
     gwl_dir: Optional[Path],
     wl_root: Optional[Path],
     out_dir: Path,
@@ -547,7 +594,7 @@ def _load_or_build_ir(out_dir: Path, gwl_dir: Path, wl_root: Path) -> dict:
 
 def read_problems(built: dict) -> list[str]:
     """What the build could not read; printed after every build so that a low total is never silent."""
-    out = [f"WARNING changed log format, {warning_text(w)}" for w in built["totals"].get("format_warnings") or []]
+    out = [f"WARNING {warning_text(w)}" for w in built["totals"].get("format_warnings") or []]
     stats = built.get("harvest_stats") or {}
     if stats.get("codex_zst_skipped"):
         out.append(f"WARNING {stats['codex_zst_skipped']:,} compressed Codex logs (.jsonl.zst) were not read: "
@@ -566,6 +613,10 @@ def read_problems(built: dict) -> list[str]:
             "it again with: tokenblame build --shareable" for path in built.get("old_shared_files") or []]
     out += [f"WARNING Git does not answer in {repo}: nothing new was measured there in this build. If you do not know why, "
             "look at the folder's .git" for repo in sorted(given_up)]
+    if built.get("damaged_files"):
+        out.append("WARNING TokenBlame's own database was damaged; it was set aside and made anew from the logs ("
+                   + ", ".join(built["damaged_files"]) + "). Sessions whose logs are deleted are missing if only it had "
+                   "them. Move that file elsewhere to end this warning")
     return out
 
 
@@ -581,7 +632,8 @@ def first_screen_text(payload: dict, rows: list[dict]) -> str:
     head = f"TokenBlame (last {days} days): "
     ids = {r["session_id"] for r in rows}
     if not ids:
-        return head + "no agent sessions found\n\nWhich log folders are read: tokenblame doctor"
+        return head + ("no agent sessions found\n\nWhich log folders are read: "
+                       "https://github.com/espressolee/tokenblame#supported-agents\nCheck the setup: tokenblame doctor")
 
     def usd(v: Optional[float], none: str) -> str:
         return f"${v:,.2f}" if v is not None else none
@@ -1429,7 +1481,7 @@ def export_ledger_command(
                 built, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
             ensure_private_dir(out_dir)
-            rows, stats = harvest_all(cache_db=harvest_cache_path(out_dir))
+            rows, stats = _despite_damage(out_dir, lambda: harvest_all(cache_db=harvest_cache_path(out_dir)))
             built = {"harvest_stats": stats, "totals": {"format_warnings": format_warnings(rows)}}
         records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits,
                                         salt=export_salt(out_dir), undated=undated)
@@ -1800,6 +1852,12 @@ def _main(argv=None) -> int:
 
     if hasattr(args, "action"):
         return args.action(args)
+    if args.cmd != "record-hook":  # a hook must never fail, and has no use for local days
+        try:
+            resolve_local_tz()
+        except Exception as exc:
+            print(f"invalid TOKENBLAME_TZ value {os.environ.get('TOKENBLAME_TZ')!r}: {exc}", file=sys.stderr)
+            return 2
     if args.cmd is None:
         built = build_command()
         summary_command(DEFAULT_OUT_DIR, DEFAULT_GWL_CURRENT, DEFAULT_WL_ROOT, days=7, first_screen=True)
@@ -1869,6 +1927,8 @@ def _main(argv=None) -> int:
                 print(f"- {unsplit_text(mb)}")
             if t.get("claude_background"):
                 print(f"- {background_text(t['claude_background'])}")
+            for u in t.get("unrecorded_buckets") or []:
+                print(f"- {unrecorded_text(u)}")
             print(f"- Durability: {surv_s} ({dur.get('ai_attributed_commits', 0)} AI commits, {dur.get('ai_reverted_commits', 0)} reverted)")
             ch_line = changes_line(res.get("since_last_build"))
             if ch_line:
@@ -1965,7 +2025,7 @@ def _main(argv=None) -> int:
                   f"allow_patterns={af.get('allow_patterns')})")
             print(f"- Python: {rep['python_version']} | git: {'ok' if rep['git_available'] else 'MISSING'} | TZ: {rep['timezone']}")
             detected = ", ".join(k for k, v in rep["agents_detected"].items() if v) or "none"
-            print(f"- Agent log roots detected: {detected}")
+            print(f"- Agent log roots detected (looks only for Claude Code, Codex CLI, Gemini CLI and Antigravity): {detected}")
             hooks_s = ", ".join(f"{k}={v}" for k, v in rep["hooks_status"].items())
             print(f"- Optional provenance hooks (Writer v3 discovery hints): {hooks_s}")
             print(f"- Store: {rep['out_dir']} (sqlite={'yes' if rep['sqlite_store_exists'] else 'no'}, spool_records={rep['provenance_spool_records']})")

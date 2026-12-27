@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 
-from tokenblame.fsutil import open_private_file, refuse_side_links, sqlite_uri
+from tokenblame.fsutil import open_private_file, refuse_side_links, sqlite_uri, utf8
 from tokenblame.observations import encode_order, model_pair, order_digest, tool_category
 from tokenblame.redact import _public_tool_name
 from tokenblame.schema import SessionRecord
@@ -275,7 +275,7 @@ def write_observatory_store(
             cost = s.session_cost_usd()
             fx = s.forensics or {}
             order = fx.get("tool_order")
-            sess_rows.append((
+            sess_rows.append(tuple(utf8(v) if type(v) is str else v for v in (
                 idx,
                 s.session_id,
                 s.provider,
@@ -303,7 +303,7 @@ def write_observatory_store(
                 encode_order(order) if order is not None else None,
                 order_digest(order) if order is not None else None,
                 fx.get("first_test_turn"),
-            ))
+            )))
         conn.executemany(
             """
             INSERT INTO sessions_fact (
@@ -322,9 +322,9 @@ def write_observatory_store(
                 c["oid"],
                 c.get("day") or "unknown",
                 ",".join(c.get("lanes") or []),
-                ",".join(c.get("repos") or []),
+                utf8(",".join(c.get("repos") or [])),
                 str(c.get("reverted_by") or ""),
-                str(c.get("subject") or ""),
+                utf8(str(c.get("subject") or "")),
                 c.get("diff_bytes"),
                 c.get("surviving_lines"), c.get("survival_snapshot"), c.get("rounds_to_merge"),
                 (c.get("rounds_reason") or "missing_metadata") if c.get("rounds_to_merge") is None else None,

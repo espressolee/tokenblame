@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import bisect
 import contextlib
 from dataclasses import replace
 import datetime as dt
@@ -10,6 +11,7 @@ import hashlib
 import io
 import json
 import marshal
+import math
 import os
 from pathlib import Path
 import re
@@ -22,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Container, Iterator, Optional
+from typing import Any, Callable, Container, Iterable, Iterator, Optional
 from urllib.parse import quote, unquote, urlparse
 
 from tokenblame.agy_models import FROM_DATABASE, SessionModels, names_public_model
@@ -30,8 +32,8 @@ from tokenblame.config import (
     agy_sessions_root as agy_sessions_root_setting, command_name, looks_absolute, map_path, outside_path_map,
     path_flavour, path_key, path_map, shell_lexer, shell_split,
 )
-from tokenblame.fsutil import open_private_file, sqlite_uri
-from tokenblame import log_format
+from tokenblame.fsutil import open_log, open_private_file, sqlite_uri, utf8
+from tokenblame import gitmemo, log_format
 from tokenblame.observations import TurnTrace, invokes_test
 from tokenblame.redact import _public_tool_name
 from tokenblame.telemetry import detect_retry_loop
@@ -50,7 +52,8 @@ CACHE_SCHEMA_VERSION = 2
 # v3.1: first request per (model, day) record, tool-call paths (hub cwd inference), Codex sub-agent link (#332).
 PARSER_REVISION = "v3.1"
 # claude 4: one requestId can hold two answers, advisor calls, Claude Code's own sum, one-hour cache writes.
-_OBSERVATION_VERSIONS = {"claude": 4, "codex": 2, "antigravity": 3}
+# claude 5, codex 3, antigravity 4, gemini_cli 2: a line with an odd value is left out and named.
+_OBSERVATION_VERSIONS = {"claude": 5, "codex": 3, "antigravity": 4, "gemini_cli": 2}
 COMMIT_STDOUT_RE = re.compile(
     r"\[(?:[\w./-]+(?:\s+\(root-commit\))?|detached HEAD)\s+([0-9a-f]{7,40})\]\s+\S"
 )
@@ -133,7 +136,7 @@ def _safe_tool_label(raw_name: Any, raw_input: Any = None) -> Optional[str]:
         s = inp_obj.strip()
         if s.startswith("{"):
             try:
-                inp_obj = json.loads(s)
+                inp_obj = log_format.loads(s)
             except ValueError:
                 inp_obj = {"command": s}
         else:
@@ -173,7 +176,7 @@ def deliverable_target(path: Any, cwd: Optional[str] = None) -> Optional[str]:
     if not isinstance(path, str) or not path.strip():
         return None
     p = path.strip()
-    if p.startswith("~"):
+    if p.startswith("~") or "\0" in p or log_format.HALF_CHARACTER in p:
         return None
     if looks_absolute(p):
         mod = path_flavour(p)
@@ -194,7 +197,7 @@ def _shell_command_text(raw_input: Any) -> str:
         if not s.startswith("{"):
             return s
         try:
-            inp = json.loads(s)
+            inp = log_format.loads(s)
         except ValueError:
             return s
     if not isinstance(inp, dict):
@@ -608,7 +611,7 @@ def _iter_chunks(path: Path, diag: Optional[dict[str, int]]) -> Iterator[bytes]:
     stream (the bytes decoded so far are kept) and counts `zst_corrupt`; it never raises. OSError on open
     propagates so the caller can skip an unreadable file."""
     if not path.name.endswith(".zst"):
-        with path.open("rb") as f:
+        with open_log(path) as f:
             while True:
                 chunk = f.read(_READ_CHUNK)
                 if not chunk:
@@ -626,7 +629,7 @@ def _iter_chunks(path: Path, diag: Optional[dict[str, int]]) -> Iterator[bytes]:
         exe = shutil.which("zstd")
         if not exe:
             return
-        path.stat()  # missing file: OSError like the other paths
+        open_log(path).close()  # missing, unreadable or no regular file: OSError like the other paths
         proc = subprocess.Popen([exe, "-dcq", "--", str(path)], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
         at_end = False
@@ -647,7 +650,7 @@ def _iter_chunks(path: Path, diag: Optional[dict[str, int]]) -> Iterator[bytes]:
                 proc.kill()
             ok = proc.wait() == 0
     else:
-        with path.open("rb") as raw:
+        with open_log(path) as raw:
             try:
                 if backend == "stdlib":
                     from compression import zstd as _z  # type: ignore[import-not-found]
@@ -672,7 +675,7 @@ def iter_jsonl_lines(path: Path, diag: Optional[dict[str, int]] = None) -> Itera
 
     Text-mode iteration (universal newlines) splits on a bare `\\r`, and `str.splitlines()` also splits on
     U+2028/U+2029 inside JSON strings; both tear a valid record in two. A final line without `\\n` (a live or
-    truncated transcript) is yielded as-is so the caller sees it as torn."""
+    truncated transcript) is yielded as `LastLine` so the caller sees it as torn."""
     buf = b""
     for chunk in _iter_chunks(path, diag):
         buf += chunk
@@ -683,7 +686,7 @@ def iter_jsonl_lines(path: Path, diag: Optional[dict[str, int]] = None) -> Itera
         for p in parts:
             yield p.decode("utf-8", "replace")
     if buf:
-        yield buf.decode("utf-8", "replace")
+        yield log_format.LastLine(buf.decode("utf-8", "replace"))
 
 
 class SourceChanged(Exception):
@@ -700,7 +703,7 @@ class JsonlCursor:
 
     def __init__(self, path: Path, saved: Optional[tuple] = None):
         self.path = path
-        self.f = path.open("rb")
+        self.f = open_log(path)
         self.st = os.fstat(self.f.fileno())
         self.sha = hashlib.sha256()
         self.offset = self.line_no = 0
@@ -751,14 +754,15 @@ class JsonlCursor:
                 if blob is not None:
                     self.row = (self.st.st_dev, self.st.st_ino, self.offset, idx, self.sha.hexdigest(), blob)
             if buf:
-                yield idx, buf.decode("utf-8", "replace")
+                yield idx, log_format.LastLine(buf.decode("utf-8", "replace"))
 
 
 # A smaller file is read whole in a few milliseconds. The parser state holds shell command text, so it is kept only
 # for transcripts written to in the last two days, and is dropped with the transcript.
 CURSOR_MIN_BYTES = 256 * 1024
 CURSOR_KEEP_SEC = 2 * 86400.0
-CURSOR_REVISION = "4"  # bump with any change to what the Claude or Codex parser keeps between lines
+CURSOR_REVISION = "5"  # bump with any change to what the Claude or Codex parser keeps between lines
+SOURCE_REVISION = "4"  # bump with any change to how a database or folder source store is counted
 
 
 def _cursor_revision() -> str:
@@ -787,7 +791,7 @@ def _codex_subagent_link(source: Any, parent_thread_id: Any = None) -> tuple[boo
     ("vscode", "cli", "exec", "mcp")."""
     if isinstance(source, str) and source.lstrip().startswith("{"):
         try:
-            source = json.loads(source)
+            source = log_format.loads(source)
         except ValueError:
             source = None
     sub = source.get("subagent") if isinstance(source, dict) else None
@@ -801,22 +805,10 @@ def _codex_subagent_link(source: Any, parent_thread_id: Any = None) -> tuple[boo
 
 def _iso_epoch(ts: Any) -> float:
     """UTC epoch of an ISO-8601 string (or epoch s/ms number); 0.0 when unusable."""
-    try:
-        if isinstance(ts, bool):
-            return 0.0
-        if isinstance(ts, (int, float)):
-            return ts / 1000.0 if ts > 1e12 else float(ts)
-        if not isinstance(ts, str) or not ts:
-            return 0.0
-        s = ts.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        d = dt.datetime.fromisoformat(s)
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=dt.timezone.utc)
-        return d.timestamp()
-    except (ValueError, OverflowError, OSError):
+    d = log_format.moment(ts)
+    if d is None:
         return 0.0
+    return d.timestamp() if isinstance(ts, str) else ts / 1000.0 if ts > 1e12 else float(ts)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -961,7 +953,7 @@ def _js_string_literals(src: str) -> list[str]:
     for m in _JS_STR_RE.finditer(src):
         if m.group(1) is not None:
             try:
-                out.append(json.loads('"' + m.group(1) + '"'))
+                out.append(log_format.loads('"' + m.group(1) + '"'))
             except ValueError:
                 out.append(m.group(1))
         elif m.group(2) is not None:
@@ -999,7 +991,7 @@ def _norm_tool_path(raw: Any, cwd: Optional[str]) -> Optional[str]:
     if not isinstance(raw, str):
         return None
     p = raw.strip().strip("'\"")
-    if not p or "\n" in p or len(p) > 1024:
+    if not p or "\n" in p or "\0" in p or log_format.HALF_CHARACTER in p or len(p) > 1024:
         return None
     if p.startswith("~"):
         p = os.path.expanduser(p)
@@ -1022,7 +1014,7 @@ def _tool_call_paths(raw_input: Any, cwd: Optional[str], shell_text: str = "") -
     inp = raw_input
     if isinstance(inp, str) and inp.lstrip().startswith("{"):
         try:
-            inp = json.loads(inp)
+            inp = log_format.loads(inp)
         except ValueError:
             pass
     if isinstance(inp, dict):
@@ -1058,7 +1050,7 @@ def _codex_output_items(out_val: Any) -> list[tuple[Optional[int], str, bool]]:
         s = text.lstrip()
         if s.startswith("{"):
             try:
-                j = json.loads(text)
+                j = log_format.loads(text)
             except ValueError:
                 j = None
             if isinstance(j, dict):
@@ -1130,25 +1122,33 @@ def _codex_call_evidence(sink: _EvidenceSink, anchor: Any, cid: str, call: dict[
 
 def _to_seoul_time(ts_val: Any) -> tuple[str, str, float]:
     """Convert ISO string or epoch s/ms to (YYYY-MM-DD in local tz, ISO string, UTC epoch)."""
-    if ts_val is None or ts_val == "":
+    if ts_val is None or ts_val == "" or isinstance(ts_val, bool):
         return ("unknown", "", 0.0)
     try:
         if isinstance(ts_val, (int, float)):
+            if not math.isfinite(ts_val):
+                return ("unknown", "", 0.0)
             sec = ts_val / 1000.0 if ts_val > 1e12 else float(ts_val)
+            if not (0 <= sec < log_format._LAST_TIME):
+                return ("unknown", "", 0.0)
             d = dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc)
         elif isinstance(ts_val, str):
+            if log_format._bad_name(ts_val):
+                return ("unknown", "", 0.0)
             s = ts_val.strip()
             if s.endswith("Z"):
                 s = s[:-1] + "+00:00"
             d = dt.datetime.fromisoformat(s)
             if d.tzinfo is None:
                 d = d.replace(tzinfo=dt.timezone.utc)
+            if d.timestamp() >= log_format._LAST_TIME:
+                return ("unknown", "", 0.0)
         else:
             return ("unknown", "", 0.0)
         local = d.astimezone(resolve_local_tz())
         return (local.strftime("%Y-%m-%d"), local.isoformat(), d.timestamp())
     except Exception:
-        return ("unknown", str(ts_val), 0.0)
+        return ("unknown", ts_val if isinstance(ts_val, str) and not log_format._bad_name(ts_val) else "", 0.0)
 
 
 def harvest_cache_path(out_dir: Path, revision: Optional[str] = None) -> Path:
@@ -1166,13 +1166,18 @@ class IncrementalCache:
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self.reader_errors: list[str] = []  # kinds of errors that no reader expected; the tests want none
         # README promises owner-only (0600) artifacts: create the file 0600 before sqlite
         # opens it and tighten a pre-existing one (the cache holds session paths/records).
         # A symlinked parent/file, a hardlink or a special file is refused (OSError), never
         # followed: sqlite would otherwise overwrite the link target.
         os.close(open_private_file(db_path, os.O_RDWR))
         self.conn = sqlite3.connect(str(db_path))
-        self._init_schema()
+        try:
+            self._init_schema()
+        except BaseException:
+            self.conn.close()
+            raise
 
     def _init_schema(self) -> None:
         self.conn.execute(
@@ -1286,23 +1291,26 @@ class IncrementalCache:
         """`build --full`: read every live source and ask Git everything again. Archived rows of transcripts that
         are gone stay: a live row is only marked stale, never deleted."""
         self.conn.execute("UPDATE file_cache SET mtime_ns = -1 WHERE source_present = 1")
-        for table in ("file_cursor", "source_cache", "repo_commits_cache", "repo_survival_cache", "git_memo"):
+        # Of a deleted log, what it holds beyond the requests of other files (`_count_requests_once`) is only here.
+        self.conn.execute("UPDATE source_cache SET state = '' WHERE path LIKE 'claude-once:%'")
+        self.conn.execute("DELETE FROM source_cache WHERE path NOT LIKE 'claude-once:%'")
+        for table in ("file_cursor", "repo_commits_cache", "repo_survival_cache", "git_memo"):
             if self.conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
                 self.conn.execute(f"DELETE FROM {table}")
         self.conn.commit()
 
     def cursor_for(self, path: Path) -> JsonlCursor:
         row = self.conn.execute("SELECT dev, ino, offset, line_no, sha256, state FROM file_cursor WHERE path = ? "
-                                "AND revision = ?", (str(path), _cursor_revision())).fetchone()
+                                "AND revision = ?", (utf8(str(path)), _cursor_revision())).fetchone()
         return JsonlCursor(path, row)
 
     def put_cursor(self, cur: JsonlCursor) -> None:
         """Same transaction as the file's records: a killed build leaves both as they were."""
         if cur.row is None:
-            self.conn.execute("DELETE FROM file_cursor WHERE path = ?", (str(cur.path),))
+            self.conn.execute("DELETE FROM file_cursor WHERE path = ?", (utf8(str(cur.path)),))
         else:
             self.conn.execute("INSERT OR REPLACE INTO file_cursor VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                              (str(cur.path), _cursor_revision(), cur.st.st_mtime_ns, *cur.row))
+                              (utf8(str(cur.path)), _cursor_revision(), cur.st.st_mtime_ns, *cur.row))
 
     def drop_old_cursors(self) -> None:
         self.conn.execute("DELETE FROM file_cursor WHERE mtime_ns < ? OR path IN "
@@ -1330,7 +1338,7 @@ class IncrementalCache:
         row = self.conn.execute(
             "SELECT mtime_ns, size, records_json, source_present, root_kind, ctime_ns FROM file_cache "
             "LEFT JOIN file_ctime USING (path) WHERE path = ?",
-            (str(path),),
+            (utf8(str(path)),),
         ).fetchone()
         if row and root_kind is not None and row[4] != root_kind:
             return None
@@ -1339,7 +1347,7 @@ class IncrementalCache:
             if row[3] == 0:
                 self.conn.execute(
                     "UPDATE file_cache SET source_present = 1 WHERE path = ?",
-                    (str(path),),
+                    (utf8(str(path)),),
                 )
             records = json.loads(row[2])
             # Reparse changed providers' live traces. Keep archived sources.
@@ -1372,9 +1380,9 @@ class IncrementalCache:
                 records_json = excluded.records_json,
                 source_present = 1
             """,
-            (str(path), root_kind, st.st_mtime_ns, st.st_size, payload),
+            (utf8(str(path)), root_kind, st.st_mtime_ns, st.st_size, payload),
         )
-        self.conn.execute("INSERT OR REPLACE INTO file_ctime VALUES (?, ?)", (str(path), st.st_ctime_ns))
+        self.conn.execute("INSERT OR REPLACE INTO file_ctime VALUES (?, ?)", (utf8(str(path)), st.st_ctime_ns))
 
     def collect_purged_groups(
         self, root_kind: str, seen_paths: set[str]
@@ -1419,7 +1427,7 @@ class IncrementalCache:
     def get_repo_commits(self, repo_root: str, head_oid: str) -> Optional[list[dict[str, Any]]]:
         row = self.conn.execute(
             "SELECT head_oid, commits_json FROM repo_commits_cache WHERE repo_root = ?",
-            (repo_root,),
+            (utf8(repo_root),),
         ).fetchone()
         if row and row[0] == head_oid:
             return json.loads(row[1])
@@ -1434,13 +1442,13 @@ class IncrementalCache:
                 head_oid = excluded.head_oid,
                 commits_json = excluded.commits_json
             """,
-            (repo_root, head_oid, json.dumps(commits)),
+            (utf8(repo_root), head_oid, json.dumps(commits)),
         )
 
     def get_repo_survival(self, repo_root: str, head_oid: str) -> Optional[dict[str, Any]]:
         row = self.conn.execute(
             "SELECT head_oid, survival_json FROM repo_survival_cache WHERE repo_root = ?",
-            (repo_root,),
+            (utf8(repo_root),),
         ).fetchone()
         if row and row[0] == head_oid:
             return json.loads(row[1])
@@ -1455,15 +1463,17 @@ class IncrementalCache:
                 head_oid = excluded.head_oid,
                 survival_json = excluded.survival_json
             """,
-            (repo_root, head_oid, json.dumps(payload)),
+            (utf8(repo_root), head_oid, json.dumps(payload)),
         )
 
     def commit(self) -> None:
         self.conn.commit()
 
     def close(self) -> None:
-        self.conn.commit()
-        self.conn.close()
+        try:
+            self.conn.commit()
+        finally:
+            self.conn.close()
 
 
 def _record_to_cache_dict(r: SessionRecord) -> dict[str, Any]:
@@ -1509,6 +1519,7 @@ def _record_to_cache_dict(r: SessionRecord) -> dict[str, Any]:
         **({"model_basis": r.model_basis} if r.model_basis else {}),
         **({"format_issues": r.format_issues} if r.format_issues else {}),
         **({"own_sum": r.own_sum} if r.own_sum else {}),
+        **({"request_ids": r.request_ids} if r.request_ids else {}),
     }
 
 
@@ -1569,6 +1580,7 @@ def _cache_dict_to_record(d: dict[str, Any]) -> SessionRecord:
         model_basis=dict(d.get("model_basis") or {}),
         format_issues=dict(d.get("format_issues") or {}),
         own_sum=dict(d.get("own_sum") or {}),
+        request_ids=list(d.get("request_ids") or ()),
     )
 
 
@@ -1585,6 +1597,36 @@ def _open_record(state: tuple) -> SessionRecord:
     rec.buckets.astra_requests = [AstraRequest(*q) for q in requests]
     rec.speed_tier = tier
     return rec
+
+
+# What the readers expect of the fields they use (see `log_format.odd_field`). Token counts are checked where they are
+# counted (`log_format.token_problems`), because a request without its counts must be named as such.
+_N, _X, _K, _T, _C, _F = (log_format.NAME, log_format.TEXT, log_format.KEY, log_format.TIME, log_format.COUNT,
+                          log_format.FLAG)
+_MORE_CALLS = {"model": _N, "type": _X, "input_tokens": _C, "output_tokens": _C, "cache_creation_input_tokens": _C,
+               "cache_read_input_tokens": _C}
+_CLAUDE_LINE = {
+    "sessionId": _N, "requestId": _N, "uuid": _N, "agentId": _N, "cwd": _N, "gitBranch": _N,
+    "version": _N, "isSidechain": _F,
+    # `cache_creation` is not here: writes without a usable split are counted, and the build says how many there are.
+    "message": {"id": _N, "model": _N, "usage": {"output_tokens_details": {"thinking_tokens": _C},
+                                                  "iterations": [_MORE_CALLS]},
+                "content": [{"type": _X, "id": _N, "name": _X, "tool_use_id": _N, "thinking": _X}, log_format.ANY]}}
+_CODEX_LINE = {"type": _X, "payload": {"type": _X}}
+_CODEX_PAYLOAD = {
+    "session_meta": {"id": _N, "session_id": _N, "cwd": _N, "cli_version": _N, "parent_thread_id": _N,
+                     "forked_from_id": _N, "git": {k: _N for k in ("commit_hash", "sha", "branch", "repository_url",
+                                                                    "origin_url")}},
+    "turn_context": {"model": _N, "cwd": _N},
+    "response_item": {"call_id": _N, "id": _N, "name": _X},
+    "token_count": {"info": {"total_token_usage": {}, "last_token_usage": {}}}}
+_CODEX_THREAD = {"id": _N, "model": _N, "tokens_used": _C, "created_at": _T, "cwd": _N, "git_sha": _N, "git_branch": _N,
+                 "git_origin_url": _N, "source": _X}
+_GEMINI_CHAT = {"sessionId": _N, "messages": [{}]}
+_GEMINI_MESSAGE = {"type": _X, "model": _N, "tokens": {},
+                   "toolCalls": [{"id": _N, "callId": _N, "name": _X}]}
+_ANTIGRAVITY_STEP = {"type": _X, "model": _N}
+_ANTIGRAVITY_TOOLS = {"tool_calls": [{"name": _X, "tool_name": _X}]}
 
 
 def claude_has_tokens(usage: dict[str, Any]) -> bool:
@@ -1625,13 +1667,25 @@ def claude_answer_key(answers: dict[Any, dict[str, Any]], req_id: Any, message_i
     return st["open"]
 
 
+def _claude_request_hash(req_id: str, message_id: Optional[str]) -> Optional[str]:
+    """The API gives every request an id of its own (`req_...`) and every answer one (`msg_...`), so two session files
+    with the same pair hold copies of one request: Claude Code copies the lines when a session is resumed as a new one
+    or forked. None for a request without such ids."""
+    if not message_id and not req_id.startswith("req_"):
+        return None
+    pair = req_id.partition("\0")[0] + "\0" + (message_id or "")
+    return hashlib.sha256(pair.encode("utf-8", "backslashreplace")).hexdigest()[:16]
+
+
 def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                        skip_lines: Optional[Container[int]] = None,
-                       cursor: Optional[JsonlCursor] = None) -> list[SessionRecord]:
+                       cursor: Optional[JsonlCursor] = None,
+                       skip_requests: Container[str] = ()) -> list[SessionRecord]:
     """Parse one Claude Code JSONL file, deduplicating streaming chunks by requestId.
 
     `max_lines` parses only the first N lines (a prefix), as if the file ended there; `skip_lines` ignores the given
-    0-based line indexes (#378 item segments). `cursor` reads the file and may continue from a stored state."""
+    0-based line indexes (#378 item segments). `cursor` reads the file and may continue from a stored state.
+    `skip_requests` are the hashes of requests that another session file counts."""
     dedup: dict[str, tuple[str, str, dict[str, Any], str, Optional[str], Optional[str], bool, list[str]]] = {}
     session_id = path.stem
     transcript_oids: list[str] = []
@@ -1663,6 +1717,7 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
     last_line: dict[str, Any] = {}
     own_sum: dict[str, Any] = {}  # Claude Code's own sum, from the last `cost-state` line
     seen_ts = ""  # latest time on the lines that are not read otherwise
+    calls_of: dict[str, tuple[set[str], set[str]]] = {}  # requestId -> its tool ids and labels, for quick lookup
 
     if cursor is not None and cursor.state is not None:
         (session_id, dedup, transcript_oids, tool_id_to_label, paired_outcomes, extra, boundaries, rf_cands,
@@ -1671,6 +1726,7 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
          answers, sink_state) = cursor.state
         sink.load(sink_state)
         observed_results = len(paired_outcomes)
+    known_oids = set(transcript_oids)
 
     def _state() -> tuple:
         return (session_id, dedup, transcript_oids, tool_id_to_label, paired_outcomes, extra, boundaries, rf_cands,
@@ -1678,22 +1734,30 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                 life_lo, life_hi, tool_paths, tool_path_seen, unread, no_usage, last_line, own_sum, seen_ts,
                 answers, sink.dump())
 
+    def _not_json(exc: ValueError, line: str, idx: int) -> None:
+        if isinstance(exc, log_format.OddLine):
+            log_format.note(unread, None, log_format.WHOLE_LINE, log_format.ODD)
+        sink.torn(None, line, idx)
+
     try:
         for idx, line in enumerate(iter_jsonl_lines(path)) if cursor is None else cursor.lines(_state):
                 if max_lines is not None and idx >= max_lines:
                     break
                 if skip_lines is not None and idx in skip_lines:
                     continue
-                line_oids =extract_commit_oids_from_text(line) if "] " in line else []
-                for oid in line_oids:
-                    if oid not in transcript_oids:
-                        transcript_oids.append(oid)
+                line_oids = extract_commit_oids_from_text(line) if "] " in line else []
+                _add_new(transcript_oids, known_oids, line_oids)
                 has_usage = '"usage"' in line
                 has_tool_res = '"tool_result"' in line
                 if not has_usage and ('okens"' in line or '"assistant"' in line):
                     kind = _LINE_TYPE_RE.match(line)
                     if kind is None or kind.group(1) == "assistant" or kind.group(1) not in log_format.CLAUDE_TYPES:
-                        _claude_odd_line(line, unread, no_usage, last_line)
+                        try:
+                            if not _claude_odd_line(line, unread, no_usage, last_line):
+                                continue
+                        except ValueError as exc:
+                            _not_json(exc, line, idx)
+                            continue
                     elif kind.group(1) == "cost-state":
                         own_sum = {"idx": idx, "at": max(life_hi, _iso_epoch(seen_ts)), "usage": _claude_own_sum(line)}
                 if not has_usage and not has_tool_res:
@@ -1702,7 +1766,7 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                         seen_ts = max(seen_ts, line[at + 13:at + 37])
                 if '"compact_boundary"' in line and not has_usage:
                     try:
-                        cb = json.loads(line)
+                        cb = log_format.loads(line)
                     except ValueError:
                         cb = None
                     if isinstance(cb, dict) and cb.get("subtype") == "compact_boundary":
@@ -1711,11 +1775,11 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                 if not has_usage and not has_tool_res and not line_oids and '"gitOperation"' not in line:
                     continue
                 try:
-                    d = json.loads(line)
-                except ValueError:
-                    sink.torn(None, line, idx)
+                    d = log_format.loads_line(line)
+                except ValueError as exc:
+                    _not_json(exc, line, idx)
                     continue
-                if not isinstance(d, dict):
+                if not isinstance(d, dict) or log_format.unusable(d, _CLAUDE_LINE, unread, d.get("version")):
                     continue
                 ln_ep = _iso_epoch(d.get("timestamp"))
                 if ln_ep > 0:
@@ -1760,6 +1824,8 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                 model = msg.get("model")
                 usage = msg.get("usage")
                 if not model or model == "<synthetic>" or not isinstance(usage, dict):
+                    if not model and isinstance(usage, dict) and claude_has_tokens(usage):
+                        log_format.note(unread, d.get("version"), "message.model", log_format.ODD)
                     continue
                 if d.get("sessionId"):
                     session_id = d["sessionId"]
@@ -1768,6 +1834,9 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                 req_id = claude_answer_key(answers, req_id, msg.get("id"))
                 prev_tools = dedup[req_id][7] if req_id in dedup else []
                 cur_tools = list(prev_tools)
+                if req_id not in calls_of:
+                    calls_of[req_id] = set(req_tool_ids.get(req_id, ())), set(prev_tools)
+                known_ids, known_labels = calls_of[req_id]
                 content = msg.get("content")
                 if isinstance(content, list):
                     for position, blk in enumerate(content):
@@ -1791,15 +1860,12 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
                                 if tid:
                                     tool_id_to_label[tid] = lbl
                                     call_cmd_fp[tid] = _fingerprint(blk.get("input"))
-                                    ids = req_tool_ids.setdefault(req_id, [])
-                                    if tid not in ids:
-                                        ids.append(tid)
+                                    _add_new(req_tool_ids.setdefault(req_id, []), known_ids, (tid,))
                                 elif lbl not in prev_tools:
                                     # a call with no id cannot be paired with a result: outcome unknown
                                     req_anon_calls.setdefault(req_id, []).append(
                                         (lbl, _fingerprint(blk.get("input")) or "", None, "unknown"))
-                                if lbl not in cur_tools:
-                                    cur_tools.append(lbl)
+                                _add_new(cur_tools, known_labels, (lbl,))
                             rf_tid = str(blk.get("id") or "")
                             if rf_tid:
                                 for cand in _result_candidates_from_tool(blk.get("name"), blk.get("input"), d.get("cwd")):
@@ -1881,7 +1947,22 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
             row = rest.setdefault(call_model.split("[")[0], [0, 0, 0, 0])
             row[:] = [a - b for a, b in zip(row, values)]
 
+    message_of = {key: mid for st in answers.values() for mid, key in st["ids"].items()}
+    skipped: set[str] = set()
     for req_id, (model, speed_tier, usage, ts, cwd, branch, is_side, req_tools) in dedup.items():
+        ex = extra.get(req_id) or {}
+        version = ex.get("version")
+        u_in, c_wr, c_rd, outp = (_nonneg_int(usage.get(k)) for k in (*_CLAUDE_FIELDS[1:], _CLAUDE_FIELDS[0]))
+        calls = _claude_more_calls(usage, model, version, unread)
+        if own_sum and ex.get("first_idx", 0) > own_sum["idx"]:
+            after += 1
+        else:
+            for call_model, _speed, values, _split in ((model, "", (u_in, c_wr, c_rd, outp), ()), *calls):
+                _take(call_model, values)
+        request_hash = _claude_request_hash(req_id, message_of.get(req_id))
+        if request_hash is not None and request_hash in skip_requests:
+            skipped.add(req_id)
+            continue
         trace.append(list(ordered.get(req_id, {}).values()))
         day, iso_ts, epoch_sec = _to_seoul_time(ts)
         key = (model, day, speed_tier)
@@ -1909,18 +1990,15 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
             rec.timestamp = iso_ts
         rec.note_request(epoch_sec, iso_ts)
         rec.request_count += 1
-        version = (extra.get(req_id) or {}).get("version")
+        if request_hash is not None:
+            rec.request_ids.append(request_hash)
         # Claude Code itself (a line with a version) always writes all four fields.
         need = len(_CLAUDE_FIELDS) if version else 1
         for name, problem in (log_format.token_problems(usage, _CLAUDE_FIELDS[:need], _CLAUDE_FIELDS[need:])
                               if usage else [("usage", log_format.MISSING)]):
             log_format.note(rec.format_issues, version, name, problem)
         out_det = usage.get("output_tokens_details")
-        outp = _nonneg_int(usage.get("output_tokens"))
         reas = _nonneg_int(out_det.get("thinking_tokens")) if isinstance(out_det, dict) else 0
-        u_in = _nonneg_int(usage.get("input_tokens"))
-        c_wr = _nonneg_int(usage.get("cache_creation_input_tokens"))
-        c_rd = _nonneg_int(usage.get("cache_read_input_tokens"))
         rec.buckets.uncached_input += u_in
         rec.buckets.cache_write += c_wr
         rec.buckets.cached_read += c_rd
@@ -1930,14 +2008,7 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
         # thinking_tokens stays the only reasoning source when reported. Only when a request carries
         # thinking text but no thinking_tokens is ~chars/4 (capped at output_tokens) moved from visible to
         # reasoning, and the request is counted as CHAR_FALLBACK; generated_output is unchanged.
-        ex = extra.get(req_id) or {}
-        calls = _claude_more_calls(usage, model, version, unread)
         more_calls += [(c, req_id, cwd, branch, is_side, iso_ts, epoch_sec) for c in calls]
-        if own_sum and ex.get("first_idx", 0) > own_sum["idx"]:
-            after += 1
-        else:
-            for call_model, _speed, values, _split in ((model, "", (u_in, c_wr, c_rd, outp), ()), *calls):
-                _take(call_model, values)
         th = think_by_key.setdefault(key, {"blocks": 0, "token_count_requests": 0, "char_fallback_requests": 0,
                                            "char_fallback_chars": 0, "char_fallback_est_tokens": 0})
         th["blocks"] += int(ex.get("think_blocks") or 0)
@@ -1966,6 +2037,16 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
         if branch and not rec.git_branch:
             rec.git_branch = branch
 
+    if skipped:  # their tool results and commits belong to the other file
+        skipped |= {k for k, keep in folded.items() if keep in skipped}
+        gone_tools = {t for k in skipped for t in req_tool_ids.get(k, ())}
+        paired_outcomes = {t: v for t, v in paired_outcomes.items() if t not in gone_tools}
+        observed_results = len(paired_outcomes)
+        sink.items = {k: v for k, v in sink.items.items() if v[0] not in skipped}
+        folded = {k: keep for k, keep in folded.items() if keep not in skipped}
+        if not grouped:
+            return log_format.finish([], unread, session_id=session_id, provider="claude", model="claude-unknown",
+                                     day="unknown", timestamp="")
     tool_errors: Counter[str] = Counter()
     tool_successes: Counter[str] = Counter()
     for lbl, outcome in paired_outcomes.values():
@@ -2028,6 +2109,14 @@ def parse_claude_jsonl(path: Path, max_lines: Optional[int] = None,
     return log_format.finish(out_recs, unread)
 
 
+def _add_new(items: list[str], known: set[str], more: Iterable[str]) -> None:
+    """Append what is not in `items` yet; `known` holds the same values (a long list would be searched every time)."""
+    for x in more:
+        if x not in known:
+            known.add(x)
+            items.append(x)
+
+
 _CLAUDE_FIELDS = ("output_tokens", "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 _LINE_TYPE_RE = re.compile(r'\{"type": ?"([^"\\]*)"')
 
@@ -2036,7 +2125,7 @@ def _claude_own_sum(line: str) -> Optional[dict[str, list[int]]]:
     """model -> [input, cache write, cache read, output] of a `cost-state` line; None when it cannot be read."""
     out: dict[str, list[int]] = {}
     try:
-        for model, u in json.loads(line)["modelUsage"].items():
+        for model, u in log_format.loads(line)["modelUsage"].items():
             row = [u[k] for k in ("inputTokens", "cacheCreationInputTokens", "cacheReadInputTokens", "outputTokens")]
             if any(type(n) is not int or n < 0 for n in row):
                 return None
@@ -2068,14 +2157,12 @@ def _claude_more_calls(usage: dict[str, Any], model: str, version: Any,
     return out
 
 
-def _claude_odd_line(line: str, unread: dict[str, int], no_usage: dict[str, tuple], last_line: dict[str, Any]) -> None:
-    """A line that is not read otherwise: an answer without usage, or an unknown record type with token counts."""
-    try:
-        d = json.loads(line)
-    except ValueError:
-        return
-    if not isinstance(d, dict):
-        return
+def _claude_odd_line(line: str, unread: dict[str, int], no_usage: dict[str, tuple], last_line: dict[str, Any]) -> bool:
+    """A line that is not read otherwise: an answer without usage, or an unknown record type with token counts. False
+    if it is left out."""
+    d = log_format.loads_line(line)
+    if not isinstance(d, dict) or log_format.unusable(d, {"type": _X, **_CLAUDE_LINE}, unread, d.get("version")):
+        return False
     kind, msg = d.get("type"), d.get("message")
     if kind == "assistant":
         model = msg.get("model") if isinstance(msg, dict) else None
@@ -2086,6 +2173,7 @@ def _claude_odd_line(line: str, unread: dict[str, int], no_usage: dict[str, tupl
     elif not (isinstance(kind, str) and kind in log_format.CLAUDE_TYPES) and log_format.has_token_counts(d):
         log_format.note(unread, d.get("version"), kind, log_format.UNKNOWN_TYPE)
         last_line.update(timestamp=d.get("timestamp"), cwd=d.get("cwd"))
+    return True
 
 
 def _claude_result_evidence(sink: _EvidenceSink, call: tuple[str, Optional[str], float, Optional[str], str],
@@ -2162,9 +2250,10 @@ def _claude_compactions(req_rows: list[dict[str, Any]], boundaries: list[int]) -
     """Read calls in the 10 requests before vs after each compact_boundary line (attributed to the key of
     the first request after the boundary)."""
     out: dict[Any, dict[str, int]] = {}
+    lines = [r["idx"] for r in req_rows]  # in order: the caller sorted the rows by it
     for b in boundaries:
-        pos = next((i for i, r in enumerate(req_rows) if r["idx"] > b), None)
-        if pos is None:
+        pos = bisect.bisect_right(lines, b)
+        if pos == len(lines):
             continue
         before = sum(1 for r in req_rows[max(0, pos - COMPACTION_WINDOW):pos] if r["read"])
         after = sum(1 for r in req_rows[pos:pos + COMPACTION_WINDOW] if r["read"])
@@ -2234,6 +2323,10 @@ def _astra_counts(u: dict[str, Any], tier: str) -> tuple[tuple[int, ...], Option
     return counts, request
 
 
+_CODEX_TOTALS = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                 "reasoning_output_tokens")
+
+
 def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                         max_lines: Optional[int] = None,
                         cursor: Optional[JsonlCursor] = None) -> list[SessionRecord]:
@@ -2299,6 +2392,7 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
         rf_pending = [e for e in rf_cands if e[2] is None]  # the same lists: a later token_count fills in the key
         sink.load(sink_state)
         observed_results = len(paired_outcomes)
+    known_oids = set(transcript_oids)
 
     def _state() -> tuple:
         return (session_id, is_sub, parent_id, cwd, git_sha, git_branch, git_origin, current_model, session_ts,
@@ -2325,16 +2419,16 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                     else:
                         fork_ts = None
                 if "] " in line and ("function_call_output" in line or "custom_tool_call_output" in line):
-                    for oid in extract_commit_oids_from_text(line):
-                        if oid not in transcript_oids:
-                            transcript_oids.append(oid)
+                    _add_new(transcript_oids, known_oids, extract_commit_oids_from_text(line))
                 try:
-                    d = json.loads(line)
-                except ValueError:
+                    d = log_format.loads_line(line)
+                except ValueError as exc:
+                    if isinstance(exc, log_format.OddLine):
+                        log_format.note(unread, version, log_format.WHOLE_LINE, log_format.ODD)
                     if "] " in line:
                         sink.torn(ev_slot, line, idx)
                     continue
-                if not isinstance(d, dict):
+                if not isinstance(d, dict) or log_format.unusable(d, _CODEX_LINE, unread, version):
                     continue
                 ln_ep = _iso_epoch(d.get("timestamp"))
                 if ln_ep > 0:
@@ -2349,6 +2443,8 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                                                     else log_format.CODEX_TYPES)
                         and log_format.has_token_counts(payload)):
                     log_format.note(unread, version, kind, log_format.UNKNOWN_TYPE)
+                if log_format.unusable(payload, _CODEX_PAYLOAD.get(kind, {}), unread, version):
+                    continue
                 if ev_type == "session_meta":
                     version = payload.get("cli_version") or version
                     meta_id = payload.get("id") or payload.get("session_id")
@@ -2392,7 +2488,7 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                         args = payload.get("arguments")
                         if isinstance(args, str) and args.lstrip().startswith("{"):
                             try:
-                                args = json.loads(args)
+                                args = log_format.loads(args)
                             except ValueError:
                                 pass
                         wd = args.get("workdir") if isinstance(args, dict) else None
@@ -2414,7 +2510,7 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                         raw_in = payload.get("input") if payload.get("type") == "custom_tool_call" else payload.get("arguments")
                         if isinstance(raw_in, str) and raw_in.lstrip().startswith("{"):
                             try:
-                                raw_in = json.loads(raw_in)
+                                raw_in = log_format.loads(raw_in)
                             except ValueError:
                                 pass
                         for cand in _result_candidates_from_tool(payload.get("name"), raw_in, cwd):
@@ -2478,14 +2574,18 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
                     else:
                         u = {
                             k: max(0, _nonneg_int(total_u.get(k)) - _nonneg_int(prev_total.get(k)))
-                            for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens")
+                            for k in _CODEX_TOTALS
                         }
                     problems = problems or log_format.token_problems(
                         u if u is last_u else total_u,
                         ("input_tokens", "output_tokens", *(("cached_input_tokens",) if version else ())),
                         ("cached_input_tokens",) * (not version) + ("cache_write_input_tokens", "reasoning_output_tokens"))
-                    if u is last_u or not problems:
+                    # A later request without counts of its own is the difference to the last total that can be read.
+                    odd_total = [(f"total_token_usage.{k}", p) for k, p in log_format.token_problems(
+                        total_u, *(((), _CODEX_TOTALS) if astra else (("input_tokens", "output_tokens"), _CODEX_TOTALS[1:3] + _CODEX_TOTALS[4:])))]
+                    if not odd_total and (u is last_u or not problems):
                         prev_total = total_u
+                    problems = problems or odd_total
                     if problems:
                         u = {}
 
@@ -2597,15 +2697,24 @@ def parse_codex_rollout(path: Path, diag_out: Optional[dict[str, int]] = None,
 
 def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
     """Parse one Gemini CLI chat JSON file."""
+    unread: dict[str, int] = {}
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
+        with open_log(path) as f:
+            text = f.read().decode("utf-8", "replace")
+        d = log_format.loads(text)
+    except OSError:
         return []
+    except ValueError:  # cut off, or read in the middle of a write; an empty file is a chat that has just begun
+        return _store_not_read("gemini_cli", log_format.LOG_FILE, log_format.READ_ERROR, path.stem) if text.strip() else []
     if not isinstance(d, dict):
-        return []
+        return _store_not_read("gemini_cli", log_format.LOG_FILE, log_format.READ_ERROR, path.stem)
     if d and "messages" not in d:
         return _store_not_read("gemini_cli", log_format.LOG_FILE, log_format.NOTHING_KNOWN, path.stem)
+    if log_format.unusable(d, _GEMINI_CHAT, unread) or d.get("messages", []) is None:
+        if not unread:
+            log_format.note(unread, None, "messages", log_format.ODD)
+        return log_format.finish([], unread, session_id=path.stem, provider="gemini_cli", model="gemini-unknown",
+                                 day="unknown", timestamp="")
     session_id = d.get("sessionId") or path.stem
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
@@ -2617,18 +2726,19 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
     ids_by_key: dict[tuple[str, str], list[list[str]]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
-    unread: dict[str, int] = {}
+    known_oids: set[str] = set()
     # One answer without counts is normal; a chat in which no answer has them is a changed format.
     has_tokens = any(isinstance(m, dict) and isinstance(m.get("tokens"), dict) for m in d.get("messages", []))
 
     for m in d.get("messages", []):
         if not isinstance(m, dict):
+            log_format.note(unread, None, "messages", log_format.ODD)
+            continue
+        if log_format.unusable(m, _GEMINI_MESSAGE, unread):
             continue
         m_dump = json.dumps(m, ensure_ascii=False)
         if "] " in m_dump:
-            for oid in extract_commit_oids_from_text(m_dump):
-                if oid not in transcript_oids:
-                    transcript_oids.append(oid)
+            _add_new(transcript_oids, known_oids, extract_commit_oids_from_text(m_dump))
         tok = m.get("tokens")
         mod = m.get("model")
         if m.get("type") not in ("gemini", "user", "info", "error", "warning") and "tokens" not in m:
@@ -2637,6 +2747,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
         if mod and not isinstance(tok, dict) and not has_tokens:
             tok = {}
         if not isinstance(tok, dict) or not mod:
+            if isinstance(tok, dict) and any(tok.values()):
+                log_format.note(unread, None, "model", log_format.ODD)
             continue
         day, iso_ts, epoch_sec = _to_seoul_time(m.get("timestamp") or d.get("startTime"))
         key = (mod, day)
@@ -2785,7 +2897,7 @@ def _antigravity_meta_from_rows(rows: list[tuple], parent_rows: list[tuple]) -> 
         ws_paths: list[str] = []
         if isinstance(ws_raw, str) and ws_raw:
             try:
-                ws_arr = json.loads(ws_raw)
+                ws_arr = log_format.loads(ws_raw)
             except ValueError:
                 ws_arr = None
             if isinstance(ws_arr, list):
@@ -2829,13 +2941,15 @@ def _antigravity_meta_from_rows(rows: list[tuple], parent_rows: list[tuple]) -> 
 
 
 def _nonneg_int(v: Any) -> int:
-    """A token count from untrusted JSON: a non-negative int, else 0 (bool, NaN, inf, text and junk count 0)."""
+    """A token count from untrusted JSON: a non-negative int, else 0 (bool, NaN, inf, text, junk and more than any
+    request can have count 0)."""
     if isinstance(v, bool):
         return 0
     try:
-        return max(0, int(v))
+        n = int(v)
     except (TypeError, ValueError, OverflowError):
         return 0
+    return n if 0 <= n <= log_format.MAX_COUNT else 0
 
 
 def _hashable(v: Any) -> Any:
@@ -2864,7 +2978,7 @@ def parse_antigravity_transcript(
     def _open_text():
         if opener is not None:
             return opener()
-        return path.open("r", encoding="utf-8", errors="replace")
+        return io.TextIOWrapper(open_log(path), encoding="utf-8", errors="replace")
     meta = (conv_meta or {}).get(conv_id, {})
     cwd = meta.get("cwd")
     parent_id = meta.get("parent_id") or None
@@ -2881,6 +2995,7 @@ def parse_antigravity_transcript(
     paired_outcomes: dict[str, tuple[str, str]] = {}
     observed_results = 0
     transcript_oids: list[str] = []
+    known_oids: set[str] = set()
     # Generic tool results have no model. Bind to the preceding token step in
     # the same day, and use the step index to reconcile the full transcript.
     step_keys: dict[int, tuple[str, str]] = {}
@@ -2892,9 +3007,9 @@ def parse_antigravity_transcript(
         if "] " not in line:
             return
         for oid in extract_commit_oids_from_text(line):
-            if oid in transcript_oids:
+            if oid in known_oids:
                 continue
-            transcript_oids.append(oid)
+            _add_new(transcript_oids, known_oids, (oid,))
             day = _to_seoul_time(step.get("created_at"))[0]
             oids_by_day.setdefault(day, []).append(oid)
             if key and day == key[1] and key in grouped:
@@ -2905,10 +3020,15 @@ def parse_antigravity_transcript(
             for line in f:
                 turns += 1
                 try:
-                    d = json.loads(line)
+                    d = log_format.loads_line(line if line.endswith("\n") else log_format.LastLine(line))
+                except log_format.OddLine:
+                    log_format.note(unread, None, log_format.WHOLE_LINE, log_format.ODD)
+                    continue
                 except ValueError:
                     continue
-                if not isinstance(d, dict):
+                if not isinstance(d, dict) or log_format.unusable(d, _ANTIGRAVITY_STEP, unread):
+                    continue
+                if isinstance(d.get("tool_calls"), list) and log_format.unusable(d, _ANTIGRAVITY_TOOLS, unread):
                     continue
                 if first_ts is None:
                     first_ts = d.get("created_at")
@@ -3000,16 +3120,24 @@ def parse_antigravity_transcript(
                 log_format.note(unread, None, log_format.LOG_FILE, log_format.NOTHING_KNOWN)
 
     full_path = path.with_name("transcript_full.jsonl")
-    if not single_file and full_path.exists() and full_path != path:
+
+    def _open_full():
+        return io.TextIOWrapper(open_log(full_path), encoding="utf-8", errors="replace")
+
+    def _bad_step(step: dict[str, Any]) -> bool:
+        return bool(log_format.odd_field(step, _ANTIGRAVITY_STEP) or (
+            isinstance(step.get("tool_calls"), list) and log_format.odd_field(step, _ANTIGRAVITY_TOOLS)))
+
+    if not single_file and full_path.is_file() and full_path != path:
         try:
-            with full_path.open("r", encoding="utf-8", errors="replace") as ff:
+            with _open_full() as ff:
                 for line in ff:
                     if "] " in line:
                         try:
-                            step = json.loads(line)
+                            step = log_format.loads(line)
                         except ValueError:
                             continue
-                        if not isinstance(step, dict):
+                        if not isinstance(step, dict) or _bad_step(step):
                             continue
                         index = step.get("step_index")
                         capture_oids(line, step, step_keys.get(index) if isinstance(index, int) else None)
@@ -3023,7 +3151,7 @@ def parse_antigravity_transcript(
         return log_format.finish(list(grouped.values()), unread)
 
     # Legacy unexposed conversation: measure UTF-8 byte volume into separated ESTIMATED_TRANSCRIPT
-    use_full = not single_file and full_path.exists()
+    use_full = not single_file and full_path.is_file()
     in_bytes = 0
     out_bytes = 0
     # A token-less transcript used to be stamped as ONE record at its first line's time, so a conversation
@@ -3032,13 +3160,13 @@ def parse_antigravity_transcript(
     per_day: dict[str, list[Any]] = {}  # day -> [in_bytes, out_bytes, latest_epoch, iso_ts, lines]
     cur_ts = first_ts
     try:
-        with (full_path.open("r", encoding="utf-8", errors="replace") if use_full else _open_text()) as vf:
+        with (_open_full() if use_full else _open_text()) as vf:
             for line in vf:
                 try:
-                    d = json.loads(line)
+                    d = log_format.loads(line)
                 except ValueError:
                     continue
-                if not isinstance(d, dict):
+                if not isinstance(d, dict) or _bad_step(d):
                     continue
                 if first_ts is None:
                     first_ts = d.get("created_at")
@@ -3255,6 +3383,41 @@ def _merge_archives(live: list[LogGroup], archived: list[LogGroup]) -> tuple[lis
                         key=lambda g: g[0])
 
 
+def _count_requests_once(cache: IncrementalCache, live: list[LogGroup],
+                         archived: list[LogGroup]) -> tuple[list[LogGroup], list[LogGroup]]:
+    """A Claude request that stands in several session files counts in one: in an archived log, which cannot be read
+    again, else in the session that began first. The other files are read once more without it, and that answer is
+    remembered beside the full one: the copy that is counted may be deleted, and the full one is needed then."""
+    counted: set[str] = set()
+
+    def own(group: LogGroup, is_live: bool) -> LogGroup:
+        path, recs = group
+        ids = {i for r in recs for i in r.request_ids}
+        twice = ids & counted
+        if twice:
+            key = "claude-once:" + path
+            kept = cache.conn.execute("SELECT state, records_json FROM source_cache WHERE path = ?", (key,)).fetchone()
+            state = json.dumps([SOURCE_REVISION, _cursor_revision(), _stat_sig(path), gitmemo.digest(*sorted(twice))])
+            old = [_cache_dict_to_record(d) for d in json.loads(kept[1])] if kept else None
+            if old is not None and (kept[0] == state if is_live else not counted & {i for r in old for i in r.request_ids}):
+                recs = old
+            elif is_live:
+                try:
+                    open_log(Path(path)).close()  # the parser takes a file that is gone for an empty one
+                    recs = parse_claude_jsonl(Path(path), skip_requests=twice)
+                    cache.put_source(key, state, recs)
+                except OSError as exc:  # as in the harvest loop: rather too few than twice
+                    cache.reader_errors.append(type(exc).__name__)
+                    recs = _store_not_read("claude", log_format.LOG_FILE, log_format.READ_ERROR, _rollout_stem(Path(path)))
+        counted.update(i for r in recs for i in r.request_ids)
+        return path, recs
+
+    archived = [own(g, False) for g in archived]
+    done = {i: own(live[i], True) for i in sorted(range(len(live)), key=lambda i: (
+        min((r.session_start_epoch for r in live[i][1]), default=0.0), live[i][0]))}
+    return [done[i] for i in range(len(live))], archived
+
+
 OPENCODE_STATUS_OUTCOME = {"completed": "success", "error": "error"}
 
 
@@ -3267,18 +3430,25 @@ def _sqlite_source_state(p: Path) -> tuple[Any, ...]:
     """What must not change while a snapshot is copied: the DB file's mtime and size, and each side file's
     header (a WAL header changes when a checkpoint restarts the WAL; plain appends of new frames keep it)."""
     st = p.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {p}")
     sides: list[Optional[bytes]] = []
     for suf in _SQLITE_SIDE_FILES:
         sp = p.with_name(p.name + suf)
         head: Optional[bytes] = None
         if sp.exists():
             try:
-                with sp.open("rb") as f:
+                with open_log(sp) as f:
                     head = f.read(32)
             except OSError:
                 head = None
         sides.append(head)
     return (st.st_mtime_ns, st.st_size, tuple(sides))
+
+
+def _damaged_text(raw: bytes) -> str:
+    """One text that is not UTF-8 must not hide the rest of a database."""
+    return raw.decode("utf-8", "replace")
 
 
 _COPY_PREFIX = "tokenblame-sqlite-"  # of the temporary folders with a copy of an agent's database
@@ -3323,7 +3493,7 @@ def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
             _copy_private(src, dst)
             for suf in _SQLITE_SIDE_FILES:
                 sp = src.with_name(src.name + suf)
-                if sp.exists():
+                if sp.is_file():
                     try:
                         _copy_private(sp, dst.with_name(dst.name + suf))
                     except FileNotFoundError:
@@ -3333,6 +3503,7 @@ def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
         else:
             raise sqlite3.OperationalError("database kept changing while it was copied")
         conn = sqlite3.connect(sqlite_uri(dst), uri=True)
+        conn.text_factory = _damaged_text
         try:
             conn.execute("PRAGMA query_only = ON")
             yield conn
@@ -3609,6 +3780,7 @@ class ConfinedRoot:
             else:
                 raise ConfinementError("db_unstable")
             conn = sqlite3.connect(sqlite_uri(tmp / parts[-1]), uri=True)
+            conn.text_factory = _damaged_text
             try:
                 conn.execute("PRAGMA query_only = ON")
                 yield conn
@@ -3686,54 +3858,231 @@ def _opencode_tool_input(raw: Any) -> dict[str, Any]:
     return inp
 
 
-def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
-    """Parse OpenCode's SQLite store (`session_v2` / `session_message` / `session_part`) read-only.
+def _kilo_db_path() -> Path:
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_dir = (Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share") / "kilo"
+    raw = os.environ.get("KILO_DB", "").strip()
+    if not raw:
+        return data_dir / "kilo.db"
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else data_dir / p
 
-    One record per (session, model, local day); one turn per assistant message. Token buckets come from the
-    message's `tokens` (`input` = uncached input, `cache.read`, `cache.write`, `output`, `reasoning`). Only model
-    ids, token counts, times, the session directory and privacy-safe tool labels/statuses are read; prompt,
-    reply, reasoning and tool-output text never are. An unrecognised schema gives []."""
-    sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
+
+_OPENCODE_SESSION = {"id": _K, "directory": _N, "parent_id": _K, "version": _N, "time_created": _T, "project_id": _K}
+_OPENCODE_SESSION_OC = {"id": _K, "directory": _N, "parent_id": _K, "version": _N, "project_id": _K}
+_OPENCODE_MODEL = {"id": _N, "modelID": _N}
+_OPENCODE_MESSAGE = {"role": _X, "model": _OPENCODE_MODEL, "modelID": _N, "time": {"created": _T, "completed": _T}, "path": {"cwd": _N, "root": _N},
+                     "tokens": {"cache": {}}, "generationID": _N}
+_OPENCODE_MESSAGE_OC = {"role": _X, "model": _OPENCODE_MODEL, "modelID": _N, "path": {"cwd": _N, "root": _N},
+                        "tokens": {"cache": {}}, "generationID": _N}
+_OPENCODE_PART = {"type": _X, "name": _X, "tool": _X, "model": _OPENCODE_MODEL, "time": {"start": _T, "end": _T},
+                  "tokens": {"cache": {}}, "generationID": _N, "state": {"status": _X}}
+_OPENCODE_PART_OC = {"type": _X, "name": _X, "tool": _X, "model": _OPENCODE_MODEL,
+                     "tokens": {"cache": {}}, "generationID": _N, "state": {"status": _X}}
+Unread = dict[str, tuple[dict[str, int], Any]]  # session -> what was not read of it, time of the first
+
+
+def _load_odd(text: Any, shape: dict[str, Any], unread: Unread, sid: Any, ts: Any = None,
+              version: Any = None) -> Optional[dict[str, Any]]:
+    """The JSON object in a database column; None, and a note under its session, when it cannot be used."""
+    if text is None:
+        return None
+    issues: dict[str, int] = {}
+    try:
+        d = log_format.loads(text)
+    except (TypeError, ValueError):  # a database is never read in the middle of a write
+        d = None
+    if not isinstance(d, dict):
+        log_format.note(issues, version, "data", log_format.ODD)
+    elif not log_format.unusable(d, shape, issues, version):
+        return d
+    _note_unread(unread, sid, issues, ts)
+    return None
+
+
+def _note_unread(unread: Unread, sid: Any, issues: dict[str, int], ts: Any = None) -> None:
+    if issues:
+        have = unread.setdefault(str(sid), ({}, ts))[0]
+        for k, n in issues.items():
+            have[k] = have.get(k, 0) + n
+
+
+def _with_unread(recs: list[SessionRecord], unread: Unread, provider: str,
+                 where: Callable[[str], dict[str, Any]] = lambda sid: {}) -> list[SessionRecord]:
+    """`recs`, and what was not read: at the last record of its session, else as a record of its own."""
+    by_session: dict[str, list[SessionRecord]] = {}
+    for r in recs:
+        by_session.setdefault(r.session_id, []).append(r)
+    for sid, (issues, ts) in unread.items():
+        own = by_session.get(sid, [])
+        day, iso_ts, epoch_sec = _to_seoul_time(ts)
+        new = log_format.finish(own, issues, session_id=sid, provider=provider, model=f"{provider}-unknown", day=day,
+                                timestamp=iso_ts, epoch_sec=epoch_sec, **where(sid))
+        recs += [] if own else new
+    return recs
+
+
+def _parse_opencode_family_db(db_path: Path, provider: str = "opencode") -> list[SessionRecord]:
+    """Parse an OpenCode or Kilo CLI SQLite store read-only (`session`/`message`/`part` or `session_v2`/*).
+
+    One record per (session, model, local day). Uses `step-finish` parts when present (Kilo's per-step source
+    with routed model ids and no sub-agent cost propagation), falling back to assistant `message.data.tokens`
+    only when a message has no `step-finish` parts. All five buckets (`input`, `cache.read`, `cache.write`,
+    `output`, `reasoning`) are disjoint and added. Deduplicates forked copies across sessions by `generationID`
+    or by `(msg_time, step, model, tokens)` when `msg_time < session.time_created`."""
+    sessions: dict[str, tuple[Optional[str], Optional[str], float]] = {}
     parts: dict[str, list[tuple[str, str, Any, Optional[str]]]] = {}
+    step_parts: dict[str, list[dict[str, Any]]] = {}
     versions: dict[str, Any] = {}
-    unread: dict[str, tuple[dict[str, int], Any]] = {}  # session -> its unread record types, time of the first
+    unread: Unread = {}
+    odd_sessions: set[str] = set()
+    odd_parts: Unread = {}  # message -> its steps and tool calls that cannot be used
+    unknown_model = f"{provider}-unknown"
+    s_shape = _OPENCODE_SESSION_OC if provider == "opencode" else _OPENCODE_SESSION
+    m_shape = _OPENCODE_MESSAGE_OC if provider == "opencode" else _OPENCODE_MESSAGE
+    p_shape = _OPENCODE_PART_OC if provider == "opencode" else _OPENCODE_PART
+
+    def _db_not_read(field: str, problem: str) -> list[SessionRecord]:
+        issues: dict[str, int] = {}
+        log_format.note(issues, None, field, problem)
+        return log_format.finish([], issues, session_id=f"{provider}-db", provider=provider,
+                                 model=unknown_model, day="unknown", timestamp="")
+
+    ok_db, db_unreadable = _path_accessible(Path(db_path), want_dir=False)
+    if db_unreadable:
+        return _db_not_read("database", log_format.UNREADABLE)
+    if not ok_db:
+        return []
     try:
         with _sqlite_snapshot(db_path) as conn:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"session_v2", "session_message", "session_part"} <= tables:
-                return []
-            ver = "version" if any(r[1] == "version" for r in conn.execute("PRAGMA table_info(session_v2)")) else "NULL"
-            for sid, directory, parent, version in conn.execute(
-                    f"SELECT id, directory, parent_id, {ver} FROM session_v2"):
-                sessions[str(sid)] = (directory if isinstance(directory, str) else None, parent or None)
+            has_v1 = {"session", "message", "part"} <= tables
+            has_v2 = {"session_v2", "session_message", "session_part"} <= tables
+            use_v1 = (provider == "kilo" and has_v1) or (provider != "kilo" and not has_v2 and has_v1)
+            if not use_v1 and not has_v2:
+                if provider == "opencode":
+                    return []
+                req = ("session", "message", "part") if provider == "kilo" else ("session_v2", "session_message", "session_part")
+                missing_tbl = next((t for t in req if t not in tables), req[0])
+                return _db_not_read(missing_tbl, log_format.MISSING)
+            projects: dict[str, str] = {}
+            if use_v1 and "project" in tables:
+                p_cols = {r[1] for r in conn.execute("PRAGMA table_info(project)")}
+                if {"id", "worktree"} <= p_cols:
+                    for pid, wt in conn.execute("SELECT id, worktree FROM project"):
+                        if isinstance(wt, str) and wt:
+                            projects[str(pid)] = wt
+            stbl = "session" if use_v1 else "session_v2"
+            s_cols = {r[1] for r in conn.execute(f"PRAGMA table_info({stbl})")}
+            ver = "version" if "version" in s_cols else "NULL"
+            sc_col = "time_created" if "time_created" in s_cols else "0"
+            pj_col = "project_id" if "project_id" in s_cols else "NULL"
+            for row in conn.execute(f"SELECT id, directory, parent_id, {ver}, {sc_col}, {pj_col} FROM {stbl}"):
+                issues: dict[str, int] = {}
+                if log_format.unusable(dict(zip(_OPENCODE_SESSION, (*row[:4], row[4] or None, row[5]))), s_shape,
+                                       issues):
+                    _note_unread(unread, row[0], issues)
+                    odd_sessions.add(str(row[0]))  # it may be a fork: its messages could count twice
+                    continue
+                sid, directory, parent, version, s_created, pid = row
+                sc = float(s_created) if isinstance(s_created, (int, float)) and not isinstance(s_created, bool) else 0.0
+                cwd_val = directory if isinstance(directory, str) and directory else projects.get(str(pid))
+                sessions[str(sid)] = (cwd_val, parent or None, sc)
                 versions[str(sid)] = version
-            others = conn.execute("SELECT session_id, type, time_created, data FROM session_message "
-                                  "WHERE type NOT IN ('assistant', 'user', 'system', 'synthetic') "
-                                  "AND data LIKE '%oken%'").fetchall()
-            for mid, pdata in conn.execute(
-                "SELECT message_id, data FROM session_part WHERE type = 'tool' ORDER BY message_id, ordinal"
-            ):
-                try:
-                    pd = json.loads(pdata)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(pd, dict):
-                    continue
-                state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
-                result = state.get("output") if "output" in state else state.get("content")
-                parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
-                                                       str(state.get("status") or ""), state.get("input"),
-                                                       _result_fingerprint(result)))
-            msgs = conn.execute(
-                "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
-                "ORDER BY session_id, seq, time_created"
-            ).fetchall()
-            known = conn.execute("SELECT count(*) = 0 OR sum(type IN ('assistant', 'user', 'system', 'synthetic')) > 0 "
-                                 "FROM session_message").fetchone()[0]
+            if use_v1:
+                others = []
+                for mid, psid, p_tc, pdata in conn.execute(
+                        "SELECT message_id, session_id, time_created, data FROM part ORDER BY message_id, rowid"):
+                    pd = _load_odd(pdata, p_shape, unread, psid, p_tc, versions.get(str(psid)))
+                    if pd is None:
+                        step_parts.setdefault(str(mid), []).extend([None] * ('"step-finish"' in str(pdata)))
+                        continue
+                    ptype = pd.get("type")
+                    if ptype == "step-finish":
+                        step_parts.setdefault(str(mid), []).append(pd)
+                    elif ptype == "tool":
+                        state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+                        result = state.get("output") if "output" in state else state.get("content")
+                        st = str(state.get("status") or "")
+                        meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                        if isinstance(meta.get("exit"), int) and not isinstance(meta.get("exit"), bool) and meta["exit"] != 0:
+                            st = "error"
+                        parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
+                                                               st, state.get("input"),
+                                                               _result_fingerprint(result)))
+                    elif isinstance(ptype, str) and ptype not in log_format.OPENCODE_PART_TYPES and log_format.has_token_counts(pd):
+                        issues = {}
+                        log_format.note(issues, versions.get(str(psid)), ptype, log_format.UNKNOWN_TYPE)
+                        _note_unread(unread, psid, issues, p_tc)
+                raw_msgs = conn.execute(
+                    "SELECT id, session_id, time_created, data FROM message ORDER BY session_id, time_created, id"
+                ).fetchall()
+                msgs, known = [], not raw_msgs
+                for mid, sid, t_created, raw in raw_msgs:
+                    try:
+                        md = log_format.loads(raw)
+                    except log_format.OddLine:
+                        md = {"role": "assistant"}  # noted where the answers are read
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(md, dict):
+                        continue
+                    role = md.get("role")
+                    if role is not None and not isinstance(role, str):
+                        role = "assistant"  # likewise
+                    known = known or role in ("assistant", "user", "system", "synthetic")
+                    if role == "assistant":
+                        msgs.append((mid, sid, t_created, raw))
+                    elif role not in ("user", "system", "synthetic", None) and log_format.has_token_counts(md):
+                        others.append((sid, str(role), t_created, raw))
+            else:
+                others = conn.execute("SELECT session_id, type, time_created, data FROM session_message "
+                                      "WHERE type NOT IN ('assistant', 'user', 'system', 'synthetic') "
+                                      "AND data LIKE '%oken%'").fetchall()
+                for mid, ptype, pdata in conn.execute(
+                    "SELECT message_id, type, data FROM session_part WHERE type IN ('tool', 'step-finish') "
+                    "ORDER BY message_id, ordinal"
+                ):
+                    pd = _load_odd(pdata, p_shape, odd_parts, mid)
+                    if pd is None:
+                        step_parts.setdefault(str(mid), []).extend([None] * (ptype == "step-finish"))
+                        continue
+                    if ptype == "step-finish":
+                        step_parts.setdefault(str(mid), []).append(pd)
+                    else:
+                        state = pd.get("state") if isinstance(pd.get("state"), dict) else {}
+                        result = state.get("output") if "output" in state else state.get("content")
+                        st = str(state.get("status") or "")
+                        meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+                        if isinstance(meta.get("exit"), int) and not isinstance(meta.get("exit"), bool) and meta["exit"] != 0:
+                            st = "error"
+                        parts.setdefault(str(mid), []).append((str(pd.get("name") or pd.get("tool") or ""),
+                                                               st, state.get("input"),
+                                                               _result_fingerprint(result)))
+                msgs = conn.execute(
+                    "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
+                    "ORDER BY session_id, seq, time_created"
+                ).fetchall()
+                known = conn.execute("SELECT count(*) = 0 OR sum(type IN ('assistant', 'user', 'system', 'synthetic')) > 0 "
+                                     "FROM session_message").fetchone()[0]
             if not known:
-                return _store_not_read("opencode", "database", log_format.NOTHING_KNOWN)
-    except (sqlite3.Error, OSError):
+                return _db_not_read("database", log_format.NOTHING_KNOWN)
+    except FileNotFoundError:
         return []
+    except sqlite3.OperationalError as exc:
+        m = re.search(r"no such column:\s*(?:\w+\.)?([A-Za-z][A-Za-z0-9_.-]{0,39})", str(exc), re.IGNORECASE)
+        return _db_not_read(m.group(1), log_format.MISSING) if m else _db_not_read("database", log_format.UNREADABLE)
+    except (sqlite3.Error, OSError):
+        return _db_not_read("database", log_format.UNREADABLE)
+
+    # Process older sessions first so an original session always keeps its messages over a later fork.
+    ordered_msgs = [row for _, row in sorted(
+        enumerate(msgs), key=lambda pair: (sessions.get(str(pair[1][1]), (None, None, 0.0))[2], str(pair[1][1]), pair[0]))]
+    for mid, sid, t_created, _raw in ordered_msgs if odd_parts else ():
+        if str(mid) in odd_parts:
+            _note_unread(unread, sid, odd_parts.pop(str(mid))[0], t_created)
+    seen_gen: dict[str, str] = {}
+    seen_fp: dict[tuple[Any, ...], str] = {}
 
     grouped: dict[tuple[str, str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str, str], list[tuple[int, int, int, int, list[str]]]] = {}
@@ -3742,52 +4091,97 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
     # Observed tool outcomes per session (a whole-store counter stamped one session's errors on every other)
     errors: dict[str, Counter[str]] = {}
     successes: dict[str, Counter[str]] = {}
-    for mid, sid, t_created, raw in msgs:
-        try:
-            d = json.loads(raw)
-        except (TypeError, ValueError):
+    for mid, sid, t_created, raw in ordered_msgs:
+        d = _load_odd(raw, m_shape, unread, sid, t_created, versions.get(str(sid)))
+        if d is None or str(sid) in odd_sessions:
             continue
-        if not isinstance(d, dict):
-            continue
+        if provider != "opencode":
+            issues = {}
+            if log_format.unusable({"time_created": t_created}, {"time_created": _T}, issues, versions.get(str(sid))):
+                _note_unread(unread, sid, issues)
+                continue
         model_obj = d.get("model") if isinstance(d.get("model"), dict) else {}
-        model = str(model_obj.get("id") or d.get("modelID") or "opencode-unknown")
+        msg_model = str(model_obj.get("id") or model_obj.get("modelID") or d.get("modelID") or unknown_model)
         sid = str(sid)
         times = d.get("time") if isinstance(d.get("time"), dict) else {}
-        tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else None
-        if tok is None and (d.get("error") or not times.get("completed")):
-            continue  # a failed or unfinished answer has no counts
-        cache = tok.get("cache") if tok and isinstance(tok.get("cache"), dict) else {}
-        if tok is None:
-            tok, problems = {}, [("tokens", log_format.MISSING)]
+        sess_cwd, parent, sess_created = sessions.get(sid, (None, None, 0.0))
+        path_obj = d.get("path") if isinstance(d.get("path"), dict) else {}
+        cwd = (path_obj.get("cwd") if isinstance(path_obj.get("cwd"), str) and path_obj.get("cwd") else None) or sess_cwd or (
+            path_obj.get("root") if isinstance(path_obj.get("root"), str) and path_obj.get("root") else None)
+        msg_created, msg_completed = times.get("created"), times.get("completed")
+        steps = step_parts.get(str(mid))
+        units: list[tuple[int, str, Any, Any, Any, Optional[dict[str, Any]], Optional[str]]] = []
+        if steps is not None:
+            for s_idx, pd in enumerate(steps):
+                if pd is None:  # noted above; the counts of the message may repeat other steps, so they do not stand in
+                    continue
+                pm = pd.get("model") if isinstance(pd.get("model"), dict) else {}
+                s_mod = str(pm.get("modelID") or pm.get("id") or msg_model)
+                pt = pd.get("time") if isinstance(pd.get("time"), dict) else {}
+                s_ts = pt.get("end") or pt.get("start") or msg_completed or msg_created or t_created
+                tok = pd.get("tokens") if isinstance(pd.get("tokens"), dict) else None
+                units.append((s_idx, s_mod, s_ts, pt.get("start"), pt.get("end"), tok, pd.get("generationID") or d.get("generationID")))
         else:
-            problems = log_format.token_problems(tok, ("input", "output"), ("reasoning",)) + (
-                [(f"cache.{k}", p) for k, p in log_format.token_problems(cache, ("read", "write"))]
-                if cache else [("cache", log_format.MISSING)])
-        day, iso_ts, epoch_sec = _to_seoul_time(times.get("created") or t_created)
-        cwd, parent = sessions.get(sid, (None, None))
-        key = (sid, model, day)
-        rec = grouped.get(key)
-        if rec is None:
-            rec = SessionRecord(session_id=sid, provider="opencode", model=model, status="MEASURED",
-                                bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
-                                cwd=cwd, is_sidechain=bool(parent), parent_session_id=parent)
-            grouped[key] = rec
-            turns_by_key[key] = []
-            outs_by_key[key] = []
-        if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
-            rec.epoch_sec = epoch_sec
-            rec.timestamp = iso_ts
-        rec.note_request(epoch_sec, iso_ts)
-        rec.request_count += 1
-        for name, problem in problems:
-            log_format.note(rec.format_issues, versions.get(sid), name, problem)
-        u_in, outp, reas = (_nonneg_int(tok.get(k)) for k in ("input", "output", "reasoning"))
-        c_rd, c_wr = _nonneg_int(cache.get("read")), _nonneg_int(cache.get("write"))
-        rec.buckets.uncached_input += u_in
-        rec.buckets.cache_write += c_wr
-        rec.buckets.cached_read += c_rd
-        rec.buckets.visible_output += outp
-        rec.buckets.reasoning_output += reas
+            tok = d.get("tokens") if isinstance(d.get("tokens"), dict) else None
+            if tok is None and (d.get("error") or not msg_completed):
+                continue  # a failed or unfinished answer has no counts
+            units.append((-1, msg_model, msg_created or t_created, None, None, tok, d.get("generationID")))
+
+        predates = (isinstance(msg_created, (int, float)) and not isinstance(msg_created, bool)
+                    and msg_created > 0 and sess_created > 0 and float(msg_created) < sess_created)
+        last_unit: Optional[tuple[tuple[str, str, str], SessionRecord, int, int, int, int, int]] = None
+        for s_idx, model, unit_ts, p_start, p_end, tok, gen_id in units:
+            cache = tok.get("cache") if tok and isinstance(tok.get("cache"), dict) else {}
+            if tok is None:
+                tok_d, problems = {}, [("tokens", log_format.MISSING)]
+            else:
+                tok_d = tok
+                problems = log_format.token_problems(tok_d, ("input", "output"), ("reasoning",)) + (
+                    [(f"cache.{k}", p) for k, p in log_format.token_problems(cache, ("read", "write"))]
+                    if cache else [("cache", log_format.MISSING)])
+            u_in, outp, reas = (_nonneg_int(tok_d.get(k)) for k in ("input", "output", "reasoning"))
+            c_rd, c_wr = _nonneg_int(cache.get("read")), _nonneg_int(cache.get("write"))
+            if not problems:
+                gen_key = gen_id if isinstance(gen_id, str) and gen_id else None
+                fp = (_hashable(msg_created), _hashable(msg_completed), s_idx, _hashable(p_start), _hashable(p_end),
+                      model, u_in, c_wr, c_rd, outp, reas)
+                if (gen_key and gen_key in seen_gen and seen_gen[gen_key] != sid) or (
+                        predates and fp in seen_fp and seen_fp[fp] != sid):
+                    continue  # copied into a forked session: already counted in an earlier session
+                if gen_key:
+                    seen_gen.setdefault(gen_key, sid)
+                if msg_created is not None:
+                    seen_fp.setdefault(fp, sid)
+            day, iso_ts, epoch_sec = _to_seoul_time(unit_ts)
+            key = (sid, model, day)
+            rec = grouped.get(key)
+            if rec is None:
+                rec = SessionRecord(session_id=sid, provider=provider, model=model, status="MEASURED",
+                                    bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                                    cwd=cwd, is_sidechain=bool(parent), parent_session_id=parent)
+                grouped[key] = rec
+                turns_by_key[key] = []
+                outs_by_key[key] = []
+            if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
+                rec.epoch_sec = epoch_sec
+                rec.timestamp = iso_ts
+            rec.note_request(epoch_sec, iso_ts)
+            rec.request_count += 1
+            for name, problem in problems:
+                log_format.note(rec.format_issues, versions.get(sid), name, problem)
+            rec.buckets.uncached_input += u_in
+            rec.buckets.cache_write += c_wr
+            rec.buckets.cached_read += c_rd
+            rec.buckets.visible_output += outp
+            rec.buckets.reasoning_output += reas
+            if last_unit is not None:
+                lk, lr, lu, lcw, lcr, lo, lre = last_unit
+                turns_by_key[lk].append((lr.request_count, lu + lcw, lcr, lo + lre, []))
+                outs_by_key[lk].append([])
+            last_unit = (key, rec, u_in, c_wr, c_rd, outp, reas)
+        if last_unit is None:
+            continue
+        key, rec, u_in, c_wr, c_rd, outp, reas = last_unit
         labels: list[str] = []
         t_calls: list[tuple[str, str, Optional[str], str]] = []
         order = []
@@ -3818,42 +4212,1428 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
         traces[key[0]].attach(rec.forensics)
     for sid, kind, t_created, raw in others:
         try:
-            counts = log_format.has_token_counts(json.loads(raw))
+            counts = log_format.has_token_counts(log_format.loads(raw))
         except (TypeError, ValueError):
             continue
         if counts:
-            log_format.note(unread.setdefault(str(sid), ({}, t_created))[0], versions.get(str(sid)), kind,
-                            log_format.UNKNOWN_TYPE)
-    out_recs = log_format.finish(list(grouped.values()))
-    for sid, (issues, t_created) in unread.items():
-        own = [r for r in out_recs if r.session_id == sid]
-        day, iso_ts, epoch_sec = _to_seoul_time(t_created)
-        new = log_format.finish(own, issues, session_id=sid, provider="opencode", model="opencode-unknown", day=day,
-                                timestamp=iso_ts, epoch_sec=epoch_sec, cwd=sessions.get(sid, (None, None))[0])
-        out_recs += [] if own else new
-    return out_recs
+            issues = {}
+            log_format.note(issues, versions.get(str(sid)), kind, log_format.UNKNOWN_TYPE)
+            _note_unread(unread, sid, issues, t_created)
+    return _with_unread(log_format.finish(list(grouped.values())), unread, provider,
+                        lambda sid: {"cwd": sessions.get(sid, (None, None, 0.0))[0]})
+
+
+def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
+    """Parse OpenCode's SQLite store (`session_v2` / `session_message` / `session_part`) read-only."""
+    return _parse_opencode_family_db(db_path, provider="opencode")
+
+
+def parse_kilo_db(db_path: Path) -> list[SessionRecord]:
+    """Parse Kilo CLI's SQLite store (`session` / `message` / `part`, step-finish parts first) read-only."""
+    return _parse_opencode_family_db(db_path, provider="kilo")
+
+
+def _path_accessible(path: Path, *, want_dir: bool = False) -> tuple[bool, bool]:
+    """Return (exists_of_expected_kind, unreadable_os_error)."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False, False
+    except OSError:
+        return False, True
+    return (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)), False
+
+
+def _stat_sig(path: Path | str) -> Optional[tuple[int, int, int, int, int]]:
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def _transient(recs: list[SessionRecord]) -> bool:
+    """Was something not read that may be readable next time? Then the cache must not remember it."""
+    return any(k.rsplit("|", 1)[-1] in (log_format.UNREADABLE, log_format.READ_ERROR) for r in recs for k in r.format_issues)
+
+
+def _source_cache_records(cache: IncrementalCache, provider: str, key: str, state_fn: Callable[[], str],
+                          parse_fn: Callable[[], list[SessionRecord]]) -> list[SessionRecord]:
+    before = state_fn()
+    cached = cache.get_source(key, before)
+    if cached is not None:
+        return [_cache_dict_to_record(d) for d in cached]
+    try:
+        recs = parse_fn()
+    except Exception as exc:  # no reader should get here: one store must not stop the build all the same
+        cache.reader_errors.append(type(exc).__name__)
+        return _store_not_read(provider, "store", log_format.READ_ERROR)
+    if recs and not _transient(recs) and state_fn() == before:  # empty or transient read error is never cached
+        cache.put_source(key, before, recs)
+    return recs
+
+
+_COPILOT_REQ_FIELDS = ("inputTokens", "outputTokens")
+_COPILOT_OPT_FIELDS = ("cacheReadTokens", "cacheWriteTokens", "reasoningTokens")
+
+
+def _copilot_home() -> Path:
+    raw = os.environ.get("COPILOT_HOME", "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".copilot"
+
+
+_COPILOT_PLACE = {"cwd": _N, "gitRoot": _N, "branch": _N, "headCommit": _N}
+_COPILOT_LINE = {"type": _X, "occurredAt": _T, "timestamp": _T, "data": {}}
+_COPILOT_DATA = {
+    "session.start": {"sessionId": _N, "copilotVersion": _N, "selectedModel": _N, "context": _COPILOT_PLACE, **_COPILOT_PLACE},
+    "session.context_changed": _COPILOT_PLACE,
+    "session.model_change": {"newModel": _N},
+    "session.usage_record": {"usage": {"model": _N, "accounting": {"sourceSessionId": _N, "sequence": _K}}},
+    "session.shutdown": {"sessionStartTime": _T, "usageAccountingWatermarks": {},
+                         "modelMetrics": {"*": {"usage": {}, "requests": {"count": _C}}}}}
+_COPILOT_ROW = {"session_id": _N, "model": _N, "copilot_usage_model": _N, "created_at": _T}
+
+
+def _copilot_event_chain(session_dir: Path) -> tuple[list[Path], list[tuple[str, str]]]:
+    """Chronological event files in a Copilot session dir, following `session.journal_link` backwards."""
+    cur = session_dir / "events.jsonl"
+    try:
+        st = os.stat(cur)
+        if not stat.S_ISREG(st.st_mode):
+            return [], [] if stat.S_ISDIR(st.st_mode) else [("events.jsonl", log_format.READ_ERROR)]
+        root_real = session_dir.resolve()
+        cur_real = cur.resolve()
+    except (FileNotFoundError, NotADirectoryError):
+        return [], []
+    except (OSError, RuntimeError, ValueError):
+        return [], [("events.jsonl", log_format.READ_ERROR)]
+    if not cur_real.is_relative_to(root_real):
+        return [], [("session.journal_link", log_format.OUTSIDE_LINK)]
+    chain, seen_real, chain_issues = [cur], {cur_real}, []
+    while True:
+        prev_name = None
+        try:
+            for line in iter_jsonl_lines(cur):
+                if "journal_link" not in line:
+                    continue
+                try:
+                    d = log_format.loads(line)
+                except ValueError:
+                    continue
+                data = d.get("data") if isinstance(d, dict) else None
+                if isinstance(data, dict) and d.get("type") == "session.journal_link" and d.get("checkpoint") is not True:
+                    pf = data.get("previousFile")
+                    if isinstance(pf, str) and pf:
+                        prev_name = pf
+                        break
+        except OSError:
+            chain_issues.append(("events.jsonl", log_format.READ_ERROR))
+            break
+        if not prev_name:
+            break
+        try:
+            cand = Path(prev_name) if Path(prev_name).is_absolute() else session_dir / prev_name
+            cand_real = cand.resolve()
+        except (OSError, RuntimeError, ValueError):
+            chain_issues.append(("session.journal_link", log_format.INCOMPLETE_CHAIN))
+            break
+        if not cand_real.is_relative_to(root_real):
+            chain_issues.append(("session.journal_link", log_format.OUTSIDE_LINK))
+            break
+        if cand_real in seen_real:
+            break
+        try:
+            present = stat.S_ISREG(os.stat(cand_real).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            present = False
+        except (OSError, RuntimeError, ValueError):
+            chain_issues.append(("session.journal_link", log_format.INCOMPLETE_CHAIN))
+            break
+        if not present:
+            chain_issues.append(("session.journal_link", log_format.INCOMPLETE_CHAIN))
+            break
+        seen_real.add(cand_real)
+        chain.append(cand_real)
+        cur = cand_real
+    chain.reverse()
+    return chain, chain_issues
+
+
+def _copilot_apply_usage(
+    grouped: dict[tuple[str, str, str], SessionRecord], sid: str, model: str, ts: Any,
+    vals: tuple[int, int, int, int, int], reqs: int, version: Any, problems: list[tuple[str, str]],
+    ctx: tuple[Optional[str], Optional[str], Optional[str]],
+) -> None:
+    inp, cr, cw, outp, reas = vals
+    cwd, branch, sha = ctx
+    day, iso_ts, epoch_sec = _to_seoul_time(ts)
+    key = (sid, model, day)
+    rec = grouped.get(key)
+    if rec is None:
+        rec = SessionRecord(session_id=sid, provider="copilot", model=model, status="MEASURED",
+                            bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                            cwd=cwd, git_branch=branch, git_sha=sha)
+        grouped[key] = rec
+    if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
+        rec.epoch_sec, rec.timestamp = epoch_sec, iso_ts
+    rec.note_request(epoch_sec, iso_ts)
+    rec.request_count += reqs
+    for name, problem in problems:
+        log_format.note(rec.format_issues, version, name, problem)
+    rec.buckets.uncached_input += max(0, inp - cr - cw)
+    rec.buckets.cache_write += cw
+    rec.buckets.cached_read += cr
+    rec.buckets.visible_output += max(0, outp - reas)
+    rec.buckets.reasoning_output += reas
+
+
+def _read_copilot_session(session_dir: Path) -> Optional[dict[str, Any]]:
+    chain, chain_issues = _copilot_event_chain(session_dir)
+    if not chain and not chain_issues:
+        return None
+    sid, version, cwd, branch, sha, model_cur, first_ts = session_dir.name, None, None, None, None, "copilot-unknown", None
+    has_usage, first_usage_ep, usage_rows, shutdown_rows, unread = False, 0.0, [], [], {}
+    noted_read_err = any(p == log_format.READ_ERROR for _, p in chain_issues)
+    for path in chain:
+        try:
+            lines = list(iter_jsonl_lines(path))
+        except OSError:
+            if not noted_read_err:
+                chain_issues.append(("events.jsonl", log_format.READ_ERROR))
+                noted_read_err = True
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                d = log_format.loads_line(line)
+            except log_format.OddLine:
+                log_format.note(unread, version, log_format.WHOLE_LINE, log_format.ODD)
+                continue
+            except ValueError:
+                continue
+            if (not isinstance(d, dict) or d.get("checkpoint") is True
+                    or log_format.unusable(d, _COPILOT_LINE, unread, version)):
+                continue
+            kind, data = d.get("type"), d.get("data") or {}
+            if log_format.unusable(data, _COPILOT_DATA.get(kind, {}), unread, version):
+                continue
+            ts = d.get("occurredAt") or d.get("timestamp")
+            first_ts = first_ts or ts
+            if kind in ("session.start", "session.context_changed"):
+                csrc = data.get("context") if kind == "session.start" and isinstance(data.get("context"), dict) else data
+                if kind == "session.start":
+                    sid = data["sessionId"] if isinstance(data.get("sessionId"), str) and data["sessionId"] else sid
+                    version = data["copilotVersion"] if isinstance(data.get("copilotVersion"), str) else version
+                    if isinstance(data.get("selectedModel"), str) and data["selectedModel"]:
+                        model_cur = data["selectedModel"]
+                ncwd = csrc.get("cwd") or csrc.get("gitRoot")
+                cwd = ncwd if isinstance(ncwd, str) and ncwd else cwd
+                branch = csrc["branch"] if isinstance(csrc.get("branch"), str) and csrc["branch"] else branch
+                sha = csrc["headCommit"] if isinstance(csrc.get("headCommit"), str) and csrc["headCommit"] else sha
+            elif kind == "session.model_change" and isinstance(data.get("newModel"), str) and data["newModel"]:
+                model_cur = data["newModel"]
+            elif kind == "session.usage_record":
+                has_usage = True
+                ep = _to_seoul_time(ts)[2]
+                if ep > 0 and (first_usage_ep == 0.0 or ep < first_usage_ep):
+                    first_usage_ep = ep
+                u = data.get("usage")
+                if not isinstance(u, dict):
+                    usage_rows.append((ts, model_cur, None, {}, [("usage", log_format.MISSING)]))
+                    continue
+                acc = u.get("accounting") if isinstance(u.get("accounting"), dict) else {}
+                acc_key = ((str(acc["sourceSessionId"]), _hashable(acc["sequence"]))
+                           if acc.get("sourceSessionId") not in (None, "") and acc.get("sequence") is not None else None)
+                probs = log_format.token_problems(u, _COPILOT_REQ_FIELDS, _COPILOT_OPT_FIELDS)
+                usage_rows.append((ts, str(u.get("model") or model_cur or "copilot-unknown"), acc_key, u, probs))
+            elif kind == "session.shutdown" and isinstance(data.get("modelMetrics"), dict) and data["modelMetrics"]:
+                wm = data.get("usageAccountingWatermarks") if isinstance(data.get("usageAccountingWatermarks"), dict) else {}
+                shutdown_rows.append((ts or data.get("sessionStartTime"), data["modelMetrics"], wm, not has_usage))
+            elif isinstance(kind, str) and kind not in log_format.COPILOT_TYPES and log_format.has_token_counts(data):
+                log_format.note(unread, version, kind, log_format.UNKNOWN_TYPE)
+        if log_format.nothing_known("copilot", lines):
+            log_format.note(unread, version, log_format.LOG_FILE, log_format.NOTHING_KNOWN)
+    if not cwd and os.path.isfile(session_dir / "workspace.yaml"):
+        try:
+            for ln in iter_jsonl_lines(session_dir / "workspace.yaml"):
+                if ln.startswith("cwd:"):
+                    cwd = ln[4:].strip().strip("\"'") or None
+                    break
+        except OSError:
+            pass
+    for field, problem in chain_issues:
+        log_format.note(unread, version, field, problem)
+    return {"dir": session_dir.name, "sid": sid, "raw_sid": sid, "ver": version, "ctx": (cwd, branch, sha),
+            "ts": first_ts, "has_usage": has_usage, "first_usage_ep": first_usage_ep, "usage": usage_rows,
+            "shutdowns": shutdown_rows, "unread": unread}
+
+
+def _copilot_db_not_read(field: str, problem: str) -> list[SessionRecord]:
+    issues: dict[str, int] = {}
+    log_format.note(issues, None, field, problem)
+    return log_format.finish([], issues, session_id="copilot-db", provider="copilot",
+                             model="copilot-unknown", day="unknown", timestamp="")
+
+
+def _load_copilot_db(db_path: Path) -> tuple[dict[str, tuple[Optional[str], Optional[str]]], list[tuple], list[SessionRecord]]:
+    sessions: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    odd: dict[str, int] = {}
+    req_cols = ("input_tokens", "output_tokens")
+    opt_cols = ("cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
+    ok_db, db_unreadable = _path_accessible(Path(db_path), want_dir=False)
+    if db_unreadable:
+        return sessions, [], _copilot_db_not_read("session-store.db", log_format.UNREADABLE)
+    if not ok_db:
+        return sessions, [], []
+    try:
+        with _sqlite_snapshot(db_path) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "assistant_usage_events" not in tables:
+                if not tables:
+                    return sessions, [], []
+                return sessions, [], _copilot_db_not_read("assistant_usage_events", log_format.MISSING)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(assistant_usage_events)")}
+            missing = [c for c in req_cols if c not in cols]
+            if missing:
+                issues = {}
+                for c in missing:
+                    log_format.note(issues, None, c, log_format.MISSING)
+                return sessions, [], log_format.finish([], issues, session_id="copilot-db", provider="copilot",
+                                                       model="copilot-unknown", day="unknown", timestamp="")
+            if "sessions" in tables:
+                scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}
+                c_cwd, c_br = ("cwd" if "cwd" in scols else "NULL"), ("branch" if "branch" in scols else "NULL")
+                for sid, cwd, br in conn.execute(f"SELECT id, {c_cwd}, {c_br} FROM sessions"):
+                    if log_format.unusable({"cwd": cwd, "branch": br}, _COPILOT_PLACE, odd):
+                        continue
+                    sessions[str(sid)] = (cwd, br)
+            sel = ", ".join(c if c in cols else "NULL" for c in (
+                "session_id", "model", "copilot_usage_model", *req_cols, *opt_cols, "created_at"))
+            rows = conn.execute(f"SELECT {sel} FROM assistant_usage_events").fetchall()
+    except FileNotFoundError:
+        return sessions, [], []
+    except sqlite3.OperationalError as exc:
+        m = re.search(r"no such column:\s*(?:\w+\.)?([A-Za-z][A-Za-z0-9_.-]{0,39})", str(exc), re.IGNORECASE)
+        return sessions, [], (_copilot_db_not_read(m.group(1), log_format.MISSING) if m
+                              else _copilot_db_not_read("session-store.db", log_format.UNREADABLE))
+    except (sqlite3.Error, OSError):
+        return sessions, [], _copilot_db_not_read("session-store.db", log_format.UNREADABLE)
+    out_rows = []
+    for sid, mod, cmod, inp, outp, cr, cw, reas, created_at in rows:
+        sid_s = str(sid or "")
+        if not sid_s:  # an event file may have the same call, so without it the call could count twice
+            log_format.note(odd, None, "session_id", log_format.ODD)
+            continue
+        if log_format.unusable(dict(zip(_COPILOT_ROW, (sid, mod, cmod, created_at))), _COPILOT_ROW, odd):
+            continue
+        probs = log_format.token_problems(
+            {"input_tokens": inp, "output_tokens": outp, "cache_read_tokens": cr,
+             "cache_write_tokens": cw, "reasoning_tokens": reas}, req_cols, opt_cols)
+        mod_s = str(mod or cmod or "copilot-unknown")
+        alt_s = str(cmod) if isinstance(cmod, str) and cmod else mod_s
+        vals = (_nonneg_int(inp), _nonneg_int(cr), _nonneg_int(cw), _nonneg_int(outp), _nonneg_int(reas))
+        out_rows.append((sid_s, mod_s, alt_s, vals, created_at, probs))
+    return sessions, out_rows, log_format.finish([], odd, session_id="copilot-db", provider="copilot",
+                                                 model="copilot-unknown", day="unknown", timestamp="")
+
+
+def _shutdown_key(ts: Any, mm: dict[str, Any]) -> str:
+    return json.dumps([ts, mm], sort_keys=True)
+
+
+def _has_pos_wm(wm: dict[str, Any]) -> bool:
+    return any(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in wm.values())
+
+
+def _copilot_shutdown_grouped(
+    sid: str, ver: Any, ctx: tuple[Optional[str], Optional[str], Optional[str]],
+    rows: list[tuple], seen_sd: set[str],
+    grouped: Optional[dict[tuple[str, str, str], SessionRecord]] = None,
+) -> tuple[dict[tuple[str, str, str], SessionRecord], bool]:
+    out = grouped if grouped is not None else {}
+    prev: dict[str, tuple[int, ...]] = {}
+    seen_non_wm = False
+    for ts, mm, wm in rows:
+        if _has_pos_wm(wm):
+            continue
+        seen_non_wm = True
+        skey = _shutdown_key(ts, mm)
+        copied = skey in seen_sd
+        seen_sd.add(skey)
+        for model, mobj in mm.items():
+            if not isinstance(mobj, dict):
+                continue
+            u = mobj.get("usage")
+            if not isinstance(u, dict):
+                if not copied:
+                    _copilot_apply_usage(out, sid, str(model), ts, (0,) * 5, 1, ver, [("usage", log_format.MISSING)], ctx)
+                continue
+            probs = log_format.token_problems(u, _COPILOT_REQ_FIELDS, _COPILOT_OPT_FIELDS)
+            reqs = _nonneg_int((mobj.get("requests") or {}).get("count") if isinstance(mobj.get("requests"), dict) else 0)
+            cur = (*(_nonneg_int(u.get(k)) for k in (
+                "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens")), reqs)
+            old = prev.get(model, (0,) * 6)
+            prev[model] = cur
+            if copied:
+                continue
+            delta = cur if any(c < p for c, p in zip(cur[:5], old[:5])) else tuple(c - p for c, p in zip(cur, old))
+            if not probs and not any(delta[:5]) and delta[5] == 0:
+                continue
+            _copilot_apply_usage(out, sid, str(model), ts, delta[:5], max(1, delta[5]) if any(delta[:5]) else max(0, delta[5]), ver, probs, ctx)
+    return out, seen_non_wm
+
+
+def _copilot_totals_by_model(recs: Iterable[SessionRecord]) -> dict[str, tuple[int, int, int, int, int]]:
+    agg: dict[str, list[int]] = {}
+    for r in recs:
+        if any(k.rsplit("|", 1)[-1] not in log_format._KEEP_MEASURED for k in r.format_issues):
+            continue
+        b = r.buckets
+        cur = agg.setdefault(r.model, [0, 0, 0, 0, 0])
+        for i, v in enumerate((b.uncached_input, b.cache_write, b.cached_read, b.visible_output, b.reasoning_output)):
+            cur[i] += v
+    return {m: tuple(v) for m, v in agg.items()}
+
+
+def parse_copilot_db(db_path: Path, skip_sessions: set[str] | frozenset[str] = frozenset()) -> list[SessionRecord]:
+    """Read Copilot CLI's `session-store.db` strictly read-only, skipping `skip_sessions`."""
+    sessions, rows, err_recs = _load_copilot_db(db_path)
+    grouped: dict[tuple[str, str, str], SessionRecord] = {}
+    for sid_s, mod_s, _alt_s, vals, created_at, probs in rows:
+        if sid_s in skip_sessions:
+            continue
+        cwd, br = sessions.get(sid_s, (None, None))
+        _copilot_apply_usage(grouped, sid_s, mod_s, created_at, vals, 1, None, probs, (cwd, br, None))
+    return log_format.finish(list(grouped.values())) + err_recs
+
+
+def _copilot_vals_total(vals: tuple[int, int, int, int, int]) -> int:
+    inp, cr, cw, outp, reas = vals
+    return max(0, inp - cr - cw) + cw + cr + max(0, outp - reas) + reas
+
+
+def _copilot_collect_calls(
+    parsed: list[dict[str, Any]], db_by_sid: dict[str, list[tuple]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[tuple]], dict[str, list[tuple]], dict[str, dict[str, Any]], set[str]]:
+    dirs, sid_counts = {s["dir"] for s in parsed}, Counter(s["sid"] for s in parsed)
+    ev_acc_sids = {acc[0] for s in parsed for _, _, acc, _, _ in s["usage"] if acc}
+    wm_sids = {str(k) for s in parsed for _, _, wm, _ in s["shutdowns"] for k in wm}
+    for s in parsed:
+        if s["sid"] != s["dir"] and (
+            s["sid"] in dirs or sid_counts[s["sid"]] > 1 or s["sid"] in db_by_sid
+            or s["dir"] in db_by_sid or s["dir"] in ev_acc_sids or s["dir"] in wm_sids
+        ):
+            s["sid"] = s["dir"]
+    folder_by_sid = {s["sid"]: s for s in parsed}
+    ev_by_sid: dict[str, list[tuple]] = {}
+    holder_by_sid: dict[str, dict[str, Any]] = {}
+    foreign_in_folder: dict[str, list[tuple[str, tuple[int, int, int, int, int]]]] = {}
+    seen_acc: set[tuple[str, Any]] = set()
+    for own_pass in (True, False):
+        for s in parsed:
+            sid, seen_local = s["sid"], set()
+            for ts, model, acc, u, probs in s["usage"]:
+                if (acc is None or acc[0] == sid) != own_pass:
+                    continue
+                vals = tuple(_nonneg_int(u.get(k)) for k in (
+                    "inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens"))
+                if acc is None:
+                    ev_by_sid.setdefault(sid, []).append((ts, model, vals, probs))
+                    continue
+                owner = acc[0]
+                if not own_pass:
+                    holder_by_sid.setdefault(owner, s)
+                    if not probs and acc not in seen_local:
+                        seen_local.add(acc)
+                        foreign_in_folder.setdefault(sid, []).append((model, vals))
+                if acc not in seen_acc:
+                    seen_acc.add(acc)
+                    ev_by_sid.setdefault(owner, []).append((ts, model, vals, probs))
+    db_clean: dict[str, list[tuple]] = {sid: list(rows) for sid, rows in db_by_sid.items()}
+    for sid, f_calls in foreign_in_folder.items():
+        d_list = db_clean.get(sid)
+        if not d_list:
+            continue
+        for f_mod, f_vals in f_calls:
+            idx = next((i for i, r in enumerate(d_list) if not r[5] and r[3] == f_vals and f_mod in (r[1], r[2])), None)
+            if idx is None:
+                idx = next((i for i, r in enumerate(d_list) if not r[5] and r[3] == f_vals), None)
+            if idx is not None:
+                d_list.pop(idx)
+    return folder_by_sid, ev_by_sid, db_clean, holder_by_sid, ev_acc_sids
+
+
+def _copilot_reconcile(
+    e_list: list[tuple], d_list: list[tuple], *, prefer_event: bool, has_own_ev: bool,
+) -> tuple[list[tuple], bool, list[tuple]]:
+    """Reconcile event calls E(X) and DB rows D(X) one-to-one on the 5 raw counts."""
+    e_good, e_bad = [c for c in e_list if not c[3]], [c for c in e_list if c[3]]
+    d_good, d_bad = [r for r in d_list if not r[5]], [r for r in d_list if r[5]]
+    used_e, used_d, matched = set(), set(), []
+    for same_mod in (True, False):
+        for i, ec in enumerate(e_good):
+            if i in used_e:
+                continue
+            hit = next((j for j, dr in enumerate(d_good)
+                        if j not in used_d and dr[3] == ec[2] and (not same_mod or ec[1] in (dr[1], dr[2]))), None)
+            if hit is not None:
+                used_e.add(i)
+                used_d.add(hit)
+                dr = d_good[hit]
+                matched.append(ec if prefer_event else (dr[4], dr[1], dr[3], dr[5]))
+    e_un = [e_good[i] for i in range(len(e_good)) if i not in used_e]
+    d_un = [d_good[j] for j in range(len(d_good)) if j not in used_d]
+    d_call = lambda r: (r[4], r[1], r[3], r[5])
+    e_sum = sum(_copilot_vals_total(c[2]) for c in e_good)
+    d_sum = sum(_copilot_vals_total(r[3]) for r in d_good)
+    if not e_un or not d_un:
+        calls = matched + e_un + [d_call(r) for r in d_un]
+        if e_bad and not (not e_un and len(d_un) >= len(e_bad)):
+            calls.extend(e_bad)
+        if d_bad and not (not d_un and len(e_un) >= len(d_bad)):
+            calls.extend(d_call(r) for r in d_bad)
+        has_bad = any(c[3] for c in calls)
+        mismatch = (not has_bad and has_own_ev and bool(e_good) and bool(d_good) and e_sum != d_sum)
+        return calls, mismatch, d_un
+    if d_sum > e_sum:
+        calls = [d_call(r) for r in d_good] + [d_call(r) for r in d_bad]
+        if e_bad and len(d_good) < len(e_good) + len(e_bad):
+            calls.extend(e_bad)
+    else:
+        calls = list(e_good) + list(e_bad)
+        if d_bad and len(e_good) < len(d_good) + len(d_bad):
+            calls.extend(d_call(r) for r in d_bad)
+    return calls, (not any(c[3] for c in calls)), d_un
+
+
+def _db_has_row_by(rows: list[tuple], max_ep: float) -> bool:
+    if not rows:
+        return False
+    if max_ep <= 0:
+        return True
+    eps = [_to_seoul_time(r[4])[2] for r in rows]
+    return any(0 < ep <= max_ep for ep in eps) or all(ep == 0.0 for ep in eps)
+
+
+def _sd_matches_db_only(sd_ep: float, mm: dict[str, Any], db_only: dict[str, list[tuple]]) -> bool:
+    if not db_only:
+        return False
+    tot = [0, 0, 0, 0, 0, 0]
+    for mobj in mm.values():
+        if not isinstance(mobj, dict) or not isinstance(mobj.get("usage"), dict):
+            continue
+        u = mobj["usage"]
+        vals = (_nonneg_int(u.get(k)) for k in ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens", "reasoningTokens"))
+        for i, v in enumerate(vals):
+            tot[i] += v
+        tot[5] += _nonneg_int((mobj.get("requests") or {}).get("count") if isinstance(mobj.get("requests"), dict) else 0)
+    target = tuple(tot)
+    if not any(target[:5]):
+        return False
+    for rows in db_only.values():
+        agg = [0, 0, 0, 0, 0, 0]
+        for r in rows:
+            if r[5]:
+                continue
+            ep = _to_seoul_time(r[4])[2]
+            if sd_ep > 0 and ep > 0 and ep > sd_ep:
+                continue
+            for i, v in enumerate(r[3]):
+                agg[i] += v
+            agg[5] += 1
+        if tuple(agg) == target:
+            return True
+    return False
+
+
+def parse_copilot_root(root: Path) -> list[SessionRecord]:
+    """Harvest Copilot CLI: reconcile single calls E(X) vs D(X) per session, plus deduplicated shutdown deltas."""
+    ok_root, root_bad = _path_accessible(root, want_dir=True)
+    if root_bad:
+        return _copilot_db_not_read("copilot", log_format.UNREADABLE)
+    if not ok_root:
+        return []
+    try:
+        os.listdir(root)
+    except OSError:
+        return _copilot_db_not_read("copilot", log_format.UNREADABLE)
+    state_dir, db = root / "session-state", root / "session-store.db"
+    entries, state_err_recs = [], []
+    ok_sd, sd_bad = _path_accessible(state_dir, want_dir=True)
+    if sd_bad:
+        state_err_recs = _copilot_db_not_read("session-state", log_format.UNREADABLE)
+    elif ok_sd:
+        try:
+            entries = _folders_below(state_dir, "events.jsonl")
+        except OSError:
+            state_err_recs = _copilot_db_not_read("session-state", log_format.UNREADABLE)
+    db_sessions, db_rows, db_err_recs = _load_copilot_db(db)
+    parsed = [item for sdir in entries if (item := _read_copilot_session(sdir)) is not None]
+    db_by_sid: dict[str, list[tuple]] = {}
+    for row in db_rows:
+        db_by_sid.setdefault(row[0], []).append(row)
+    folder_by_sid, ev_by_sid, db_clean, holder_by_sid, _acc_sids = _copilot_collect_calls(parsed, db_by_sid)
+    all_sids = sorted(set(folder_by_sid) | set(ev_by_sid) | set(db_clean))
+    reconciled = {
+        sid: _copilot_reconcile(
+            ev_by_sid.get(sid, []), db_clean.get(sid, []),
+            prefer_event=(sid in folder_by_sid),
+            has_own_ev=(sid in folder_by_sid and folder_by_sid[sid]["has_usage"]),
+        ) for sid in all_sids
+    }
+    orphan_by_folder: dict[str, list[tuple]] = {}
+    for sid in all_sids:
+        if sid not in folder_by_sid and sid not in db_clean and sid in holder_by_sid:
+            orphan_by_folder.setdefault(holder_by_sid[sid]["sid"], []).extend(reconciled[sid][0])
+    db_only = {dsid: rows for dsid, rows in db_clean.items() if dsid not in folder_by_sid}
+    claimed_by: dict[str, set[str]] = {}
+    for s in parsed:
+        sid, calls, d_un, fep = s["sid"], reconciled[s["sid"]][0], reconciled[s["sid"]][2], s["first_usage_ep"]
+        for ts, mm, wm, before in s["shutdowns"]:
+            sd_ep = _to_seoul_time(ts)[2]
+            if s["has_usage"]:
+                covered = (not before) or _has_pos_wm(wm) or (
+                    fep > 0 and sd_ep > 0 and any(0 < _to_seoul_time(r[4])[2] <= sd_ep and _to_seoul_time(r[4])[2] < fep for r in d_un)
+                )
+            else:
+                covered = bool(calls) and _db_has_row_by(db_clean.get(sid, ()), sd_ep)
+            if not covered and db_only:
+                covered = _sd_matches_db_only(sd_ep, mm, db_only)
+            if covered:
+                claimed_by.setdefault(_shutdown_key(ts, mm), set()).add(sid)
+    seen_sd, out_recs = set(claimed_by), []
+    for s in parsed:
+        sid, ver, ctx = s["sid"], s["ver"], s["ctx"]
+        db_ctx = db_sessions.get(sid, (None, None))
+        eff_ctx = (ctx[0] or db_ctx[0], ctx[1] or db_ctx[1], ctx[2])
+        calls, mismatch, _d_un = reconciled[sid]
+        grouped: dict[tuple[str, str, str], SessionRecord] = {}
+        for ts, mod, vals, probs in (*calls, *orphan_by_folder.get(sid, ())):
+            _copilot_apply_usage(grouped, sid, mod, ts, vals, 1, ver, probs, eff_ctx)
+        if mismatch and grouped:
+            log_format.note(list(grouped.values())[-1].format_issues, ver, "session.usage_record", log_format.SOURCE_MISMATCH)
+        if s["has_usage"]:
+            early_rows = [(ts, mm, wm) for ts, mm, wm, before in s["shutdowns"] if before]
+            if early_rows:
+                _copilot_shutdown_grouped(sid, ver, eff_ctx, early_rows, seen_sd, grouped)
+        elif calls and s["shutdowns"]:
+            sd_rows = [(ts, mm, wm) for ts, mm, wm, _ in s["shutdowns"]]
+            other = {k for k, owners in claimed_by.items() if owners - {sid}}
+            sd_g, sd_seen = _copilot_shutdown_grouped(sid, ver, eff_ctx, sd_rows, other)
+            if sd_seen and grouped and _copilot_totals_by_model(grouped.values()) != _copilot_totals_by_model(sd_g.values()):
+                log_format.note(list(grouped.values())[-1].format_issues, ver, "session.shutdown", log_format.SOURCE_MISMATCH)
+            _copilot_shutdown_grouped(sid, ver, eff_ctx, sd_rows, seen_sd, grouped)
+        elif s["shutdowns"]:
+            _copilot_shutdown_grouped(sid, ver, eff_ctx, [(ts, mm, wm) for ts, mm, wm, _ in s["shutdowns"]], seen_sd, grouped)
+        day, iso_ts, epoch_sec = _to_seoul_time(s["ts"])
+        out_recs.extend(log_format.finish(list(grouped.values()), s["unread"], session_id=sid, provider="copilot",
+                                          model="copilot-unknown", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                                          cwd=eff_ctx[0], git_branch=eff_ctx[1], git_sha=eff_ctx[2]))
+    for dsid in sorted(db_only):
+        cwd, br, grouped = *db_sessions.get(dsid, (None, None)), {}
+        for ts, mod, vals, probs in reconciled[dsid][0]:
+            _copilot_apply_usage(grouped, dsid, mod, ts, vals, 1, None, probs, (cwd, br, None))
+        out_recs.extend(log_format.finish(list(grouped.values())))
+    return out_recs + state_err_recs + db_err_recs
+
+
+def _copilot_records(cache: IncrementalCache, root: Path) -> list[SessionRecord]:
+    def state() -> str:
+        db_real, sdir = os.path.realpath(root / "session-store.db"), root / "session-state"
+        seen: list[Any] = [SOURCE_REVISION, _cursor_revision(), *(_stat_sig(db_real + suf) for suf in ("", "-wal", "-journal"))]
+        try:
+            if sdir.is_dir():
+                for p in sorted(sdir.glob("*/*")):
+                    if p.name == "workspace.yaml" or (p.name.startswith("events") and p.name.endswith(".jsonl")):
+                        seen.append((f"{p.parent.name}/{p.name}", _stat_sig(p)))
+        except OSError:
+            pass
+        return json.dumps(seen)
+    return _source_cache_records(cache, "copilot", f"copilot:{root}", state, lambda: parse_copilot_root(root))
+
+
+def _sqlite_records(cache: IncrementalCache, provider: str, db: Path, parser_fn: Callable[[Path], list[SessionRecord]],
+                    key: Optional[str] = None) -> list[SessionRecord]:
+    def state() -> str:
+        db_real = os.path.realpath(db)
+        return json.dumps([SOURCE_REVISION, _cursor_revision(), *(_stat_sig(db_real + suf) for suf in ("", "-wal", "-journal"))])
+    return _source_cache_records(cache, provider, key or str(db), state, lambda: parser_fn(db))
 
 
 def _opencode_records(cache: IncrementalCache, db: Path) -> list[SessionRecord]:
-    """`parse_opencode_db`, skipped while the store, its journal and its write-ahead log are the same files with the
-    same sizes and times (a commit appends to the log or rewrites the store)."""
-    def state() -> str:
-        seen: list[Any] = [_cursor_revision()]
-        for suf in ("", "-wal", "-journal"):
+    """`parse_opencode_db`, skipped while the store, its journal and its write-ahead log are unchanged."""
+    return _sqlite_records(cache, "opencode", db, parse_opencode_db)
+
+
+_QWEN_REAS_INCLUDED = frozenset({"openai", "openai-responses", "qwen-oauth", "qwen-subscription"})
+_QWEN_REAS_EXTRA = frozenset({"gemini", "vertex-ai"})
+
+
+def _qwen_roots() -> list[Path]:
+    raw_h = os.environ.get("QWEN_HOME", "").strip()
+    raw_r = os.environ.get("QWEN_RUNTIME_DIR", "").strip()
+    roots = [Path(raw_h).expanduser() if raw_h else Path.home() / ".qwen"]
+    if raw_r:
+        rt = Path(raw_r).expanduser()
+        if str(rt.resolve()) != str(roots[0].resolve()):
+            roots.append(rt)
+    return roots
+
+
+_QWEN_LEDGER = {"sessionId": _N, "id": _N, "model": _N, "authType": _N, "timestamp": _T}
+_QWEN_CHAT = {"sessionId": _N, "uuid": _N, "agentId": _N, "model": _N, "cwd": _N, "gitBranch": _N, "timestamp": _T,
+              "type": _X, "subtype": _X, "usageMetadata": {}, "forkedFrom": {"sessionId": _N, "messageUuid": _N}}
+
+
+def _qwen_objects(line: str, shape: dict[str, Any], unread: Unread, name: str) -> Iterator[dict[str, Any]]:
+    """The objects of a line (two writers can leave several in one); what cannot be used is noted under its session,
+    else under the name of the file."""
+    try:
+        for d in _iter_json_objects(line):
+            if isinstance(d, dict):
+                issues: dict[str, int] = {}
+                if not log_format.unusable(d, shape, issues):
+                    yield d
+                sid = d.get("sessionId")
+                _note_unread(unread, sid if sid and not log_format.odd_field(d, {"sessionId": _N}) else name, issues,
+                             d.get("timestamp"))
+    except log_format.OddLine:
+        issues = {}
+        log_format.note(issues, None, log_format.WHOLE_LINE, log_format.ODD)
+        _note_unread(unread, name, issues)
+
+
+def _iter_json_objects(line: str) -> Iterator[Any]:
+    s = line.strip()
+    if not s:
+        return
+    try:
+        yield log_format.loads(s)
+        return
+    except log_format.OddLine:
+        raise
+    except ValueError:
+        pass
+    dec, i, n = json.JSONDecoder(), 0, len(s)
+    while i < n:
+        while i < n and s[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        try:
+            _, end = dec.raw_decode(s, i)
+            yield log_format.loads(s[i:end])
+            i = end
+        except log_format.OddLine:
+            raise
+        except RecursionError:
+            raise log_format.OddLine("nested too deeply") from None
+        except ValueError:
+            if isinstance(line, log_format.LastLine):
+                break
+            raise log_format.OddLine("not JSON") from None
+
+
+def _qwen_output_split(inp: int, outp: int, thoughts: int, total: int, auth_type: str) -> tuple[int, int]:
+    if total > 0 and outp <= total - inp <= outp + thoughts:
+        gen_out = total - inp
+        reas = min(thoughts, gen_out)
+        return max(0, gen_out - reas), reas
+    at = auth_type.strip().lower()
+    if at in _QWEN_REAS_INCLUDED:
+        return max(0, outp - thoughts), thoughts
+    if at in _QWEN_REAS_EXTRA:
+        return outp, thoughts
+    return outp, thoughts
+
+
+def _qwen_discover_files(roots: list[Path]) -> tuple[list[Path], list[Path], list[Path], list[Path]]:
+    """(ledgers, chats, sub-agent chats, what has the name of one and is no file)"""
+    ledgers, chats, subs, bad, seen = [], [], [], [], set()
+
+    def add(dst: list[Path], paths: Iterator[Path], *, skip_sidecars: bool = False) -> None:
+        files, odd, _ = _distinct_logs([p for p in sorted(paths) if not (
+            skip_sidecars and p.name.endswith((".ledger.jsonl", ".telemetry.jsonl")))])
+        bad.extend(odd)
+        for p in files:
+            sig = _stat_sig(p)
+            same = sig[:2] if sig and sig[1] else str(p.resolve())
+            if same not in seen:
+                seen.add(same)
+                dst.append(p)
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            if (root / "usage").is_dir():
+                add(ledgers, (root / "usage").glob("token-usage-*.jsonl"))
+            pdir = root / "projects"
+            if pdir.is_dir():
+                add(chats, pdir.glob("*/chats/*.jsonl"), skip_sidecars=True)
+                add(chats, pdir.glob("*/chats/archive/*.jsonl"), skip_sidecars=True)
+                add(subs, pdir.glob("*/subagents/*/agent-*.jsonl"))
+        except OSError:
+            continue
+    return ledgers, chats, subs, bad
+
+
+def _qwen_apply(
+    grouped: dict[tuple[str, str, str], SessionRecord], sid: str, model: str, ts: Any,
+    u_in: int, cached: int, vis: int, reas: int, probs: list[tuple[str, str]],
+    cwd: Optional[str] = None, branch: Optional[str] = None,
+    is_sidechain: bool = False, parent_sid: Optional[str] = None,
+) -> SessionRecord:
+    day, iso_ts, epoch_sec = _to_seoul_time(ts)
+    key = (sid, model, day)
+    rec = grouped.get(key)
+    if rec is None:
+        rec = SessionRecord(session_id=sid, provider="qwen", model=model, status="MEASURED",
+                            bucket_fidelity="4_bucket", day=day, timestamp=iso_ts, epoch_sec=epoch_sec,
+                            cwd=cwd, git_branch=branch, is_sidechain=is_sidechain, parent_session_id=parent_sid)
+        grouped[key] = rec
+    if epoch_sec > 0 and (rec.epoch_sec == 0 or epoch_sec > rec.epoch_sec):
+        rec.epoch_sec, rec.timestamp = epoch_sec, iso_ts
+    rec.note_request(epoch_sec, iso_ts)
+    rec.request_count += 1
+    for name, problem in probs:
+        log_format.note(rec.format_issues, None, name, problem)
+    rec.buckets.uncached_input += u_in
+    rec.buckets.cached_read += cached
+    rec.buckets.visible_output += vis
+    rec.buckets.reasoning_output += reas
+    return rec
+
+
+def parse_qwen_roots(roots: list[Path]) -> list[SessionRecord]:
+    """Harvest Qwen Code: monthly ledger plus older pre-ledger chat/sub-agent rows, else chat + sub-agent files."""
+    ledgers, chats, subs, bad = _qwen_discover_files(roots)
+    failed = [r for p in bad for r in _store_not_read("qwen", log_format.LOG_FILE, log_format.READ_ERROR, p.stem)]
+    ledger_sids, seen_led_ids = set(), set()
+    unread: Unread = {}
+    ledger_first_ep: dict[str, float] = {}
+    ledger_sigs: dict[str, set[tuple[int, int, int]]] = {}
+    led_grouped: dict[tuple[str, str, str], SessionRecord] = {}
+    for path in ledgers:
+        try:
+            lines = list(iter_jsonl_lines(path))
+        except OSError:
+            failed.extend(_store_not_read("qwen", log_format.LOG_FILE, log_format.READ_ERROR, path.name))
+            continue
+        for line in lines:
+            for d in _qwen_objects(line, _QWEN_LEDGER, unread, path.stem):
+                sid = str(d.get("sessionId") or "")
+                if not sid:  # a chat may have the same call, so without it the call could count twice
+                    issues: dict[str, int] = {}
+                    log_format.note(issues, None, "sessionId", log_format.ODD)
+                    _note_unread(unread, path.stem, issues, d.get("timestamp"))
+                    continue
+                ledger_sids.add(sid)
+                rid = d.get("id")
+                if isinstance(rid, str) and rid:
+                    if rid in seen_led_ids:
+                        continue
+                    seen_led_ids.add(rid)
+                probs = log_format.token_problems(
+                    d, ("inputTokens", "outputTokens"), ("cachedTokens", "thoughtsTokens", "totalTokens"))
+                inp, cached = _nonneg_int(d.get("inputTokens")), _nonneg_int(d.get("cachedTokens"))
+                outp, thoughts, total = (_nonneg_int(d.get(k)) for k in ("outputTokens", "thoughtsTokens", "totalTokens"))
+                vis, reas = _qwen_output_split(inp, outp, thoughts, total, str(d.get("authType") or ""))
+                ep = _to_seoul_time(d.get("timestamp"))[2]
+                if ep > 0 and (sid not in ledger_first_ep or ep < ledger_first_ep[sid]):
+                    ledger_first_ep[sid] = ep
+                sigs = ledger_sigs.setdefault(sid, set())
+                sigs.add((inp, cached, total))
+                if total == 0:
+                    sigs.add((inp, cached, inp + vis + reas))
+                _qwen_apply(led_grouped, sid, str(d.get("model") or "qwen-unknown"), d.get("timestamp"),
+                            max(0, inp - cached), cached, vis, reas, probs)
+
+    chat_meta: dict[str, tuple[Optional[str], Optional[str]]] = {}
+    non_fork, forked = [], []
+
+    def scan_chat(path: Path, *, is_sub: bool) -> None:
+        meta_model: Optional[str] = None
+        if is_sub and path.with_suffix(".meta.json").is_file():
             try:
-                st = os.stat(str(db) + suf)
-                seen.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+                md = log_format.loads("\n".join(iter_jsonl_lines(path.with_suffix(".meta.json"))))
+                issues: dict[str, int] = {}
+                if isinstance(md, dict) and not log_format.unusable(md, {"model": _N}, issues):
+                    meta_model = md.get("model") or None
+                _note_unread(unread, path.stem, issues)
+            except (OSError, ValueError):
+                pass
+        try:
+            lines = list(iter_jsonl_lines(path))
+        except OSError:
+            failed.extend(_store_not_read("qwen", log_format.LOG_FILE, log_format.READ_ERROR, path.stem))
+            return
+        if log_format.nothing_known("qwen", lines):
+            failed.extend(_store_not_read("qwen", log_format.LOG_FILE, log_format.NOTHING_KNOWN, path.stem))
+        for line in lines:
+            for d in _qwen_objects(line, _QWEN_CHAT, unread, path.stem):
+                sid = str(d.get("sessionId") or (path.parent.name if is_sub else path.stem))
+                if not is_sub:
+                    old_cwd, old_br = chat_meta.get(sid, (None, None))
+                    ncwd = d["cwd"] if isinstance(d.get("cwd"), str) and d["cwd"] else old_cwd
+                    nbr = d["gitBranch"] if isinstance(d.get("gitBranch"), str) and d["gitBranch"] else old_br
+                    if ncwd or nbr:
+                        chat_meta[sid] = (ncwd, nbr)
+                kind = d.get("type")
+                if kind == "system" and d.get("subtype") == "ui_telemetry":
+                    continue
+                if kind == "assistant" and isinstance(d.get("usageMetadata"), dict):
+                    um = d["usageMetadata"]
+                    probs = log_format.token_problems(
+                        um, ("promptTokenCount", "candidatesTokenCount"),
+                        ("cachedContentTokenCount", "thoughtsTokenCount", "totalTokenCount"))
+                    agent_id = str(d.get("agentId") or path.stem) if is_sub else None
+                    row = {"sid": f"{sid}:{agent_id}" if is_sub else sid, "parent": sid if is_sub else None,
+                           "base_sid": sid, "is_sub": is_sub, "model": str(d.get("model") or meta_model or "qwen-unknown"),
+                           "ts": d.get("timestamp"), "um": um, "probs": probs, "uuid": str(d.get("uuid") or ""),
+                           "forked_from": d.get("forkedFrom"),
+                           "cwd": d["cwd"] if isinstance(d.get("cwd"), str) and d["cwd"] else None,
+                           "branch": d["gitBranch"] if isinstance(d.get("gitBranch"), str) and d["gitBranch"] else None}
+                    (forked if d.get("forkedFrom") else non_fork).append(row)
+                elif sid not in ledger_sids and isinstance(kind, str) and kind not in log_format.QWEN_CHAT_TYPES and log_format.has_token_counts(d):
+                    issues = {}
+                    log_format.note(issues, None, kind, log_format.UNKNOWN_TYPE)
+                    _note_unread(unread, sid, issues, d.get("timestamp"))
+
+    for p in chats:
+        scan_chat(p, is_sub=False)
+    for p in subs:
+        scan_chat(p, is_sub=True)
+    for rec in led_grouped.values():
+        cwd, br = chat_meta.get(rec.session_id, (None, None))
+        rec.cwd, rec.git_branch = rec.cwd or cwd, rec.git_branch or br
+
+    def _covered_by_ledger(lsid: str, ep: float, prompt: int, cached: int, total: int, eff_tot: int) -> bool:
+        if lsid not in ledger_sids:
+            return False
+        first_ep = ledger_first_ep.get(lsid, 0.0)
+        sigs = ledger_sigs.get(lsid, set())
+        if ep > 0 and first_ep > 0 and ep < first_ep and (prompt, cached, total) not in sigs and (prompt, cached, eff_tot) not in sigs:
+            return False
+        return True
+
+    def _row_keys(row: dict[str, Any], prompt: int, cached: int, cand: int, thoughts: int, total: int) -> list[tuple[Any, ...]]:
+        sig = (_hashable(row["ts"]), row["model"], prompt, cached, cand, thoughts, total)
+        ff = row["forked_from"]
+        orig_uuid = str(ff.get("messageUuid") or "") if isinstance(ff, dict) else ""
+        cand_ids = [u for u in (orig_uuid, row["uuid"]) if u]
+        return [(u, sig) for u in cand_ids] or [("", sig)]
+
+    seen_keys: set[tuple[Any, ...]] = set()
+    remaining: list[tuple[dict[str, Any], int, int, int, int, int, int, int]] = []
+    # Pass 1: seed keys of rows covered by a session's (or direct fork source's) ledger so forks of forks count once.
+    for row in (*non_fork, *forked):
+        um = row["um"]
+        prompt, cached, cand, thoughts, total = (_nonneg_int(um.get(k)) for k in (
+            "promptTokenCount", "cachedContentTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount"))
+        vis, reas = _qwen_output_split(prompt, cand, thoughts, total, "")
+        eff_tot = total if total > 0 else prompt + vis + reas
+        ep = _to_seoul_time(row["ts"])[2]
+        ff = row["forked_from"]
+        ff_sid = str(ff.get("sessionId") or "") if isinstance(ff, dict) else ""
+        if _covered_by_ledger(row["base_sid"], ep, prompt, cached, total, eff_tot) or (
+                ff_sid and _covered_by_ledger(ff_sid, ep, prompt, cached, total, eff_tot)):
+            if not row["probs"]:
+                seen_keys.update(_row_keys(row, prompt, cached, cand, thoughts, total))
+            continue
+        remaining.append((row, prompt, cached, cand, thoughts, total, vis, reas))
+
+    chat_grouped: dict[tuple[str, str, str], SessionRecord] = {}
+    for row, prompt, cached, cand, thoughts, total, vis, reas in remaining:
+        if not row["probs"]:
+            keys = _row_keys(row, prompt, cached, cand, thoughts, total)
+            if any(k in seen_keys for k in keys):
+                continue
+            seen_keys.update(keys)
+        meta_cwd, meta_br = chat_meta.get(row["parent"] or row["sid"], (None, None))
+        _qwen_apply(chat_grouped, row["sid"], row["model"], row["ts"], max(0, prompt - cached), cached, vis, reas,
+                    row["probs"], row["cwd"] or meta_cwd, row["branch"] or meta_br, row["is_sub"], row["parent"])
+
+    out_recs = log_format.finish(list(led_grouped.values()) + list(chat_grouped.values()))
+    return failed + _with_unread(out_recs, unread, "qwen", lambda sid: dict(zip(("cwd", "git_branch"),
+                                                                                chat_meta.get(sid, (None, None)))))
+
+
+def _qwen_records(cache: IncrementalCache, roots: list[Path]) -> list[SessionRecord]:
+    def state() -> str:
+        ledgers, chats, subs, _ = _qwen_discover_files(roots)
+        files = [*ledgers, *chats, *subs, *(p.with_suffix(".meta.json") for p in subs if p.with_suffix(".meta.json").is_file())]
+        return json.dumps([SOURCE_REVISION, _cursor_revision(), *((str(p), _stat_sig(p)) for p in files)])
+    return _source_cache_records(cache, "qwen", "qwen:" + "|".join(str(r) for r in roots), state, lambda: parse_qwen_roots(roots))
+
+
+def _kilo_records(cache: IncrementalCache, db: Path) -> list[SessionRecord]:
+    """`parse_kilo_db`, cached like `_opencode_records`."""
+    return _sqlite_records(cache, "kilo", db, parse_kilo_db, key=f"kilo:{db}")
+
+
+# Providers of Goose and Cline that start another agent's command-line tool. That tool writes its own log, which
+# TokenBlame may already read, so the same tokens would count twice.
+_CLI_PROVIDERS = frozenset({"claude-code", "claude-acp", "codex", "codex-acp", "gemini-cli", "copilot-acp"})
+_OLDER_THAN_SESSION_SEC = 60.0
+
+
+def _runs_other_agent(provider: Any) -> bool:
+    return isinstance(provider, str) and provider.strip().lower().replace("_", "-") in _CLI_PROVIDERS
+
+
+def _split_usage(inp: int, cr: int, cw: int, outp: int, field: str,
+                 problems: list[tuple[str, str]]) -> tuple[tuple[int, int, int, int], list[tuple[str, str]]]:
+    """(fresh, cache read, cache write, output) of counts whose input contains both cache parts. An input smaller than
+    its cache parts contradicts that, so the split is not known; nothing is cut off at 0."""
+    if not problems and cr + cw > inp:
+        problems = [(field, log_format.SPLIT_UNKNOWN)]
+    return ((inp, 0, 0, outp) if problems else (inp - cr - cw, cr, cw, outp)), problems
+
+
+def _add_usage(grouped: dict[tuple[Any, ...], SessionRecord], provider: str, sid: str, model: str, ts: Any,
+               vals: tuple[int, int, int, int], problems: Iterable[tuple[str, str]] = (), *, part: str = "",
+               cwd: Optional[str] = None, parent: Optional[str] = None, sidechain: bool = False) -> None:
+    """Add one request. Requests that must stay out of the totals get a record of their own for each reason: they do not
+    take the readable ones of the same session, model and day with them, and each warning names only its own tokens."""
+    day, iso_ts, epoch_sec = _to_seoul_time(ts)
+    left_out = tuple(problems) if any(p not in log_format._KEEP_MEASURED for _, p in problems) else ()
+    rec = grouped.get((sid, model, day, part, left_out))
+    if rec is None:
+        rec = grouped[sid, model, day, part, left_out] = SessionRecord(
+            session_id=sid, provider=provider, model=model, status="MEASURED", bucket_fidelity="4_bucket", day=day,
+            timestamp=iso_ts, epoch_sec=epoch_sec, cwd=cwd, is_sidechain=sidechain, parent_session_id=parent)
+    if epoch_sec > rec.epoch_sec:
+        rec.epoch_sec, rec.timestamp = epoch_sec, iso_ts
+    rec.note_request(epoch_sec, iso_ts)
+    rec.request_count += 1
+    for name, problem in problems:
+        log_format.note(rec.format_issues, None, name, problem)
+    b = rec.buckets
+    b.uncached_input, b.cached_read, b.cache_write, b.visible_output = (
+        have + new for have, new in zip((b.uncached_input, b.cached_read, b.cache_write, b.visible_output), vals))
+
+
+def _goose_db_path() -> Path:
+    """`GOOSE_PATH_ROOT`, else the first place that exists: Goose's code, its documentation and other readers differ."""
+    root = Path(os.environ.get("GOOSE_PATH_ROOT", "").strip() or ".")
+    if root.is_absolute():
+        return root / "data" / "sessions" / "sessions.db"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    data = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "share"
+    mac = Path.home() / "Library" / "Application Support"
+    places = [d / "sessions" / "sessions.db" for d in (
+        data / "goose", data / "Block" / "goose", mac / "Block" / "goose", mac / "goose")]
+    return next((p for p in places if any(_path_accessible(p))), places[0])
+
+
+def _table_rows(conn: sqlite3.Connection, table: str, names: tuple[str, ...]) -> tuple[list[dict[str, Any]], set[str]]:
+    """The rows of `table` as dicts, a column that this version of the store does not have as None; and its columns."""
+    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if not have:
+        return [], have
+    rows = conn.execute(f"SELECT {', '.join(n if n in have else 'NULL' for n in names)} FROM {table}")
+    return [dict(zip(names, row)) for row in rows], have
+
+
+_GOOSE_SESSION = {"id": _K, "working_dir": _N, "session_type": _N, "parent_session_id": _K, "created_at": _T,
+                  "provider_name": _N}
+_GOOSE_CALL = {"session_id": _K, "created_timestamp": _T, "model": _N, "cost_source": _N, "total_tokens": _C}
+_GOOSE_COUNTS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
+_GOOSE_TOTALS = tuple("accumulated_" + n for n in _GOOSE_COUNTS)
+
+
+def parse_goose_db(db_path: Path) -> list[SessionRecord]:
+    """Parse Goose's `sessions.db` read-only. `usage_ledger` has one row per model call; input contains both cache parts.
+
+    The accumulated totals of a session count only for what they hold beyond the ledger (usage older than the ledger),
+    together with the ledger's own `carried_forward` rows, which are the same usage after Goose moved it there. A
+    session that has messages older than itself was imported, and that part is marked and left out; so is that of a
+    session without any message that began after the ledger did. One with messages of its own counts: an older Goose that
+    opens a newer database raises only the totals. Sessions whose provider starts another agent are left out too."""
+    db_path = Path(db_path)
+    ok_db, db_unreadable = _path_accessible(db_path)
+    if db_unreadable:
+        return _store_not_read("goose", "database", log_format.UNREADABLE)
+    if not ok_db:
+        return []
+    try:
+        with _sqlite_snapshot(db_path) as conn:
+            sess_rows, s_cols = _table_rows(conn, "sessions", (
+                "id", "working_dir", "session_type", "parent_session_id", "created_at", "provider_name",
+                "model_config_json", *_GOOSE_TOTALS))
+            ledger, l_cols = _table_rows(conn, "usage_ledger", (
+                "session_id", "created_timestamp", "model", "cost_source", "total_tokens", *_GOOSE_COUNTS))
+            versions, _ = _table_rows(conn, "schema_version", ("version", "applied_at"))
+            first_message: dict[str, float] = {}
+            if {"session_id", "created_timestamp"} <= {r[1] for r in conn.execute("PRAGMA table_info(messages)")}:
+                for sid, ts in conn.execute("SELECT session_id, MIN(created_timestamp) FROM messages "
+                                            "WHERE created_timestamp > 0 GROUP BY session_id"):
+                    first_message[str(sid)] = _to_seoul_time(ts)[2]
+    except FileNotFoundError:
+        return []
+    except (sqlite3.Error, OSError):
+        return _store_not_read("goose", "database", log_format.UNREADABLE)
+    needed = [("id", s_cols)] + [(n, l_cols) for n in ("session_id", "input_tokens", "output_tokens") if l_cols] + [
+        (n, s_cols) for n in ("accumulated_input_tokens", "accumulated_output_tokens") if not l_cols]
+    missing = "sessions" if not s_cols else next((n for n, cols in needed if n not in cols), None)
+    if missing:
+        return _store_not_read("goose", missing, log_format.MISSING)
+
+    unread: Unread = {}
+
+    def usable(rows: list[dict[str, Any]], shape: dict[str, Any], sid: str, ts: str) -> list[dict[str, Any]]:
+        out = []
+        for row in rows:
+            issues: dict[str, int] = {}
+            if not log_format.unusable(row, shape, issues):
+                out.append(row)
+            _note_unread(unread, row[sid], issues, row[ts])
+        return out
+
+    ledger = usable(ledger, _GOOSE_CALL, "session_id", "created_timestamp")
+    sessions = {str(s["id"]): s for s in usable(sess_rows, _GOOSE_SESSION, "id", "created_at")}
+    calls: dict[str, list[dict[str, Any]]] = {}
+    odd_sessions = {str(s["id"]) for s in sess_rows} - sessions.keys()  # perhaps imported, or another agent's calls
+    for row in ledger:
+        if str(row["session_id"]) not in odd_sessions:
+            calls.setdefault(str(row["session_id"]), []).append(row)
+    starts = [_to_seoul_time(v["applied_at"])[2] for v in versions if _nonneg_int(v["version"]) >= 15] + [
+        _to_seoul_time(r["created_timestamp"])[2] for r in ledger if r["cost_source"] != "carried_forward"]
+    ledger_start = min((t for t in starts if t > 0), default=0.0)
+
+    def inherited(sid: Optional[str], column: str) -> Optional[str]:
+        seen: set[str] = set()
+        while sid in sessions and sid not in seen:
+            seen.add(sid)
+            value, sid = sessions[sid][column], str(sessions[sid]["parent_session_id"] or "")
+            if isinstance(value, str) and value.strip():
+                return value
+        return None
+
+    grouped: dict[tuple[Any, ...], SessionRecord] = {}
+    for sid in sorted(sessions.keys() | calls.keys()):
+        s, rows = sessions.get(sid, {}), calls.get(sid, [])
+        named = (_load_odd(s.get("model_config_json") or "{}", {"model_name": _N}, unread, sid, s.get("created_at"))
+                 or {}).get("model_name") or None
+        parent = str(s["parent_session_id"]) if s.get("parent_session_id") else None
+        who: dict[str, Any] = {"cwd": inherited(sid, "working_dir"), "parent": parent,
+                               "sidechain": bool(parent) or s.get("session_type") == "sub_agent"}
+        elsewhere = [("provider_name", log_format.ELSEWHERE)] if _runs_other_agent(inherited(sid, "provider_name")) else []
+        in_ledger, carried, models, split_unknown, unreadable = [0] * 4, [0] * 4, {named} - {None}, False, []
+        for row in rows:
+            counts = [_nonneg_int(row[n]) for n in _GOOSE_COUNTS]
+            in_ledger = [a + b for a, b in zip(in_ledger, counts)]
+            problems = log_format.token_problems(row, ("input_tokens", "output_tokens"), _GOOSE_COUNTS[1:3])
+            unreadable += problems
+            no_cache = row["cache_read_tokens"] is None and row["cache_write_tokens"] is None and counts[0] > 0
+            if row["cost_source"] == "carried_forward" and not problems:
+                carried = [a + b for a, b in zip(carried, counts)]
+                split_unknown = split_unknown or no_cache
+                continue
+            if no_cache and not problems and not {"cache_read_tokens", "cache_write_tokens"} & l_cols:
+                problems = [("cache_read_tokens", log_format.SPLIT_UNKNOWN)]
+            vals, problems = _split_usage(*counts, "input_tokens", problems or elsewhere)
+            if not problems and _nonneg_int(row["total_tokens"]) > counts[0] + counts[3]:
+                problems = [("total_tokens", log_format.TOTAL_LARGER)]
+            model = row["model"] if isinstance(row["model"], str) and row["model"] else named
+            models |= {model} - {None}
+            _add_usage(grouped, "goose", sid, model or "goose-unknown", row["created_timestamp"], vals, problems, **who)
+
+        totals = {n: s.get(n) for n in _GOOSE_TOTALS}
+        problems = [] if all(v is None for v in totals.values()) else log_format.token_problems(
+            totals, ("accumulated_input_tokens", "accumulated_output_tokens"), _GOOSE_TOTALS[1:3])
+        rest = [max(_nonneg_int(v) - n, 0) for v, n in zip(totals.values(), in_ledger)]
+        older = [a + b for a, b in zip(rest, carried)]
+        if not older[0] and not older[3] and all(p == log_format.MISSING for _, p in problems):
+            continue
+        if not older[0]:
+            older[1] = older[2] = 0
+        if rest[0] or rest[3]:
+            problems = problems + unreadable[:1]  # an unreadable call may be what the ledger lacks
+            split_unknown = split_unknown or (rest[0] > 0 and all(totals[n] is None for n in _GOOSE_TOTALS[1:3]))
+        created = _to_seoul_time(s.get("created_at"))[2]
+        first = first_message.get(sid, 0.0)
+        if created > 0 and (0 < first < created - _OLDER_THAN_SESSION_SEC if first else 0 < ledger_start < created):
+            elsewhere = elsewhere or [("import", log_format.ELSEWHERE)]
+        problems = problems or elsewhere or (
+            [("accumulated_cache_read_tokens", log_format.SPLIT_UNKNOWN)] if split_unknown else [])
+        vals, problems = _split_usage(*older, "accumulated_input_tokens", problems)
+        _add_usage(grouped, "goose", sid, models.pop() if len(models) == 1 else "goose-unknown",
+                   s.get("created_at") or (rows[0]["created_timestamp"] if rows else None), vals, problems, part="older", **who)
+    return _with_unread(log_format.finish(list(grouped.values())), unread, "goose")
+
+
+# Classic Cline store: does `tokensIn` contain the cached input? It depends on the provider (Cline v3.38.0, the first
+# version that names it, and v4.0.12; `openai-codex` only v4.0.12). For any other or no provider the split is not known.
+_CLINE_CACHE_INCLUDED = frozenset({"openai", "litellm", "xai", "requesty", "openai-codex", "qwen", "zai", "lmstudio"})
+_CLINE_CACHE_SEPARATE = frozenset({"openrouter", "cline", "gemini", "openai-native", "deepseek", "groq", "anthropic",
+                                   "vertex", "minimax", "bedrock", "vercel-ai-gateway", "moonshot", "ollama", "mistral"})
+_CLINE_REQUESTS = frozenset({"api_req_started", "deleted_api_reqs", "subagent_usage"})
+_CLINE_SDK_FIELDS = ("inputTokens", "cacheReadTokens", "cacheWriteTokens", "outputTokens")
+_CLINE_CLASSIC_FIELDS = ("tokensIn", "cacheReads", "cacheWrites", "tokensOut")
+_CLINE_OLD_TASK = "this is a legacy conversation"  # what Cline writes to the model when a task of the older store goes on
+ClinePlaces = tuple[list[tuple[Path, Path]], list[Path]]
+
+
+def _cline_places() -> ClinePlaces:
+    """([(SDK sessions folder, its index database)], [storage folder of the classic extension or the old CLI])."""
+    def setting(name: str, default: Path) -> Path:
+        raw = os.environ.get(name, "").strip()
+        return Path(raw).expanduser() if raw else default
+    home = Path.home()
+    data = setting("CLINE_DATA_DIR", setting("CLINE_DIR", home / ".cline") / "data")
+    tops = [home / "Library" / "Application Support", setting("XDG_CONFIG_HOME", home / ".config")]
+    tops += [Path(os.environ["APPDATA"])] if os.environ.get("APPDATA") else []
+    users = [top / editor for top in tops for editor in ("Code", "Code - Insiders", "Cursor", "Windsurf", "VSCodium")]
+    users += [home / server / "data" for server in (".vscode-server", ".vscode-server-insiders", ".cursor-server")]
+    return ([(setting("CLINE_SESSION_DATA_DIR", data / "sessions"), setting("CLINE_DB_DATA_DIR", data / "db") / "sessions.db")],
+            [data] + [u / "User" / "globalStorage" / "saoudrizwan.claude-dev" for u in users])
+
+
+_CLINE_META = {"cwd": _N, "workspace_root": _N, "parent_session_id": _N, "provider": _N, "model": _N, "started_at": _T,
+               "metadata": {}}  # an import without a usable time is marked and left out where it is read
+_CLINE_MESSAGE = {"id": _K, "ts": _T, "metrics": {}, "modelInfo": {"id": _N, "provider": _N}}
+_CLINE_ROW = {"ts": _T, "say": _X, "text": _X, "modelInfo": {"providerId": _N, "modelId": _N}}
+_CLINE_TASK = {"id": _K, "cwdOnTaskInitialization": _N}
+
+
+def _read_json(path: Path) -> tuple[Any, bool]:
+    """(content or None, exists but could not be read). Such a file can be cut, or read in the middle of a write."""
+    try:
+        with open_log(path) as f:
+            return log_format.loads(f.read().decode("utf-8-sig", "replace")), False
+    except (FileNotFoundError, NotADirectoryError):
+        return None, False
+    except (OSError, ValueError):
+        return None, True
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(*values: Any) -> Optional[str]:
+    return next((v for v in values if isinstance(v, str) and v), None)
+
+
+def _cline_index(db: Path, unread: Unread) -> dict[str, dict[str, Any]]:
+    """Folder, model and import mark from the SDK store's index, for sessions without a manifest. It has no counts."""
+    try:
+        with _sqlite_snapshot(db) as conn:
+            rows, _ = _table_rows(conn, "sessions", ("session_id", "started_at", "cwd", "workspace_root", "provider", "model",
+                                                     "parent_session_id", "metadata_json"))
+    except (OSError, sqlite3.Error):
+        return {}
+    out = {}
+    for row in rows:
+        try:
+            row["metadata"] = log_format.loads(row.pop("metadata_json") or "{}")
+        except (TypeError, ValueError):
+            row["metadata"] = {}
+        issues: dict[str, int] = {}
+        if not log_format.unusable(row, _CLINE_META, issues):
+            out[str(row["session_id"])] = row
+        _note_unread(unread, row["session_id"], issues)
+    return out
+
+
+def parse_cline(sdk: list[tuple[Path, Path]], classic: list[Path]) -> list[SessionRecord]:
+    """Parse both stores of Cline. A session id can be in both: its older part in one, its newer part in the other.
+
+    SDK store (`<session>/<name>.messages.json`): the input contains the cache. A message id counts once over all
+    sessions, because forks copy messages. Of an imported session only the messages after the import count; copies of
+    the others stay out in every fork too.
+    Classic store (`tasks/<task>/ui_messages.json`): the provider decides what the input contains. A task that is in
+    the storage of two editors counts once.
+    When a classic task goes on in the SDK store, Cline puts the sum of its requests on one old answer there. That sum
+    stays out, in copies of the message too, if a request of the task was counted; else it is the only copy that can."""
+    grouped: dict[tuple[Any, ...], SessionRecord] = {}
+    failed: list[SessionRecord] = []
+    unread: Unread = {}
+    cwds: dict[str, str] = {}
+    sums: dict[str, list[int]] = {}  # the four counts that Cline gives to the sum of a classic task
+    for storage in classic:
+        history, _ = _read_json(storage / "state" / "taskHistory.json")
+        for item in history if isinstance(history, list) else []:
+            issues: dict[str, int] = {}
+            if isinstance(item, dict) and log_format.unusable(item, _CLINE_TASK, issues):
+                _note_unread(unread, _text(item.get("id")) or "taskHistory", issues)
+                continue
+            if _text(_dict(item).get("cwdOnTaskInitialization")):
+                cwds.setdefault(str(item.get("id")), item["cwdOnTaskInitialization"])
+            fresh, *rest = (_nonneg_int(_dict(item).get(k)) for k in _CLINE_CLASSIC_FIELDS)
+            if fresh or any(rest):
+                sums.setdefault(str(item.get("id")), [fresh + rest[0] + rest[1], *rest])
+
+    def folders(top: Path, kind: str) -> list[Path]:
+        exists, closed = _path_accessible(top, want_dir=True)
+        try:
+            found = _folders_below(top, "ui_messages.json") if exists else []
+        except OSError:
+            found, closed = [], True
+        if closed:
+            failed.extend(_store_not_read("cline", kind, log_format.UNREADABLE))
+        return found
+
+    imported_ids: set[Any] = set()
+    task_sums: dict[Any, set[str]] = {}  # message id -> the classic tasks of which it can be the sum
+    messages: list[tuple[tuple[float, str], int, Any, tuple[Any, ...], dict[str, Any]]] = []
+    for top, index_db in sdk:
+        index = _cline_index(index_db, unread)
+        for folder in folders(top, "sessions"):
+            root = folder.name
+            try:
+                files = sorted(p for p in folder.iterdir() if p.name.endswith(".messages.json"))
             except OSError:
-                seen.append(None)
-        return json.dumps(seen)
-    before = state()
-    cached = cache.get_source(str(db), before)
-    if cached is not None:
-        return [_cache_dict_to_record(d) for d in cached]
-    recs = parse_opencode_db(db)
-    if recs and state() == before:  # an empty answer can also mean that the store could not be read
-        cache.put_source(str(db), before, recs)
-    return recs
+                failed.extend(_store_not_read("cline", "messages.json", log_format.READ_ERROR, root))
+                continue
+            manifest, damaged = _read_json(folder / f"{root}.json")
+            issues = {}
+            if isinstance(manifest, dict) and log_format.unusable(manifest, _CLINE_META, issues):
+                manifest, damaged = None, True
+            _note_unread(unread, root, issues)
+            damaged = (damaged or not isinstance(manifest, (dict, type(None)))) and root not in index
+            meta = {**index.get(root, {}), **_dict(manifest)}
+            mark = next((d["importedFrom"] for d in (_dict(meta.get("metadata")), _dict(index.get(root, {}).get("metadata")))
+                         if d.get("importedFrom")), None)
+            imported_at = _to_seoul_time(_dict(mark).get("importedAt"))[2]
+            started = _to_seoul_time(meta.get("started_at"))[2] or float("inf")
+            for path in files:
+                doc, unreadable = _read_json(path)
+                name = path.name[: -len(".messages.json")]
+                sid, parent = (root, _text(meta.get("parent_session_id"))) if name == root else (f"{root}:{name}", root)
+                rows = _dict(doc).get("messages")
+                if unreadable or not isinstance(rows, list):
+                    failed.extend(_store_not_read("cline", *(("messages.json", log_format.READ_ERROR) if unreadable else
+                                                             ("messages", log_format.MISSING)), sid))
+                    continue
+                if rows and not any(isinstance(m, dict) and ("role" in m or "metrics" in m) for m in rows):
+                    failed.extend(_store_not_read("cline", log_format.LOG_FILE, log_format.NOTHING_KNOWN, sid))
+                mode = _dict(_dict(doc).get("origin")).get("mode")
+                is_import = bool(mark) or mode == "import"
+                import_unknown = (is_import and not imported_at) or (damaged and not isinstance(mode, str))
+                who = {"cwd": _text(meta.get("cwd"), meta.get("workspace_root")), "parent": parent, "sidechain": bool(parent)}
+                goes_on = 0  # where Cline tells the model that an old task goes on; the sum stands before it
+                if any(_dict(_dict(m).get("modelInfo")).get("provider") == "unknown" for m in rows):
+                    goes_on = max((n for n, m in enumerate(rows) if _CLINE_OLD_TASK in str(_dict(m).get("content"))), default=0)
+                for n, m in enumerate(rows):
+                    issues = {}
+                    if not isinstance(m, dict):
+                        log_format.note(issues, None, "messages", log_format.ODD)
+                    if issues or log_format.unusable(m, _CLINE_MESSAGE, issues):
+                        _note_unread(unread, sid, issues, _dict(m).get("ts"))
+                        continue
+                    metrics = _dict(_dict(m).get("metrics"))
+                    if not any(k in metrics for k in _CLINE_SDK_FIELDS):
+                        continue
+                    info = _dict(m.get("modelInfo"))
+                    model = _text(info.get("id"), meta.get("model")) or "cline-unknown"
+                    counts = [_nonneg_int(metrics.get(k)) for k in _CLINE_SDK_FIELDS]
+                    mid = ("id", str(m["id"])) if m.get("id") not in (None, "") else (_hashable(m.get("ts")), model, *counts)
+                    if is_import and imported_at and _to_seoul_time(m.get("ts"))[2] <= imported_at:
+                        imported_ids.add(mid)
+                        continue
+                    problems = log_format.token_problems(metrics, ("inputTokens", "outputTokens"), _CLINE_SDK_FIELDS[1:3])
+                    if not problems and not any(counts):
+                        continue
+                    elsewhere = [("import", log_format.ELSEWHERE)] if import_unknown else (
+                        [("provider_name", log_format.ELSEWHERE)]
+                        if _runs_other_agent(_text(info.get("provider"), meta.get("provider"))) else [])
+                    vals, problems = _split_usage(*counts, "inputTokens", problems or elsewhere)
+                    rank = 0 if any(p == log_format.ELSEWHERE for _, p in problems) else 2 if problems else 1
+                    if counts == sums.get(root):
+                        task_sums.setdefault(mid, set()).add(root)
+                    elif n < goes_on and info.get("provider") == "unknown":
+                        task_sums.setdefault(mid, set()).update((root, *(t for t, c in sums.items() if c == counts)))
+                    row = (sid, model, m.get("ts") or meta.get("started_at"), vals, problems)
+                    messages.append(((started, root), rank, mid, row, who))
+
+    requests: dict[tuple[Any, ...], tuple[int, tuple[Any, ...]]] = {}
+    for storage in classic:
+        for folder in folders(storage / "tasks", "tasks"):
+            task = folder.name
+            rows, unreadable = _read_json(folder / "ui_messages.json")
+            if unreadable or not isinstance(rows, (list, type(None))):
+                failed.extend(_store_not_read("cline", *(("ui_messages.json", log_format.READ_ERROR) if unreadable else
+                                                         ("ui_messages", log_format.MISSING)), task))
+                continue
+            if rows and not any(isinstance(row, dict) and ("say" in row or "ask" in row) for row in rows):
+                failed.extend(_store_not_read("cline", log_format.LOG_FILE, log_format.NOTHING_KNOWN, task))
+            seen: Counter[Any] = Counter()
+            for row in rows or []:
+                issues = {}
+                if not isinstance(row, dict):
+                    log_format.note(issues, None, "ui_messages", log_format.ODD)
+                if issues or log_format.unusable(row, _CLINE_ROW, issues):
+                    _note_unread(unread, task, issues, _dict(row).get("ts"))
+                    continue
+                say, text = _dict(row).get("say"), _dict(row).get("text")
+                if not isinstance(say, str) or not isinstance(text, str) or not (say in _CLINE_REQUESTS or '"tokensIn"' in text):
+                    continue
+                key = (task, _hashable(row.get("ts")), say)
+                seen[key] += 1
+                try:
+                    usage = _dict(log_format.loads(text)) if text.strip() else {}
+                    problems = []
+                except ValueError:
+                    usage, problems = {}, [("text", log_format.MISSING)]
+                counts = [_nonneg_int(usage.get(k)) for k in _CLINE_CLASSIC_FIELDS]
+                if say not in _CLINE_REQUESTS:
+                    if any(counts):
+                        log_format.note(issues, None, say, log_format.UNKNOWN_TYPE)
+                        _note_unread(unread, task, issues, row.get("ts"))
+                    continue
+                if not problems:
+                    if not any(k in usage for k in _CLINE_CLASSIC_FIELDS):
+                        continue  # not finished, or failed before the first answer
+                    problems = log_format.token_problems(usage, ("tokensIn", "tokensOut"), _CLINE_CLASSIC_FIELDS[1:3])
+                    if not problems and not any(counts):
+                        continue
+                info = _dict(row.get("modelInfo"))
+                provider = (_text(info.get("providerId")) or "").strip().lower()
+                if not problems and _runs_other_agent(provider):
+                    problems = [("provider_name", log_format.ELSEWHERE)]
+                elif not problems and provider not in _CLINE_CACHE_INCLUDED | _CLINE_CACHE_SEPARATE:
+                    problems = [("modelInfo.providerId", log_format.SPLIT_UNKNOWN)]
+                if problems or provider in _CLINE_CACHE_INCLUDED:
+                    vals, problems = _split_usage(*counts, "tokensIn", problems)
+                else:
+                    vals = tuple(counts)
+                found = (0 if problems else 1 + sum(vals),
+                         (task, _text(info.get("modelId")) or "cline-unknown", row.get("ts"), vals, problems))
+                requests[(*key, seen[key])] = max(requests.get((*key, seen[key]), found), found, key=lambda r: r[0])
+    counted = set()
+    for _, row in requests.values():
+        _add_usage(grouped, "cline", *row, part="classic", cwd=cwds.get(row[0]))
+        if not row[4]:
+            counted.add(row[0])
+    imported_ids.update(mid for mid, tasks in task_sums.items() if tasks & counted)
+    # Of the copies of a message the oldest session keeps it; a readable copy goes before an unreadable one, and one
+    # that may be counted elsewhere before both.
+    for _, _, mid, row, who in sorted(messages, key=lambda m: (m[1], m[0])):
+        if mid not in imported_ids:
+            imported_ids.add(mid)
+            _add_usage(grouped, "cline", *row, part="sdk", **who)
+
+    return _with_unread(log_format.finish(list(grouped.values())), unread, "cline",
+                        lambda task: {"cwd": cwds.get(task)}) + failed
+
+
+def _cline_records(cache: IncrementalCache, places: ClinePlaces) -> list[SessionRecord]:
+    sdk, classic = places
+
+    def state() -> str:
+        files: list[Any] = []
+        for top, index_db in sdk:
+            files += [str(index_db) + suf for suf in ("", *_SQLITE_SIDE_FILES)]
+            files += sorted(p for p in top.glob("*/*.json") if not p.name.endswith(".compaction.json"))
+        for storage in classic:
+            files += [storage / "state" / "taskHistory.json", *sorted(storage.glob("tasks/*/ui_messages.json"))]
+        return json.dumps([SOURCE_REVISION, _cursor_revision(), *((str(p), _stat_sig(p)) for p in files)])
+    return _source_cache_records(cache, "cline", "cline:" + "|".join(str(p) for p in (*(s for s, _ in sdk), *classic)), state,
+                                 lambda: parse_cline(sdk, classic))
 
 
 def _codex_threads(conn: sqlite3.Connection) -> list[tuple]:
@@ -3869,6 +5649,47 @@ def _files_below(root: Path, suffix: str) -> list[Path]:
     for top, dirs, files in os.walk(root):
         out += [Path(top, n) for n in (*files, *dirs) if os.path.normcase(n).endswith(suffix)]
     return out
+
+
+def _folders_below(top: Path, log_name: str) -> list[Path]:
+    """The folders directly below `top`, but each folder and each log `log_name` in one of them once: a link to one that
+    is there too would count its calls twice."""
+    found: dict[Any, Path] = {}
+    for p in sorted(top.iterdir(), key=lambda p: (os.path.islink(p) or os.path.islink(p / log_name), p)):
+        if _path_accessible(p, want_dir=True)[0]:
+            sig = _stat_sig(p / log_name) or _stat_sig(p)
+            found.setdefault(sig[:2] if sig and sig[1] else str(p), p)
+    return sorted(found.values())
+
+
+def _distinct_logs(paths: Iterable[Path]) -> tuple[list[Path], list[Path], list[Path]]:
+    """(the regular files, each once; what exists but cannot be a log or not be looked at; other names of a file that is
+    in the first list already). Of two names the one that is no link stays."""
+    found: dict[Any, Path] = {}
+    bad, twins = [], []
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            bad.append(p)
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            bad.append(p)
+            continue
+        key = (st.st_dev, st.st_ino) if st.st_ino else str(p)
+        first = found.setdefault(key, p)
+        if first != p:
+            if os.path.islink(first) and not os.path.islink(p):
+                found[key], first = p, first
+                twins.append(first)
+            else:
+                twins.append(p)
+    chosen = set(found.values())
+    return [p for p in dict.fromkeys(paths) if p in chosen] if twins or bad else list(found.values()), bad, twins
 
 
 def _codex_rollout_files(sessions_dir: Path, stats: dict[str, Any]) -> list[Path]:
@@ -3902,6 +5723,11 @@ def harvest_all(
     agy_cli_db: Optional[Path] = None,
     opencode_db: Optional[Path] = None,
     agy_sessions_root: Optional[Path] = None,
+    copilot_root: Optional[Path] = None,
+    kilo_db: Optional[Path] = None,
+    qwen_root: Optional[Path] = None,
+    goose_db: Optional[Path] = None,
+    cline_places: Optional[ClinePlaces] = None,
 ) -> tuple[list[SessionRecord], dict[str, Any]]:
     """Harvest local agent stores using retention-safe incremental archive.
 
@@ -3919,6 +5745,11 @@ def harvest_all(
     if use_default_roots:
         agy_sessions_root = agy_sessions_root or agy_sessions_root_setting()
         opencode_db = opencode_db or Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+        copilot_root = copilot_root or _copilot_home()
+        kilo_db = kilo_db or _kilo_db_path()
+        goose_db = goose_db or _goose_db_path()
+        cline_places = cline_places or _cline_places()
+        qwen_roots = [Path(qwen_root)] if qwen_root else _qwen_roots()
         claude_root = claude_root or Path.home() / ".claude" / "projects"
         codex_root = codex_root or Path.home() / ".codex"
         gemini_root = gemini_root or Path.home() / ".gemini" / "tmp"
@@ -3935,11 +5766,13 @@ def harvest_all(
             cand_db = agy_cli_root.parent / "conversation_summaries.db"
             if cand_db.exists():
                 agy_cli_db = cand_db
+        qwen_roots = [Path(qwen_root)] if qwen_root else []
 
     pairs = path_map()
     with contextlib.closing(IncrementalCache(cache_db)) as cache:
         records, stats = _harvest(cache, claude_root, codex_root, gemini_root, agy_root, agy_db, agy_cli_root,
-                                  agy_cli_db, opencode_db, agy_sessions_root)
+                                  agy_cli_db, opencode_db, agy_sessions_root, copilot_root, kilo_db, qwen_roots,
+                                  goose_db, cline_places)
     if pairs:  # the cache keeps the paths of the logs, so a changed map needs no new read
         for r in records:
             r.cwd = map_path(r.cwd, pairs)
@@ -3957,7 +5790,10 @@ def harvest_all(
 def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: Optional[Path],
              gemini_root: Optional[Path], agy_root: Optional[Path], agy_db: Optional[Path],
              agy_cli_root: Optional[Path], agy_cli_db: Optional[Path], opencode_db: Optional[Path],
-             agy_sessions_root: Optional[Path]) -> tuple[list[SessionRecord], dict[str, Any]]:
+             agy_sessions_root: Optional[Path], copilot_root: Optional[Path] = None,
+             kilo_db: Optional[Path] = None, qwen_roots: Optional[list[Path]] = None,
+             goose_db: Optional[Path] = None,
+             cline_places: Optional[ClinePlaces] = None) -> tuple[list[SessionRecord], dict[str, Any]]:
     records: list[SessionRecord] = []
     stats = {
         "cache_hits": 0,
@@ -3969,6 +5805,11 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
         "retained_purged_files": 0,
         "retained_purged_records": 0,
         "opencode_sessions": 0,
+        "copilot_sessions": 0,
+        "kilo_sessions": 0,
+        "qwen_sessions": 0,
+        "goose_sessions": 0,
+        "cline_sessions": 0,
         "antigravity_sessions_refused": {},              # reason -> count (links, special files, bad root)
         "antigravity_copies_identical_collapsed": 0,     # same conversation, identical copy in another store
         "antigravity_copies_tokenless_superseded": 0,    # token-less copy dropped for a measured one
@@ -3977,11 +5818,31 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
         "old_caches_unread": cache.old_caches_unread,    # file names of older versions' caches
     }
 
+    def _broken(root_kind: str, p: Path, exc: Optional[Exception] = None) -> list[SessionRecord]:
+        if exc is not None:  # no reader should get here: one bad file must not stop the build all the same
+            cache.reader_errors.append(type(exc).__name__)
+        return _store_not_read("antigravity" if root_kind.startswith("antigravity") else root_kind, log_format.LOG_FILE,
+                               log_format.READ_ERROR, _rollout_stem(p))
+
+    def _readable(root_kind: str, p: Path) -> bool:
+        """Can `p` be opened? If not that is said in every build; what the cache has from before still counts."""
+        try:
+            open_log(p).close()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            records.extend(_broken(root_kind, p))
+            return False
+        return True
+
     def _collect(root_kind: str, files: list[Path], parser_fn) -> list[SessionRecord]:
         groups: list[LogGroup] = []
-        seen_paths: set[str] = set()
+        files, bad, twins = _distinct_logs(files)
+        for p in bad:
+            records.extend(_broken(root_kind, p))
+        seen_paths: set[str] = {utf8(str(p)) for p in twins}  # what the cache has under these names is no archive
         for p in files:
-            p_str = str(p)
+            p_str = utf8(str(p))
             seen_paths.add(p_str)
             is_zst = p_str.endswith(".jsonl.zst")
             try:
@@ -3989,6 +5850,9 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
             except OSError:
                 st = None
             cached = cache.get_if_fresh(p, st=st)
+            if not cached and not _readable(root_kind, p):  # an older version kept an unreadable log as an empty one
+                seen_paths.discard(p_str)
+                continue
             if cached is not None:
                 if is_zst:
                     seen_paths.add(p_str[: -len(".zst")])
@@ -4014,10 +5878,14 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
                 except ZstUnavailable:
                     stats["codex_zst_skipped"] += 1  # not cached: a later run with a reader parses it
                     continue
-                except Exception:
-                    if not is_zst:
+                except Exception as exc:
+                    if is_zst:
+                        stats["codex_zst_errors"] += 1
+                    elif isinstance(exc, OSError):
+                        records.extend(_broken(root_kind, p, exc))
+                        seen_paths.discard(p_str)
+                    else:
                         raise
-                    stats["codex_zst_errors"] += 1
                     continue
                 if is_zst and zdiag.get("zst_corrupt"):
                     stats["codex_zst_errors"] += 1
@@ -4029,7 +5897,7 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
                     # twin is the same session, so it must not come back as a "purged" archive (double count).
                     # Only once the zst itself is read; if it is unreadable the cached plain record is kept.
                     seen_paths.add(p_str[: -len(".zst")])
-                if st is not None:
+                if st is not None and not _transient(parsed):
                     cache.put(p, root_kind, parsed, st=st)
                 if cur is not None:
                     cache.put_cursor(cur)
@@ -4037,6 +5905,8 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
             if not groups[-1][1] and root_kind != "gemini_cli" and _unknown_log(root_kind, p):  # said in every build
                 records.extend(_store_not_read(root_kind, log_format.LOG_FILE, log_format.NOTHING_KNOWN, _rollout_stem(p)))
         groups, purged = _merge_archives(groups, cache.collect_purged_groups(root_kind, seen_paths))
+        if root_kind == "claude":
+            groups, purged = _count_requests_once(cache, groups, purged)
         stats["retained_purged_files"] += len(purged)
         stats["retained_purged_records"] += sum(len(recs) for _p, recs in purged)
         collected = [r for _p, recs in (*groups, *purged) for r in recs]
@@ -4044,18 +5914,21 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
         return collected
 
     def _collect_groups(root_kind: str, items: list[tuple[Path, Optional[os.stat_result], Any]], parser_fn,
-                        strict_kind: bool = False) -> list[dict[str, Any]]:
+                        strict_kind: bool = False, twins: Iterable[Path] = ()) -> list[dict[str, Any]]:
         """One group per source file (live first, then purged archives), NOT added to `records`: the caller
         reconciles copies across stores first. `items` are (path, stat or None, tag); `parser_fn(path, tag)`.
         `strict_kind` reuses only cache rows written under this exact `root_kind`."""
         groups: list[dict[str, Any]] = []
-        seen_paths: set[str] = set()
+        seen_paths: set[str] = {utf8(str(p)) for p in twins}
         for p, st, tag in items:
-            seen_paths.add(str(p))
+            seen_paths.add(utf8(str(p)))
             cached = cache.get_if_fresh(p, st=st, root_kind=root_kind if strict_kind else None)
             if cached is not None:
                 stats["cache_hits"] += 1
                 recs = [_cache_dict_to_record(c) for c in cached]
+            elif not strict_kind and not _readable(root_kind, p):
+                seen_paths.discard(utf8(str(p)))
+                continue
             else:
                 stats["cache_misses"] += 1
                 if st is None:
@@ -4068,6 +5941,10 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
                 except ConfinementError as exc:  # changed into a link/special file after discovery: not cached
                     refused = stats["antigravity_sessions_refused"]
                     refused[exc.reason] = refused.get(exc.reason, 0) + 1
+                    continue
+                except OSError as exc:
+                    records.extend(_broken(root_kind, p, exc))
+                    seen_paths.discard(utf8(str(p)))
                     continue
                 cache.put(p, root_kind, recs, st=st)
             groups.append({"kind": root_kind, "source": str(p), "live": True, "tag": tag, "records": recs})
@@ -4092,7 +5969,7 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
             stats["antigravity_sessions_refused"] = dict(sorted(refused.items()))
             return []
         with bound:
-            kind = "antigravity_sessions:" + hashlib.sha256(str(bound.path).encode("utf-8")).hexdigest()[:16]
+            kind = "antigravity_sessions:" + hashlib.sha256(os.fsencode(bound.path)).hexdigest()[:16]
             found = bound.transcripts(refused)
             items = [(bound.path_of((sid, "brain", conv, *AGY_SESSIONS_LOGS, AGY_SESSIONS_TRANSCRIPT)), st,
                       (sid, conv)) for sid, conv, st in found]
@@ -4135,14 +6012,19 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
                 rollout_tokens[r.session_id] += r.buckets.total_measured_tokens
 
         codex_db = codex_root / "state_5.sqlite"
-        if codex_db.exists():
+        if codex_db.is_file():
             try:
                 try:
                     with contextlib.closing(sqlite3.connect(sqlite_uri(codex_db, "mode=ro"), uri=True)) as conn:
+                        conn.text_factory = _damaged_text
                         rows = _codex_threads(conn)
                 except sqlite3.OperationalError:  # a read-only folder cannot take the `-shm` file: read a copy
                     with _sqlite_snapshot(codex_db) as conn:
                         rows = _codex_threads(conn)
+                odd: dict[str, int] = {}
+                rows = [row for row in rows if not log_format.unusable(dict(zip(_CODEX_THREAD, row)), _CODEX_THREAD, odd)]
+                records.extend(log_format.finish([], odd, session_id="codex-threads", provider="codex",
+                                                 model="codex-unknown", day="unknown", timestamp=""))
                 # Compare the same thread IDs, summing all their model/day rows once.
                 # Report aggregates only. The ratio is descriptive, never a conversion factor.
                 overlap = {row[0]: int(row[2]) for row in rows
@@ -4193,10 +6075,38 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
     if gemini_root and gemini_root.exists():
         _collect("gemini_cli", sorted(gemini_root.glob("*/chats/*.json")), parse_gemini_cli_chat)
 
-    if opencode_db and Path(opencode_db).is_file():
+    if opencode_db and any(_path_accessible(Path(opencode_db), want_dir=False)):
         oc_recs = _opencode_records(cache, Path(opencode_db))
         stats["opencode_sessions"] = len({r.session_id for r in oc_recs})
         records.extend(oc_recs)
+
+    if copilot_root and any(_path_accessible(Path(copilot_root), want_dir=True)):
+        cop_recs = _copilot_records(cache, Path(copilot_root))
+        stats["copilot_sessions"] = len({r.session_id for r in cop_recs})
+        records.extend(cop_recs)
+
+    if kilo_db and any(_path_accessible(Path(kilo_db), want_dir=False)):
+        kilo_recs = _kilo_records(cache, Path(kilo_db))
+        stats["kilo_sessions"] = len({r.session_id for r in kilo_recs})
+        records.extend(kilo_recs)
+
+    live_qwen = [Path(r) for r in (qwen_roots or []) if _path_accessible(Path(r), want_dir=True)[0]]
+    if live_qwen:
+        qwen_recs = _qwen_records(cache, live_qwen)
+        stats["qwen_sessions"] = len({r.session_id for r in qwen_recs})
+        records.extend(qwen_recs)
+
+    if goose_db and any(_path_accessible(Path(goose_db))):
+        goose_recs = _sqlite_records(cache, "goose", Path(goose_db), parse_goose_db, key=f"goose:{goose_db}")
+        stats["goose_sessions"] = len({r.session_id for r in goose_recs})
+        records.extend(goose_recs)
+
+    sdk = [(s, db) for s, db in (cline_places or ([], []))[0] if any(_path_accessible(s, want_dir=True))]
+    classic = [c for c in (cline_places or ([], []))[1] if any(_path_accessible(c / "tasks", want_dir=True))]
+    if sdk or classic:
+        cline_recs = _cline_records(cache, (sdk, classic))
+        stats["cline_sessions"] = len({r.session_id for r in cline_recs})
+        records.extend(cline_recs)
 
     # Antigravity: every store's copies are reconciled together (live and archived) before any is emitted.
     agy_groups: list[dict[str, Any]] = []
@@ -4204,10 +6114,14 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
         if not a_root or not a_root.exists():
             continue
         agy_meta = load_antigravity_summaries(a_db)
+        logs, bad, twins = _distinct_logs(sorted(a_root.glob("*/.system_generated/logs/transcript.jsonl")))
+        for p in bad:
+            records.extend(_broken(kind, p))
         groups = _collect_groups(
             kind,
-            [(p, None, None) for p in sorted(a_root.glob("*/.system_generated/logs/transcript.jsonl"))],
+            [(p, None, None) for p in logs],
             lambda p, _tag, _meta=agy_meta: parse_antigravity_transcript(p, _meta),
+            twins=twins,
         )
         if agy_meta:
             for g in groups:
@@ -4226,5 +6140,9 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
 
     records.extend(_reconcile_antigravity_copies(agy_groups, stats))
 
+    for r in records:  # a file or folder name that is not UTF-8
+        r.session_id, r.parent_session_id = utf8(r.session_id), r.parent_session_id and utf8(r.parent_session_id)
+    if cache.reader_errors:
+        stats["reader_errors"] = cache.reader_errors
     cache.drop_old_cursors()
     return records, stats

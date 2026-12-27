@@ -7,7 +7,7 @@ What the tool does today, what comes next, and what it will not do.
 - Counts tokens per session, model and day from the logs of Claude Code, Codex CLI, Gemini CLI, Antigravity and OpenCode.
 - Counts the advisor calls of Claude Code, and shows apart from the totals what only Claude Code's own sum holds.
 - Reads only what changed since the last run, with the same result as a full read.
-- Keeps sessions whose logs were deleted, also from the stores of older versions, and counts a moved log once.
+- Keeps sessions of Claude Code, Codex CLI, Gemini CLI and Antigravity whose logs were deleted, also from the stores of older versions, as long as the log folder itself exists, and counts a moved log once.
 - Links sessions to Git commits and names the kind of evidence for each link.
 - Shows how many sampled lines are still there after 30, 60 and 90 days, and how much of the history was measured.
 - Estimates cost at API rates, with one-hour and five-minute cache writes of Claude at their own rates; a model without a known price gets no cost instead of zero.

@@ -13,12 +13,13 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
 from typing import Any, Iterable, Optional
+
+from tokenblame.fsutil import open_log, utf8
 
 #: Bump when a stored value changes its meaning. Never bump the harvest cache's schema for this: that would drop
 #: the archive of transcripts that no longer exist on disk.
-MEMO_REVISION = "1"
+MEMO_REVISION = "2"
 _HEX2 = re.compile(r"[0-9a-f]{2}")
 _INCLUDE_PATH = re.compile(rb"(?i)^\s*(?:path|attributesfile)\s*=\s*\"?([^\"\r\n#;]+)", re.MULTILINE)
 
@@ -55,6 +56,7 @@ class GitMemo:
             self.conn.commit()
 
     def get(self, repo: str, kind: str, key: str = "") -> Any:
+        repo = utf8(repo)
         hit = self.new.get((repo, kind, key))
         if hit is None and self.conn is not None:
             row = self.conn.execute("SELECT value FROM git_memo WHERE repo = ? AND kind = ? AND key = ?",
@@ -63,18 +65,19 @@ class GitMemo:
         return json.loads(hit) if hit is not None else None
 
     def all(self, repo: str, kind: str) -> dict[str, Any]:
+        repo = utf8(repo)
         rows = dict(self.conn.execute("SELECT key, value FROM git_memo WHERE repo = ? AND kind = ?",
                                       (repo, kind))) if self.conn is not None else {}
         rows.update({k[2]: v for k, v in self.new.items() if k[:2] == (repo, kind)})
         return {k: json.loads(v) for k, v in rows.items()}
 
     def put(self, repo: str, kind: str, key: str, value: Any) -> None:
-        self.new[(repo, kind, key)] = json.dumps(value, separators=(",", ":"))
+        self.new[(utf8(repo), kind, key)] = json.dumps(value, separators=(",", ":"))
 
     def kind(self, repo: str, name: str, version: str) -> str:
         """The kind for answers that hold for one `version` (a HEAD, a Git configuration). `flush` drops the
         repository's rows of the same name for any other version, so the table does not grow with history."""
-        self.current[(repo, name)] = version
+        self.current[(utf8(repo), name)] = version
         return f"{name}:{version}"
 
     def flush(self) -> None:
@@ -98,17 +101,10 @@ class GitMemo:
 def _read(path: str) -> bytes:
     # A repository can name any path here (a link, an include): only a plain file is read. A FIFO would block for ever.
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-                     | getattr(os, "O_CLOEXEC", 0))
-        try:
-            if stat.S_ISREG(os.fstat(fd).st_mode):
-                with open(fd, "rb", closefd=False) as f:
-                    return f.read()
-        finally:
-            os.close(fd)
+        with open_log(Path(path)) as f:
+            return f.read()
     except OSError:
-        pass
-    return b"\0absent"
+        return b"\0absent"
 
 
 def git_dirs_from_files(root: str) -> Optional[tuple[str, str]]:

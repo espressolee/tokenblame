@@ -31,8 +31,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from tokenblame import log_format
 from tokenblame.config import control_plane_paths, matches_path_pattern
 from tokenblame.harvesters import (
+    _CLAUDE_LINE,
+    _CODEX_LINE,
+    _CODEX_PAYLOAD,
     _FORK_REPLAY_WINDOW_S,
     _codex_rollout_files,
     _iso_epoch,
@@ -179,7 +183,7 @@ def _claude_user_texts(d: dict[str, Any]) -> list[str]:
     if isinstance(c, str):
         return [c]
     if isinstance(c, list):
-        return [b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text"]
+        return [b["text"] for b in c if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)]
     return []
 
 
@@ -189,7 +193,8 @@ def _codex_user_texts(d: dict[str, Any]) -> list[str]:
         return []
     if p.get("type") != "message" or p.get("role") != "user":
         return []
-    return [b.get("text") or "" for b in p.get("content") or [] if isinstance(b, dict)]
+    c = p.get("content")
+    return [b["text"] for b in c if isinstance(b, dict) and isinstance(b.get("text"), str)] if isinstance(c, list) else []
 
 
 def scan_file(path: Path, provider: str) -> dict[str, Any]:
@@ -217,13 +222,15 @@ def scan_file(path: Path, provider: str) -> dict[str, Any]:
             if not is_meta and "--dispatch-id" not in line and (first_seen or '"user"' not in line):
                 continue
             try:
-                d = json.loads(line)
+                d = log_format.loads(line)
             except ValueError:
                 continue
-            if not isinstance(d, dict):
+            if not isinstance(d, dict) or log_format.odd_field(d, _CLAUDE_LINE if provider == "claude" else _CODEX_LINE):
                 continue
             if is_meta and d.get("type") == "session_meta" and isinstance(d.get("payload"), dict):
                 p = d["payload"]
+                if log_format.odd_field(p, _CODEX_PAYLOAD["session_meta"]):
+                    continue
                 info["session_id"] = info["session_id"] or p.get("id")
                 info["cwd"] = info["cwd"] or p.get("cwd")
                 src = p.get("source")
@@ -295,11 +302,11 @@ def _claude_cross_boundary_lines(path: Path, cut_idxs: list[int]) -> tuple[set[i
         if '"usage"' not in line:
             continue
         try:
-            d = json.loads(line)
+            d = log_format.loads(line)
         except ValueError:
             continue
         msg = d.get("message") if isinstance(d, dict) else None
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict) or log_format.odd_field(d, _CLAUDE_LINE):
             continue
         model, usage = msg.get("model"), msg.get("usage")
         if not model or model == "<synthetic>" or not isinstance(usage, dict):
@@ -763,7 +770,7 @@ def build_items_report(
         "window": {"since_day": since_day, "until_day": until_day, "timezone": str(tz),
                    "filter": "request local day (per model/day row); files last written before since_day skipped"},
         "providers_covered": list(COVERED_PROVIDERS),
-        "providers_not_covered": ["antigravity", "gemini_cli", "opencode"],
+        "providers_not_covered": ["antigravity", "cline", "copilot", "gemini_cli", "goose", "kilo", "opencode", "qwen"],
         "items": rows_out,
         "unattributed": {k: _fin(v) for k, v in unattr.items()},
         "unattributed_reasons": UNATTRIBUTED_REASONS,

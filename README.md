@@ -22,7 +22,7 @@ Details: tokenblame open
 | What you see | Command |
 | --- | --- |
 | The sessions with the highest use and no linked commit. Research and review look like this too. | `tokenblame` |
-| Sessions that were read once stay in the totals after their logs are deleted. | `tokenblame build`, then `tokenblame summary --days 90` |
+| Sessions of Claude Code, Codex CLI, Gemini CLI and Antigravity that were read once stay in the totals after their logs are deleted, as long as the log folder itself (for example `~/.claude/projects`) still exists. OpenCode, Copilot CLI, Kilo CLI, Qwen Code, Goose and Cline are counted only while their logs exist. | `tokenblame build`, then `tokenblame summary --days 90` |
 | A warning when a log format changed and a number may be too low. | `tokenblame build` |
 | The tokens that Claude Code counts itself but that are not in the logs, on their own line. Claude Code only. | `tokenblame build` |
 
@@ -34,12 +34,27 @@ TokenBlame finds where AI coding agents burnt tokens, above all in long sessions
 
 - It works offline and changes neither your logs nor your repositories.
 - It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
-- Costs are estimates; a model without a known price has no cost.
+- Costs are estimates; a model without a known price has no cost. No Qwen model has a price yet: add your own with `--pricing-file`.
 - A build of 100 made-up sessions (60 MB of logs) takes 3.5 s the first time and 0.1 s when nothing has changed (median of 5; Apple M4 Pro, macOS 27.3, Python 3.12). Repeat it from a checkout: `python bench/build_time.py`.
 
 ![TokenBlame Overview — Shareable Redacted Edition](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-overview.png)
 
-**TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **OpenCode** (its SQLite store, opened strictly read-only), **Gemini CLI**, and **Antigravity** with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
+**TokenBlame** is a single-user local observability CLI that joins transcripts across **Claude Code**, **Codex CLI**, **OpenCode**, **Gemini CLI**, **Antigravity**, **GitHub Copilot CLI**, **Kilo CLI**, **Qwen Code**, **Goose**, and **Cline** (all stores opened strictly read-only) with your local **Git repositories** (strictly read-only via `git --no-optional-locks`) — without mutating Git commit history, trailers, or `.git/refs`.
+
+### Supported agents
+
+| Agent | What is counted, and from where (read-only) | What is not counted |
+| :--- | :--- | :--- |
+| **Claude Code** | `~/.claude/projects/**/*.jsonl` | Background requests not written to transcripts (shown separately from Claude Code's own sum); unbucketed `stats-cache.json`. |
+| **Codex CLI** | `~/.codex/sessions/**/*.jsonl[.zst]` and `state_5.sqlite` | SQLite-only threads without rollouts are kept out of 4-bucket totals; `.jsonl.zst` skipped if no zstd reader is available. |
+| **OpenCode** | Every step of every answer that has token counts, from `~/.local/share/opencode/opencode.db`. | Failed or unfinished answers without token counts; the steps of them that were finished do count. Messages that a forked session copied count once, where the copy can be recognised. [Rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#kilo-cli-and-opencode). |
+| **Gemini CLI** | `~/.gemini/tmp/*/chats/*.json` | Messages without a `tokens` object or model id. |
+| **Antigravity** | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript.jsonl` | Unexposed IDE transcripts stay in a separate `ESTIMATED_TRANSCRIPT` side ledger, never added to 4-bucket totals. |
+| **GitHub Copilot CLI** | Model calls from the event files `~/.copilot/session-state/*/events.jsonl` and from the database `~/.copilot/session-store.db`; a call that is in both counts once. For older sessions, whose event files hold at most a sum at the end of each run, that sum counts where the database has no calls. `COPILOT_HOME` moves the folder. | Calls that are in neither place, for example those of an old session that was killed, or of a version before 0.0.422 (it wrote no counts to the event files) without database rows. Copilot's own OpenTelemetry files are not read. Forked sessions, and old sessions whose folder was renamed or deleted, can count twice in [rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#github-copilot-cli). The rules rest on public sources and on the real logs of one person (35 sessions). |
+| **Kilo CLI** | Every step of every answer that has token counts, from `~/.local/share/kilo/kilo.db`. `XDG_DATA_HOME` moves the folder. For the database of another release channel (for example `kilo-dev.db`) set `KILO_DB` to that file; only one database is read. | Messages that Kilo has deleted, also after a revert; a reverted message counts as long as it is still in the database. Sessions moved over from the old VS Code extension show 0 tokens, because their counts are not in the database. Kilo's own cost is not used: the cost comes from TokenBlame's price table. A copied session can count twice in [rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#kilo-cli-and-opencode). The rules rest on public sources only. |
+| **Qwen Code** | Model calls from the monthly usage files `~/.qwen/usage/token-usage-YYYY-MM.jsonl`. Calls from before a session's first line there, and sessions without a line, come from the chat and sub-agent files below `~/.qwen/projects`. `QWEN_HOME` moves the folder; `QWEN_RUNTIME_DIR` is read as well. | Answers without token counts. Qwen does not record cache writes on their own: with an Anthropic model they are part of the fresh input, which is then too high. The build output, the page and the JSON say that they are not recorded; an exported ledger file holds 0 for them. Files that TokenBlame may not read are skipped without a warning. Some calls can be missing or count twice in [rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#qwen-code). The rules rest on public sources only. |
+| **Goose** | Every model call in the table `usage_ledger` of `~/.local/share/goose/sessions/sessions.db`, and from the totals of a session what is older than that table. `XDG_DATA_HOME` and `GOOSE_PATH_ROOT` move the folder; only one database is read. | Left out of the totals with a warning that says how many tokens: imported sessions (only the imported part), sessions whose provider starts Claude Code, Codex or Gemini CLI, because the same tokens may be in the log of that agent, and older usage without a record of the cache. If a provider reports no usage, Goose estimates the counts; the table does not mark them, so they are counted like real ones. Reasoning is not recorded on its own; it is meant to be part of the output. Deleted sessions, and `.jsonl` session files from before Goose 1.10, are not read. Goose's own cost is not used. Imports are recognised by their dates, which can fail in [rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#goose). The rules rest on public sources only. |
+| **Cline** | Both stores. The newer one: every answer with token counts, also of sub-agents, in `~/.cline/data/sessions/*/*.messages.json`. The older one: requests, deleted requests and sub-agents in `tasks/*/ui_messages.json`, below `~/.cline/data` and in the extension's folder in VS Code, VS Code Insiders, Cursor, Windsurf and VSCodium. `CLINE_DIR`, `CLINE_DATA_DIR` and `CLINE_SESSION_DATA_DIR` are followed. | **In the older store only these providers count:** `openai`, `openai-codex`, `openai-native`, `openrouter`, `cline`, `gemini`, `deepseek`, `groq`, `litellm`, `xai`, `requesty`, `anthropic`, `vertex`, `bedrock`, `minimax`, `vercel-ai-gateway`, `moonshot`, `ollama`, `mistral`, `qwen`, `zai`, `lmstudio`. For any other, and for old tasks that name no provider, it is not known whether the input contains the cached part: they are left out of the totals with a warning. Reasoning is not recorded; Cline versions from CLI 3.0.66 on also take it off the output, which is then too low. In imported sessions only what came after the import counts. Sessions that run Claude Code are left out with a warning. Folders given with `--data-dir`, Cline's cloud sessions and its own cost are not read. [Rare cases](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#cline). The rules rest on public sources only; which providers count in the older store is from public source, Cline 3.38.0 and 4.0.12. |
 
 ### How TokenBlame Fits Alongside Existing Tools
 
@@ -109,7 +124,7 @@ tokenblame quota --provider codex
 tokenblame quota --provider claude
 tokenblame quota --reset-anchor "Sat 18:00 +08:00" --used-pct 42 --save
 
-# Tokens and API-equivalent USD per work item, split at each dispatched worker's preamble
+# Tokens and API-equivalent USD per work item, split at each dispatched worker's preamble; Claude Code and Codex CLI only
 # (item-list JSON from a file, or from TOKENBLAME_ITEMS_COMMAND; see docs/advanced.md):
 tokenblame items --days 7 --items-json items.json
 
@@ -124,7 +139,7 @@ tokenblame quota --import-ledger remote.jsonl
 # Compute context-bloat tax & optimal new-chat break-even turn:
 tokenblame bloat --top 10 --min-turns 5 --json
 
-# Check environment, detected agent logs, timezone, and hook status:
+# Check environment, timezone, hook status, and the log folders of Claude Code, Codex CLI, Gemini CLI and Antigravity:
 tokenblame doctor
 
 # Check a session or rank providers without building a store:
