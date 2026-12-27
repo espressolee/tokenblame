@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 import datetime as dt
 import gc
@@ -9,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePath
+import re
 import shlex
 import shutil
 import sqlite3
@@ -55,6 +57,7 @@ from tokenblame.store import (
     query_commit_columns,
     query_summary_from_store,
     query_window_rows,
+    undated_records,
     write_observatory_store,
 )
 from tokenblame.changes import SNAPSHOT_NAME, changes_line, load_changes, record_build
@@ -395,6 +398,20 @@ def attribution_v3_command(
     return {"exact_path": str(exact_path), "diagnostics_path": str(diag_path), "exact_rows": len(rows), **diag}
 
 
+def _old_shared_files(out_dir: Path) -> list[str]:
+    """The files for others here that a version before 3.1.3 made: they can say more than this version lets out."""
+    def text(name: str) -> str:
+        try:
+            return (out_dir / name).read_text(encoding="utf-8", errors="replace") if (out_dir / name).is_file() else ""
+        except OSError:
+            return ""
+
+    page = re.search(r"<title>TokenBlame v(\d+)\.(\d+)\.(\d+)", text("shareable-observatory.html"))
+    old = {"shareable-observatory.html": page is not None and tuple(map(int, page.groups())) < (3, 1, 3),
+           "shareable-ir.json": '"epoch_sec"' in text("shareable-ir.json")}  # the time of a session or commit
+    return [str(out_dir / name) for name, is_old in old.items() if is_old]
+
+
 def _build_once(
     gwl_dir: Optional[Path],
     wl_root: Optional[Path],
@@ -496,6 +513,9 @@ def _build_once(
         write_private_text(s_html_path, printable(s_html))
         result["shareable_ir_path"] = str(s_ir_path)
         result["shareable_html_path"] = str(s_html_path)
+    for key, found in (("undated", undated_records(sqlite_path)), ("old_shared_files", _old_shared_files(out_dir))):
+        if found:
+            result[key] = found
     return result, sessions
 
 
@@ -519,9 +539,21 @@ def read_problems(built: dict) -> list[str]:
     if stats.get("old_caches_unread"):
         out.append("WARNING could not read the cache of an older version (" + ", ".join(stats["old_caches_unread"])
                    + "); sessions of deleted logs that only it keeps are missing")
+    if built.get("undated"):
+        out.append(f"WARNING records without a readable time: {built['undated']['records']:,}. Their {built['undated']['tokens']:,} "
+                   "tokens are in the totals, but under no day: the list of days, every --days window, quota, bloat and "
+                   "precheck-burn lack them")
+    out += [f"WARNING {path} was made by an older version and can show private names. Do not share it: delete it, or make "
+            "it again with: tokenblame build --shareable" for path in built.get("old_shared_files") or []]
     out += [f"WARNING Git does not answer in {repo}: nothing new was measured there in this build. If you do not know why, "
             "look at the folder's .git" for repo in sorted(given_up)]
     return out
+
+
+def _warn_undated(out_dir: Path) -> None:
+    """For a command that reads the days in the store and not a new build."""
+    for line in read_problems({"totals": {}, "undated": undated_records(out_dir / "observatory.sqlite")}):
+        print(line, file=sys.stderr)
 
 
 def first_screen_text(payload: dict, rows: list[dict]) -> str:
@@ -782,6 +814,8 @@ def open_command(
     ch_line = changes_line(info["since_last_build"])
     if ch_line and not as_json:
         print(ch_line)
+    for line in read_problems({"totals": {}, "old_shared_files": _old_shared_files(out_dir) if shareable else []}):
+        print(line, file=sys.stderr)
     if dry_run:
         if as_json:
             print(json.dumps(info, indent=2))
@@ -1213,6 +1247,7 @@ def quota_command(
             if not import_ledgers:
                 raise
             rows = []
+        _warn_undated(out_dir)
         rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
 
         # The spend's end: the latest row the window spend itself counts (same provider / model / fidelity /
@@ -1355,13 +1390,15 @@ def export_ledger_command(
             why = "it is a symbolic link; name the file itself" if output.is_symlink() else exc
             raise ValueError(f"cannot write {output}: {why}") from exc
 
+    undated: Counter[str] = Counter()
     try:
         clean_tag = sanitize_host_tag(host_tag)
         if output is not None:
             writing(claim_files, output.parent, output.name)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
-            built = {"totals": {}}
+            stored = query_summary_from_store(out_dir / "observatory.sqlite", out_dir / "observatory.html") or {}
+            built = {"totals": stored.get("totals") or {}}
         elif with_commits:  # only a build links sessions to commits
             with _no_cycle_collection():
                 built, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
@@ -1370,13 +1407,20 @@ def export_ledger_command(
             rows, stats = harvest_all(cache_db=harvest_cache_path(out_dir))
             built = {"harvest_stats": stats, "totals": {"format_warnings": format_warnings(rows)}}
         records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits,
-                                        salt=export_salt(out_dir))
+                                        salt=export_salt(out_dir), undated=undated)
+        if no_refresh:  # what stands under no day was not among the rows
+            missing = undated_records(out_dir / "observatory.sqlite")
+            undated.update({"left out": missing.get("records", 0), "tokens left out": missing.get("tokens", 0)})
+        built.pop("undated", None)  # said below, for the ledger
         for line in read_problems(built):  # not into the output, which may be the ledger itself
             print(line, file=sys.stderr)
-        undated = sum(rec["started_at"].startswith("1970-01-01") for rec in records)
-        if undated:
-            print(f"WARNING {undated} of {len(records)} sessions hold a record without a readable time; "
-                  "in the ledger it has the date 1970-01-01", file=sys.stderr)
+        if undated["kept"]:
+            sessions = sum(rec["started_at"].startswith("1970-01-01") for rec in records)
+            print(f"WARNING {sessions} of {len(records)} sessions hold a record without a readable time; "
+                  f"in the ledger it has the date 1970-01-01 ({undated['tokens kept']:,} tokens)", file=sys.stderr)
+        if undated["left out"]:
+            print(f"WARNING records without a readable time: {undated['left out']:,} left out, because --since and --no-refresh "
+                  f"go by the day. The sum of this ledger lacks their {undated['tokens left out']:,} tokens", file=sys.stderr)
         if output is not None:
             writing(write_ledger_jsonl, output, records)
             summary = {
@@ -1427,6 +1471,7 @@ def bloat_command(
             if not import_ledgers:
                 raise
             rows = []
+        _warn_undated(out_dir)
         rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
         if days is not None:
             today = dt.datetime.now(resolve_local_tz()).date()
@@ -1838,6 +1883,7 @@ def _main(argv=None) -> int:
         return 0
     if args.cmd == "summary":
         summary_command(args.out_dir, args.gwl_dir, args.wl_root, args.days, args.lane, args.model, args.as_json)
+        _warn_undated(args.out_dir)
         return 0
     if args.cmd == "open":
         open_command(

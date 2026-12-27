@@ -540,6 +540,21 @@ def query_summary_from_store(
             conn.close()
 
 
+def undated_records(db_path: Path) -> dict[str, int]:
+    """The measured records under no day, because their log has no readable time: they are in no window of days."""
+    if not Path(db_path).is_file():
+        return {}
+    refuse_side_links(db_path)
+    try:
+        with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+            records, tokens = conn.execute(
+                "SELECT COUNT(*), SUM(fresh_input + cached_read + generated_output) FROM sessions_fact "
+                "WHERE day NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'").fetchone()
+    except sqlite3.Error:
+        return {}
+    return {"records": records, "tokens": tokens or 0} if records else {}
+
+
 def query_window_rows(
     db_path: Path,
     cutoff_day: Optional[str] = None,

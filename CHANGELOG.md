@@ -16,18 +16,20 @@ These files are made only when you ask for them. TokenBlame itself sends nothing
 
 **What you may want to delete or make again**
 
-- Every `shareable-ir.json`, `shareable-observatory.html` and exported ledger that an older version made and that somebody else can see. They stay as they are until you delete them. Make them again with `tokenblame build --shareable` or `tokenblame export-ledger`.
+- Every `shareable-ir.json`, `shareable-observatory.html` and exported ledger that an older version made and that somebody else can see. They stay as they are until you delete them. Make them again with `tokenblame build --shareable` or `tokenblame export-ledger`. If the first two still lie in the data folder, TokenBlame now names them after each build; it deletes none.
 - Folders called `tokenblame-sqlite-…` in your folder for temporary files: copies of an agent's database that stay behind when the computer goes off during a build. TokenBlame now deletes those that are older than an hour.
 
 **What changes for you**
 
-- Only fields on a fixed list go into the shareable files. A model name stays only if it is made of words from public model names; any other becomes `local-model-…`, also a new public one that is not known yet. A commit has its day only. What such a file still tells is [written down](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#what-a-shared-file-still-tells).
-- In a ledger, the alias of a private model is made with a random text that stays in your data folder. A session that is in an old and in a new ledger still counts once.
+- Only fields on a fixed list go into the shareable files. A model name stays only if it is made of words from public model names, dates and numbers of up to four digits (so `gpt-5-4711` stays as it is); any other becomes `local-model-…`, also a new public one that is not known yet. A commit has its day only. What such a file still tells is [written down](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#what-a-shared-file-still-tells).
+- In a ledger, the alias of a private model is made with a random text that stays in your data folder. A session that is in an old and in a new ledger still counts once: for that, its id stays a hash without a secret. If a log has no id, the hash is made from the name of its file or folder, and somebody who guesses that name can check it.
+- `export-ledger --no-refresh` also passes on the ledgers that you imported, with the agent names and host tags in them.
 - `build --out-dir`, `export-ledger --output` and the other commands no longer change the rights of a folder that was there before. If an older version closed a shared folder to others, open it again yourself.
-- One time in a log that cannot be read no longer stops `export-ledger`. Its record keeps the tokens and gets the date 1970-01-01, and a warning says how many sessions hold one; with `--since` or `--no-refresh` it is left out.
+- One time in a log that cannot be read no longer stops `export-ledger`. Its record keeps the tokens and gets the date 1970-01-01; `--since` leaves it out, and so does `--no-refresh` if the record has no day. In each case a warning gives the number and the tokens.
+- A build, `summary`, `bloat` and `quota` warn too: such tokens are in the totals, but under no day, so the list of days, every `--days` window, `quota`, `bloat` and `precheck-burn` lack them. Until now nothing said so.
 - `export-ledger` now says on the error output what it could not read in the logs.
-- A log in which TokenBlame recognises nothing at all is named, because its tokens are missing from the totals.
-- Text from logs can no longer send control characters to the terminal or into a page.
+- A log in which TokenBlame recognises nothing at all is named, because its tokens are missing from the totals. Not every new format is noticed: for example not a Gemini chat or an OpenCode database with a new inner structure, and not a file that an older version already read as empty (`tokenblame build --full` reads it again).
+- Text from logs can no longer send control characters to the terminal or into a page. A line end in a name and a few invisible marks still reach the terminal.
 - A compressed Codex log is no longer called damaged when the `zstd` program ends a moment after its output.
 
 Tokens, cost and commits of your own page do not change.

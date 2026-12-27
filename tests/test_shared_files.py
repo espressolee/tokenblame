@@ -23,6 +23,7 @@ for _p in (str(ROOT), str(ROOT / "tests")):
 
 import planted_home  # noqa: E402
 from planted_home import T0, World, forms, iso, jsonl, ms, search, table, tb  # noqa: E402
+import tokenblame  # noqa: E402
 from tokenblame import harvesters, joiner, ledger, log_format, quota, redact  # noqa: E402
 
 POSIX = "folder rights and the made-up home are those of macOS and Linux"
@@ -158,6 +159,28 @@ class ListedFields(unittest.TestCase):
         self.assertEqual((two["oracle"], two["day"], two["created_at"], two["kind"]), ("none", "unknown", None, "other"))
         self.assertNotIn("acme", json.dumps(out))
 
+    def test_a_number_in_place_of_a_word_stays_home(self):
+        for number in (7310045501, 7310045501.5, True):
+            with self.subTest(number):
+                ep = {"episode_id": "e", "oracle": number, "oracle_scope": number, "kind": number}
+                out = self.shown(burden_episodes=[ep], quota={"rate_origin": {"saved_rate_source": number}},
+                                 repo_leaderboard=[{"repo_name": number, "sessions": 7}])
+                self.assertEqual({out["burden_episodes"][0][k] for k in ("oracle", "oracle_scope", "kind")}, {"other"})
+                self.assertEqual(out["quota"]["rate_origin"]["saved_rate_source"], "other")
+                self.assertEqual(out["repo_leaderboard"], [{"repo_name": "repo-01", "sessions": 7}])
+        counts = {"durability": {"line_survival_30d_by_repo_type": {"software": {"repos": 3}}},
+                  "author_filter": {"repos_by_source": {"env": 2, "unconfigured": 1}}}
+        self.assertEqual(self.shown(totals=counts)["totals"], counts)
+
+    def test_a_version_that_can_be_an_address_or_an_id_stays_home(self):
+        def version(text):
+            return self.shown(totals={"format_warnings": [{"agent": "claude", "version": text, "field": "usage", "problem": log_format.MISSING}]
+                                      })["totals"]["format_warnings"][0]["version"]
+        for text in ("10.213.197.241", "73100455021984650217", "731004550", "1.73100455"):
+            self.assertIsNone(version(text), text)
+        for text in ("2.1.181", "0.142.3", "1.15", "7"):
+            self.assertEqual(version(text), text)
+
     def test_own_sentences_stay_and_others_do_not(self):
         some = {"env_patterns": 0, "auto_identities": 1, "bot_patterns": 0, "unverified_baseline": 12, "enumeration_failed": 3}
         warnings = [joiner.author_filter_summary(found, **some)["warning"]
@@ -278,6 +301,66 @@ class FoldersAndCopies(unittest.TestCase):
                 self.assertNotIn("ZQ", out + err)
                 self.assertEqual("WARNING 1 of 2 sessions hold a record without a readable time" in err, rows == 2)
 
+    def test_tokens_without_a_time_are_missing_nowhere_without_a_word(self):
+        for name, when in (("bad", "next tuesday"), ("worse", "next friday")):
+            jsonl(self.home / f".claude/projects/p/{name}.jsonl", [self.request(name, when)])
+        total = 3 * 12
+        said = r"WARNING records without a readable time: 2\b.* 24 tokens"
+        self.assertRegex(self.run_tb("build")[0], said)
+        self.assertRegex(self.run_tb()[0], said)
+        for more, kept in ((), total), (("--with-commits",), total), (("--no-refresh",), 12), (("--since", "2020-01-01"), 12), (
+                ("--no-refresh", "--since", "2020-01-01"), 12):
+            with self.subTest("export-ledger", more=more):
+                out, err = self.run_tb("export-ledger", *more)
+                self.assertEqual(sum(r["uncached_input"] + r["visible_output"] for r in map(json.loads, out.splitlines())), kept)
+                self.assertRegex(err, said if kept < total else r"WARNING 2 of 3 sessions .*1970-01-01 \(24 tokens\)")
+                self.assertEqual(err.count("WARNING"), 1)
+        window = ("quota", "--reset-anchor", iso(T0 - dt.timedelta(days=1)), "--usd-per-pct", "1")
+        for argv in ("summary",), ("summary", "--days", "9", "--json"), ("bloat",), ("bloat", "--no-refresh", "--json"), window:
+            with self.subTest(argv):
+                self.assertRegex(self.run_tb(*argv)[1], said)
+        for name in ("bad.jsonl", "worse.jsonl"):  # and without such a record there is no warning
+            jsonl(self.home / ".claude/projects/p" / name, [self.request(name, iso(T0))])
+        self.assertNotIn("readable time", self.run_tb("build", "--full")[0])
+        for more in ((), ("--no-refresh",), ("--since", "2020-01-01")):
+            self.assertEqual(self.run_tb("export-ledger", *more)[1], "")
+        self.assertEqual([self.run_tb(*argv)[1] for argv in (("summary",), ("bloat",), window)], [""] * 3)
+
+    def test_no_number_from_an_optional_file_reaches_a_file_for_others(self):
+        n = [7310045500 + i for i in range(9)]
+        episodes = planted_home.mkdir(self.home / "wl/records/episodes")
+        for i, over in enumerate(({"task": n[0]}, {"handoff_item": n[1]}, {"ledger": {"oracle": n[2]}}, {"ledger": {"model": n[3]}})):
+            (episodes / f"{i}.json").write_text(json.dumps({"episode_id": f"e{i}", "created_at": iso(T0), "line": "x", **over}), encoding="utf-8")
+        jsonl(self.home / "wb/board/handoff/l.jsonl", [{"id": n[4], "ts": iso(T0), "title": "t", "status": n[5]}])
+        (self.home / "quota.json").write_text(json.dumps({
+            "reset_anchor": iso(T0 - dt.timedelta(days=1)), "used_pct": 40, "usd_per_1pct": 1.5, "filters": {}, "plan": n[6],
+            "account": n[7], "anchor_source": {"usd_per_pct": n[8]}}), encoding="utf-8")
+        r = tb(self.home, "build", "--shareable", "--view", "workbench", "--full-feed", "--quota-file", str(self.home / "quota.json"),
+               TOKENBLAME_WL_ROOT=str(self.home / "wl"), TOKENBLAME_WB_ROOT=str(self.home / "wb"))
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        private = (self.home / "tb-data/observatory-ir.json").read_text(encoding="utf-8")
+        self.assertTrue(all(str(n[i]) in private for i in (2, 5, 8)))  # the numbers did reach the report
+        for name in ("shareable-ir.json", "shareable-observatory.html"):
+            text = (self.home / "tb-data" / name).read_text(encoding="utf-8")
+            self.assertEqual([i for i, number in enumerate(n) if str(number) in text], [], name)
+
+    def test_files_that_an_older_version_made_for_others_are_named_and_stay(self):
+        self.assertNotIn("older version", self.run_tb("build", "--shareable")[0])
+        page, data = (self.home / "tb-data" / n for n in ("shareable-observatory.html", "shareable-ir.json"))
+        new = f"<title>TokenBlame v{tokenblame.__version__} "
+        self.assertIn(new, page.read_text(encoding="utf-8"))
+        self.assertNotIn("older version", self.run_tb("build")[0])
+        page.write_text(page.read_text(encoding="utf-8").replace(new, "<title>TokenBlame v3.1.2 "), encoding="utf-8")
+        data.write_text(json.dumps({"feed": [{"session_list": [{"model": "acme", "epoch_sec": 1.0}]}]}), encoding="utf-8")
+        before = page.read_bytes(), data.read_bytes()
+        for argv in ((), ("build",), ("open", "--shareable", "--dry-run")):
+            with self.subTest(argv):
+                said = [line for line in "".join(self.run_tb(*argv)).splitlines() if "older version" in line]
+                self.assertEqual([str(p) in "".join(said) for p in (page, data)], [True, True])
+        self.assertEqual(len(json.loads(self.run_tb("build", "--json")[0])["old_shared_files"]), 2)
+        self.assertEqual((page.read_bytes(), data.read_bytes()), before)
+        self.assertNotIn("older version", self.run_tb("build", "--shareable")[0])  # made again
+
     def test_an_export_names_what_it_could_not_read(self):
         row = self.request("s2", iso(T0))
         jsonl(self.home / ".claude/projects/p/bad.jsonl", [{**row, "message": {**row["message"], "usage": {"input_tokens": 5}}}])
@@ -390,6 +473,13 @@ class ModelNames(unittest.TestCase):
             self.assertRegex(alias, r"^local-model-[0-9a-f]{6}$", name)
             self.assertEqual(redact.public_model_name(alias, "other"), alias)
             self.assertNotEqual(redact.public_model_name(name, "other"), alias)
+
+    def test_a_long_number_or_an_address_in_a_model_name_becomes_an_alias(self):
+        for name in ("gpt-5-975318", "claude-u864297", "claude-20251399", "qwen:8473-chat", "gpt@10-79-83-91", "gpt@4711"):
+            self.assertRegex(redact.public_model_name(name, "s"), r"^local-model-[0-9a-f]{6}$", name)
+        for name in ("claude-sonnet-4-5@20250929", "claude-3-5-sonnet-20241022", "gpt-4-0613", "gpt-5-2025-08-07", "qwen3:30b-a3b",
+                     "gemini-2.0-flash-001", "deepseek-r1:671b", "mistral-large-2411", "us.anthropic.claude-sonnet-4-5-20250929-v1:0"):
+            self.assertEqual(redact.public_model_name(name, "s"), name)
 
     def test_a_fine_tuned_model_keeps_its_family(self):
         one, two = (redact.public_model_name(f"ft:gpt-5.5:acme-corp:{x}:abc", "s") for x in ("billing", "support"))

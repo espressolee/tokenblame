@@ -6,6 +6,7 @@
 # cadence: on-demand CLI (`tokenblame export-ledger`, `--import-ledger` on `build`/`quota`/`bloat`)
 from __future__ import annotations
 
+from collections import Counter
 import datetime as dt
 import hashlib
 import json
@@ -221,11 +222,13 @@ def export_ledger_records(
     as_of: Optional[dt.datetime] = None,
     with_commits: bool = False,
     salt: str = "",
+    undated: Optional[Counter[str]] = None,
 ) -> list[dict[str, Any]]:
     """Build deterministic, prompt-free, path-free 4-bucket ledger rows from MEASURED 4_bucket sessions.
 
     The name of a model that is not public becomes an alias made with `salt` (see `export_salt`).
-    `with_commits` adds the hashes of the commits that the joiner linked, with the kind of evidence."""
+    `with_commits` adds the hashes of the commits that the joiner linked, with the kind of evidence.
+    `undated` gets the number and the tokens of the records without a readable time: `since` leaves them out."""
     clean_tag = sanitize_host_tag(host_tag)
     since_ep = parse_since_epoch(since, as_of=as_of)
 
@@ -240,7 +243,8 @@ def export_ledger_records(
             continue
         session_id = _sanitize_session_id(d.get("session_id"))
         started_at, ended_at, ended_ep = _extract_timestamps(d)
-        if since_ep is not None and ended_ep < since_ep:
+        left_out = since_ep is not None and ended_ep < since_ep
+        if left_out and ended_at != _FIRST_TIME.isoformat():
             continue
 
         bk = d.get("buckets") if isinstance(d.get("buckets"), dict) else d
@@ -249,6 +253,11 @@ def export_ledger_records(
         c_rd = int(bk.get("cached_read") if bk.get("cached_read") is not None else (bk.get("cache_read") or 0))
         v_out = int(bk.get("visible_output") or 0)
         r_out = int(bk.get("reasoning_output") or 0)
+        if undated is not None and ended_at == _FIRST_TIME.isoformat():
+            what = "left out" if left_out else "kept"
+            undated.update({what: 1, f"tokens {what}": u_in + c_wr + c_rd + v_out + r_out})
+        if left_out:
+            continue
         turns = int(d.get("turn_count") if d.get("turn_count") is not None else (d.get("request_count") or 0))
         model_clean = _sanitize_export_model(d.get("model"), salt)
         speed_tier = "fast" if d.get("speed_tier") == "fast" else "standard"

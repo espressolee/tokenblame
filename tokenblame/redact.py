@@ -153,11 +153,13 @@ _MODEL_WORDS = frozenset((
     "minimal low medium high xhigh max default tiered fast free auto frontier thinking instruct base it distill vision "
     "exp experimental preview latest beta us eu apac global antigravity ide copilot kilo opencode goose cline cursor "
     "custom unknown unspecified local model placeholder synthetic review demo large small").split())
-_WORDS = re.compile(r"[a-z]{2,}|[^\x00-\x7f]+|\d{9,}")
+# A number of five digits or more is a word too, and no public one, unless it is a date such as 20250514.
+_WORDS = re.compile(r"[a-z]{2,}|[^\x00-\x7f]+|(?<!\d)(?!20\d\d(?:0[1-9]|1[0-2])(?:[0-2]\d|3[01])(?!\d))\d{5,}")
 _MODEL_ALIAS = re.compile(r"local-model-[0-9a-f]{6}")
 _FINE_TUNED = re.compile(r"ft:([^:]+):.*|fine-tuned-(.+)-[0-9a-f]{6}", re.DOTALL)
-# An address: four numbers, a port at the end, `.local`, or an `@` before something else than a date or a version.
-_ADDRESS = re.compile(r"\d+\.\d+\.\d+\.\d+|:\d{2,5}$|\.local\b|@(?!v?\d[\w.-]*$)")
+# An address: four numbers, a port (`:30b` is a size), `.local`, or an `@` before something else than a date or a version.
+_ADDRESS = re.compile(r"\d+\.\d+\.\d+\.\d+|:\d{2,5}(?![\dA-Za-z])|\.local\b"
+                      r"|@(?!(?:v?\d{1,3}|20\d\d|20\d{6}|20\d\d-\d\d-\d\d)$)")
 
 
 def is_public_model_id(text: str) -> bool:
@@ -337,7 +339,8 @@ _WORDS_SHOWN = frozenset("""
     none test merge outside_review cross_session_review open claim propose blocked done cancel""".split()).union(
     (name for name in (*_BOXES, *_FIELDS) if name.isupper()),  # the kinds of attribution and causality
     (rate[4] for rate in MODEL_RATE_CARD_PER_1M.values()), log_format.PROBLEMS)
-_DAY, _VERSION = re.compile(r"\d{4}-\d\d(-\d\d)?|unknown"), re.compile(r"[\d.]{1,20}")
+_DAY = re.compile(r"\d{4}-\d\d(-\d\d)?|unknown")
+_VERSION = re.compile(r"\d{1,4}(\.\d{1,4}){0,2}")  # four numbers can be an address, a long one an id
 _TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d([.]\d{1,9})?)?(Z|[+-]\d\d:?\d\d)?")
 _RETRY_REASON = re.compile(rf"(\d+ consecutive |burst )({_LOOP_LBL})"
                            r"( failures within \d+ turns| \(same command\) in \d+/\d+ turns, no progress)")
@@ -420,7 +423,7 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
         if value is None or kind == "null" or isinstance(value, dict):
             return None
         if type(value) in (int, float, bool):
-            return value if kind in ("number", "word", "repo") else shown(str(value), kind)
+            return value if kind == "number" else shown(str(value), kind)  # an account can stand where a word belongs
         if not isinstance(value, str):
             return None
         if kind in _ALIAS_LENGTH:
@@ -455,6 +458,8 @@ def build_shareable_ir(ir: dict[str, Any], salt: Optional[str] = None) -> dict[s
             objects = isinstance(value, dict) or (isinstance(value, list) and any(isinstance(v, dict) for v in value))
             if (key in _BOXES or key in _MAPS) and (objects or not value and key not in _FIELDS):
                 out[key] = opened(value, key) if value else value
+            elif key in _FIELDS and type(value) is int and (key == "repos" or name == "repos_by_source"):
+                out[key] = value  # how many repositories; elsewhere `repos` is a list of names and `env` a word
             elif key in _FIELDS and (_FIELDS[key] != "number" or value is None or type(value) in (int, float, bool)):
                 out[key] = shown(value, _FIELDS[key])
         if "short_oid" in out:
