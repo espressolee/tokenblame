@@ -177,7 +177,7 @@ By default, TokenBlame discovers local Git repos under `~/projects`, `~/code`, `
 | Variable | Effect | Default when unset |
 | --- | --- | --- |
 | `TOKENBLAME_DIR` | Sets the data directory for the dashboard, ledger and cache. | Uses the platform data directory listed above. |
-| `TOKENBLAME_TZ` | Sets the IANA timezone used for reporting. `--tz` takes precedence. | Uses the system timezone, with UTC as a fallback if it is unavailable. |
+| `TOKENBLAME_TZ` | Sets the IANA timezone used for reporting. `--tz` takes precedence. On Windows, names other than `UTC` need the `tzdata` package (`uvx --with tzdata tokenblame`). Without it, TokenBlame prints one line that says so and uses the computer's own UTC offset, even if the name does not exist. | Uses the system timezone, with UTC as a fallback if it is unavailable. |
 | `TOKENBLAME_OPEN_COMMAND` | Sets the command and arguments used to open the dashboard. TokenBlame appends the dashboard URL. | Uses the system browser. |
 | `TOKENBLAME_SCAN_ROOTS` | Adds Git discovery roots, separated by the platform's path-list separator. | Scans the default roots listed above. |
 

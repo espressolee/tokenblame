@@ -15,9 +15,10 @@ import sqlite3
 import subprocess
 import unittest
 from unittest import mock
+import zoneinfo
 
 from test_robust_fields import AGENTS, MS, TS, OddCase, insert, outputs, put
-from tokenblame import cli, fsutil, gitmemo, harvesters, items, ledger, log_format, provenance, quota, redact, store, survival
+from tokenblame import cli, fsutil, gitmemo, harvesters, items, ledger, log_format, provenance, quota, redact, schema, store, survival
 from tokenblame.schema import SessionRecord, TokenBuckets
 from tokenblame.survival import measure_30d_line_survival
 
@@ -538,12 +539,43 @@ class TestDamagedCache(RowCase):
 class TestTimeZone(RowCase):
     def test_wrong_setting(self):  # R11
         self.write(good=100)
+        if schema._tz_database_missing():  # Windows: nothing there can tell a wrong name from a right one
+            return self.check_without_a_database()
         with mock.patch.dict(os.environ, {"TOKENBLAME_TZ": "Mars/Olympus"}):
             for command in ("build", "export-ledger", "bloat"):
                 rc, out, err = self.run_cli(command)
                 self.assertEqual((rc, out, err.count("\n")), (2, "", 1), err)
                 self.assertIn("TOKENBLAME_TZ", err)
             self.assertEqual(self.run_cli("build", "--tz", "UTC")[0], 0, "--tz goes before the setting")
+
+    def test_a_named_zone_without_a_database(self):
+        """As on Windows without the package `tzdata`, on every system."""
+        def missing(key, *args, **kwargs):
+            raise zoneinfo.ZoneInfoNotFoundError(f"No time zone found with key {key}")
+        self.write(good=100)
+        with mock.patch.object(zoneinfo, "ZoneInfo", missing):
+            self.check_without_a_database()
+
+    def check_without_a_database(self):
+        """Each command goes on with the offset of the computer and says so in one line, for a right name and a wrong one."""
+        def days():
+            return [f["day"] for f in json.loads((self.home / "out/observatory-ir.json").read_text(encoding="utf-8"))["feed"]]
+        with mock.patch.dict(os.environ):
+            del os.environ["TOKENBLAME_TZ"]
+            self.assertEqual(self.run_cli("build")[0], 0)
+            own = days()
+        self.assertTrue(own)
+        for zone in ("Mars/Olympus", "Pacific/Pago_Pago"):
+            for command in ("build", "export-ledger", "bloat"):
+                with self.subTest(zone=zone, command=command), mock.patch.dict(os.environ, {"TOKENBLAME_TZ": zone}), \
+                        mock.patch.object(schema, "_TZ_NOTE_SHOWN", False):  # said once in each process
+                    rc, _, err = self.run_cli(command)
+                    self.assertEqual((rc, err.count("\n")), (0, 1), err)
+                    self.assertIn(f"install 'tzdata' to use {zone!r}); using the OS local offset", err)
+            self.assertEqual(days(), own)
+            with mock.patch.dict(os.environ, {"TOKENBLAME_TZ": zone}), mock.patch.object(schema, "_TZ_NOTE_SHOWN", False):
+                rc, _, err = self.run_cli("build", "--tz", "UTC")
+            self.assertEqual((rc, err), (0, ""), "UTC needs no database")
 
     def test_a_hook_does_not_fail(self):
         spool = self.home / "spool.jsonl"

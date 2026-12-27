@@ -667,11 +667,24 @@ class TestR4Generators(unittest.TestCase):
         self.addCleanup(self.env.stop)
 
     def test_copilot_random_stores_2000(self):
-        t0 = time.monotonic()
-        fails, samples = run_copilot_batch(2000, seed=20261226)
-        elapsed = time.monotonic() - t0
+        real, reading = harvesters.parse_copilot_root, 0.0
+
+        def timed(root):
+            nonlocal reading
+            t = time.perf_counter()
+            try:
+                return real(root)
+            finally:
+                reading += time.perf_counter() - t
+
+        t0 = time.perf_counter()
+        with mock.patch.object(harvesters, "parse_copilot_root", timed):
+            fails, samples = run_copilot_batch(2000, seed=20261226)
+        making = time.perf_counter() - t0 - reading
         self.assertEqual(fails, 0, f"{fails}/2000 Copilot stores failed (samples: {samples})")
-        self.assertLess(elapsed, 20.0, f"2000 Copilot stores took {elapsed:.2f}s (limit 20s)")
+        # In all, GitHub's Windows runners need 27 to 39 s and its Linux runners 4 to 7 (not measured there: how much of it is
+        # reading). Making and deleting the stores opens about as many files, so the reader is measured against that: 1.0 is usual.
+        self.assertLess(reading, 4 * making, f"reading 2000 Copilot stores took {reading:.2f}s, making them {making:.2f}s")
 
     def test_qwen_random_stores_500(self):
         fails, samples = run_qwen_batch(500, seed=20261226)
