@@ -134,14 +134,18 @@ class TestOpenCodeUnreadableDb(unittest.TestCase):
     def test_missing_table_column_and_locked_db_warn_not_read_without_stopping_build(self):
         with tempfile.TemporaryDirectory() as td:
             db = Path(td) / "opencode.db"
-            # 1) Missing table (`session_part` absent): stays silent per 3.1.3
+            # 1) No table at all: an empty database says nothing. Known tables missing beside others: it is named
             conn = sqlite3.connect(str(db))
+            conn.execute("PRAGMA user_version = 1")
+            self.assertEqual(parse_opencode_db(db), [])
             conn.execute("CREATE TABLE session_v2 (id TEXT, directory TEXT, parent_id TEXT)")
             conn.execute("CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INT, time_created INT, data TEXT)")
             conn.commit()
             conn.close()
             recs = parse_opencode_db(db)
-            self.assertEqual(recs, [])
+            self.assertEqual([r.status for r in recs], [log_format.NOT_READ])
+            self.assertEqual([(w["agent"], w["field"], w["problem"]) for w in log_format.format_warnings(recs)],
+                             [("opencode", "session_part", log_format.MISSING)])
             db.unlink()
 
             # 2) Missing column (`session_message.seq` absent)

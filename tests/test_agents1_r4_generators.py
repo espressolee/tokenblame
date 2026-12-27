@@ -1028,31 +1028,32 @@ class TestR4VerdictsAndHardening(unittest.TestCase):
         self.assertEqual(sorted(r.session_id for r in recs_c2), ["c1", "c2"])
 
     def test_section3_unreadable_roots_session_folder_event_file_eio_and_broken_prev(self):
-        # 1) Unreadable session folder (mode 000) never stops build and warns.
-        w = World(self)
-        sdir = w.home / ".copilot" / "session-state" / "s-locked"
-        sdir.mkdir(parents=True)
-        (sdir / "events.jsonl").write_text(_start("s-locked") + _usage_rec("gpt-5.4", 500, 0, 0, 50, 0, src_sid="s-locked", seq=1), encoding="utf-8")
-        os.chmod(sdir, 0o000)
-        self.addCleanup(lambda p=sdir: os.chmod(p, 0o700) if p.exists() else None)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["build", "--out-dir", str(w.out)]), 0)
-        ir = json.loads((w.out / "observatory-ir.json").read_text(encoding="utf-8"))
-        warns = ir["totals"].get("format_warnings") or []
-        self.assertTrue(any(f["agent"] == "copilot" for f in warns), warns)
-        os.chmod(sdir, 0o700)
+        if os.name != "nt":  # on Windows a mode closes no folder
+            # 1) Unreadable session folder (mode 000) never stops build and warns.
+            w = World(self)
+            sdir = w.home / ".copilot" / "session-state" / "s-locked"
+            sdir.mkdir(parents=True)
+            (sdir / "events.jsonl").write_text(_start("s-locked") + _usage_rec("gpt-5.4", 500, 0, 0, 50, 0, src_sid="s-locked", seq=1), encoding="utf-8")
+            os.chmod(sdir, 0o000)
+            self.addCleanup(lambda p=sdir: os.chmod(p, 0o700) if p.exists() else None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["build", "--out-dir", str(w.out)]), 0)
+            ir = json.loads((w.out / "observatory-ir.json").read_text(encoding="utf-8"))
+            warns = ir["totals"].get("format_warnings") or []
+            self.assertTrue(any(f["agent"] == "copilot" for f in warns), warns)
+            os.chmod(sdir, 0o700)
 
-        # 2) Unreadable Copilot, Kilo, and OpenCode roots (mode 000) never crash build and warn.
-        w2 = World(self)
-        for d in (w2.home / ".copilot", w2.home / ".local" / "share" / "kilo", w2.home / ".local" / "share" / "opencode"):
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o000)
-            self.addCleanup(lambda p=d: os.chmod(p, 0o700) if p.exists() else None)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["build", "--out-dir", str(w2.out)]), 0)
-        ir2 = json.loads((w2.out / "observatory-ir.json").read_text(encoding="utf-8"))
-        agents_warned = {f["agent"] for f in (ir2["totals"].get("format_warnings") or [])}
-        self.assertTrue({"copilot", "kilo", "opencode"} <= agents_warned, agents_warned)
+            # 2) Unreadable Copilot, Kilo, and OpenCode roots (mode 000) never crash build and warn.
+            w2 = World(self)
+            for d in (w2.home / ".copilot", w2.home / ".local" / "share" / "kilo", w2.home / ".local" / "share" / "opencode"):
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o000)
+                self.addCleanup(lambda p=d: os.chmod(p, 0o700) if p.exists() else None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["build", "--out-dir", str(w2.out)]), 0)
+            ir2 = json.loads((w2.out / "observatory-ir.json").read_text(encoding="utf-8"))
+            agents_warned = {f["agent"] for f in (ir2["totals"].get("format_warnings") or [])}
+            self.assertTrue({"copilot", "kilo", "opencode"} <= agents_warned, agents_warned)
 
         # 3) Transient EIO on one event file warns and is NOT cached -> run 2 recovers cleanly.
         r_eio = self.base / "eio"

@@ -656,7 +656,7 @@ def imported_row_to_session_records(row: dict[str, Any]) -> list[SessionRecord]:
     return [imported_row_to_session_record({**p, "host_tag": row.get("host_tag")}) for p in row.get(PARTS_KEY) or (row,)]
 
 
-# Up to version 3.1.2 the start in an export was the last request of a record, now it is the first one.
+# Up to version 3.1.3 the start in an export was the last request of a record, now it is the first one.
 _NO_MEASUREMENT = ("host_tag", "_ended_epoch", "started_at")
 
 
@@ -684,7 +684,7 @@ def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, st
     """Keep the larger/newer row per (provider, session_id); refuse equal-score rows that disagree.
 
     Equal-score rows with identical measurements (the same session carried under different host labels, or exported
-    before and after version 3.1.2) resolve to the earliest start and then the smallest host label, so the result
+    before and after version 3.1.3) resolve to the earliest start and then the smallest host label, so the result
     never depends on file order.
     """
     best: dict[tuple[str, str], dict[str, Any]] = {}

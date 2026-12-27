@@ -2,9 +2,25 @@
 
 Older versions: [releases on GitHub](https://github.com/espressolee/tokenblame/releases).
 
-## Unreleased
+## 3.2.0 (2026-12-27)
 
-Five more agents are read: GitHub Copilot CLI, Kilo CLI, Qwen Code, Goose and Cline. If you use OpenCode, its numbers can change with this version, also those of past days, although you used nothing new.
+Five more agents are read: GitHub Copilot CLI, Kilo CLI, Qwen Code, Goose and Cline. The readers for Kilo, Qwen, Goose and Cline were built from public sources only and have not been tried on real logs. The one for Copilot CLI was checked with the real logs of one person (35 sessions). If a number looks wrong, please [open an issue](https://github.com/espressolee/tokenblame/issues).
+
+If you use OpenCode, its numbers can change with this version, also those of past days, although you used nothing new. Those of other agents can go down where the same log or request was there twice.
+
+**What changes if you already use OpenCode**
+
+- Tokens can go down: messages that a forked session copied count once. Before, they counted again in every fork.
+- Tokens and requests can go up: every step of an answer is counted. Before, an answer with several steps counted as one request with the tokens of its last step. Values per turn change too, because a step is now a turn.
+- Tokens can go up: databases with the older tables (`session`, `message`, `part`) are read, and the finished steps of an aborted answer count.
+- Day: a request with step data counts on the day on which it ended, not on the day on which the answer began.
+- Repository: the folder noted in the message decides, and only then the folder of the session.
+- Model: more names are recognised, so some sessions move from `opencode-unknown` to their model and get a price. A step that names its own model counts under that one.
+- Failed tool calls: a command that ends with a nonzero exit code now counts as failed. More sessions can therefore get a `FAILURE_LOOP` label or a `RETRY_LOOP` flag.
+- One step without readable token counts now takes all requests of that session, model and day out of the totals, with a warning. Before, the tokens of the answer were used.
+- A database that cannot be read, or in which an expected table or column is missing, is now named in a warning. Before, the build said nothing, or stopped with an error if a folder above the database was closed.
+- If `opencode.db` is a symbolic link, newly written rows are seen at the next build. Before, they could be missed until the database file itself changed.
+- The first build after the update can show these differences as new use in the line "Since previous build".
 
 **New**
 
@@ -19,20 +35,6 @@ Five more agents are read: GitHub Copilot CLI, Kilo CLI, Qwen Code, Goose and Cl
 
 - A log line, log file or folder name with something in it that cannot be used no longer stops the build. What cannot be read is left out, and a warning says how much and of which agent. A damaged database of TokenBlame's own is set aside, not deleted.
 - Tokens can go down: a log that is also there through a link counts once, and so does a Claude Code request that stands in two session files. A link to a repository is the same repository. In `export-ledger`, a session now starts at its first request, not at its last.
-
-**What changes if you already use OpenCode**
-
-- Tokens can go down: messages that a forked session copied count once. Before, they counted again in every fork.
-- Tokens and requests can go up: every step of an answer is counted. Before, an answer with several steps counted as one request with the tokens of its last step. Values per turn change too, because a step is now a turn.
-- Tokens can go up: databases with the older tables (`session`, `message`, `part`) are read, and the finished steps of an aborted answer count.
-- Day: a request with step data counts on the day on which it ended, not on the day on which the answer began.
-- Repository: the folder noted in the message decides, and only then the folder of the session.
-- Model: more names are recognised, so some sessions move from `opencode-unknown` to their model and get a price. A step that names its own model counts under that one.
-- Failed tool calls: a command that ends with a nonzero exit code now counts as failed. More sessions can therefore get a `FAILURE_LOOP` label or a `RETRY_LOOP` flag.
-- One step without readable token counts now takes all requests of that session, model and day out of the totals, with a warning. Before, the tokens of the answer were used.
-- A database that cannot be read, or that lacks an expected column, is now named in a warning. Before, the build said nothing, or stopped with an error if a folder above the database was closed.
-- If `opencode.db` is a symbolic link, newly written rows are seen at the next build. Before, they could be missed until the database file itself changed.
-- The first build after the update can show these differences as new use in the line "Since previous build".
 
 **Also**
 

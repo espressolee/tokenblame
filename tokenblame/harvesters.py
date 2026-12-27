@@ -3960,7 +3960,7 @@ def _parse_opencode_family_db(db_path: Path, provider: str = "opencode") -> list
             has_v2 = {"session_v2", "session_message", "session_part"} <= tables
             use_v1 = (provider == "kilo" and has_v1) or (provider != "kilo" and not has_v2 and has_v1)
             if not use_v1 and not has_v2:
-                if provider == "opencode":
+                if provider == "opencode" and not tables:
                     return []
                 req = ("session", "message", "part") if provider == "kilo" else ("session_v2", "session_message", "session_part")
                 missing_tbl = next((t for t in req if t not in tables), req[0])

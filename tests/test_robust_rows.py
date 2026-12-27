@@ -179,7 +179,7 @@ class TestOddFiles(RowCase):
         try:
             os.rename(self.projects / "good.jsonl", os.fsencode(self.projects) + b"/od\xffd.jsonl")
             os.makedirs(os.fsencode(self.home) + b"/projects/od\xffd")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:  # macOS, Windows
             self.skipTest(f"this system refuses such names: {exc}")
         repo = Path(os.fsdecode(os.fsencode(self.home) + b"/projects/od\xffd"))
         self.git(repo, "init", "-q")
@@ -564,7 +564,7 @@ class TestLedger(RowCase):
         ledger.parse_ledger_row(out)
 
     def test_exports_from_before_and_after_the_start_was_repaired(self):
-        """Up to 3.1.2 `started_at` was the last request. Both exports of a session are one measurement."""
+        """Up to 3.1.3 `started_at` was the last request. Both exports of a session are one measurement."""
         rows = [{"status": "MEASURED", "bucket_fidelity": "4_bucket", "provider": "claude", "session_id": "s", "model": m,
                  "timestamp": f"2026-12-10T{e}:00:00Z", "first_request_ts": f"2026-12-10T{b}:00:00Z", "epoch_sec": 0.0,
                  "buckets": {"visible_output": n}} for m, b, e, n in (
@@ -598,8 +598,8 @@ class TestOddRepositories(RowCase):
     def test_names_with_a_tab_or_a_quote(self):  # R20
         repo = self.home / "app"
         repo.mkdir()
-        names = ["plain.py", "umlaut-ä.py", " lead.py", "a[1].py", ":(x)y.py"]
-        names += [] if os.name == "nt" else ["ta\tb.py", 'quo"te.py', "back\\slash.py", "new\nline.py", "COMMIT:x.py"]
+        names = ["plain.py", "umlaut-ä.py", " lead.py", "a[1].py"]
+        names += [] if os.name == "nt" else [":(x)y.py", "ta\tb.py", 'quo"te.py', "back\\slash.py", "new\nline.py", "COMMIT:x.py"]
         for n in names:
             (repo / n).write_text("first_line = 1\nsecond_line = 2\n", encoding="utf-8")
         self.git(repo, "init", "-q")
