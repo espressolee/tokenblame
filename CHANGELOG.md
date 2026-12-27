@@ -40,6 +40,7 @@ If you use OpenCode, its numbers can change with this version, also those of pas
 
 - Build warnings have new texts. "Changed log format" now stands only before warnings about fields, tables and record types; adapt a script that searches for it.
 - `tokenblame items` names all agents that it does not cover.
+- The first build takes about a tenth longer (3.8 s instead of 3.4 s for 60 MB of made-up logs); later builds do not.
 
 **Not covered**
 

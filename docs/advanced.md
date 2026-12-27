@@ -205,7 +205,7 @@ A session whose log has not changed is not looked up again; `build --full` does 
 
 ## When a log format changes
 
-If a token field that TokenBlame reads is missing or is not a whole number, the record it belongs to (session, model and day; for Goose and Cline only the request itself) is left out of all totals. A database of Kilo CLI, Copilot CLI or Goose without the expected tables, or any database without expected columns, is left out as a whole; an empty OpenCode database stays silent. The build goes on, and the terminal, the page and `totals.format_warnings` in the IR name the agent, its version if the log has one, the field and the number of records:
+If a token field that TokenBlame reads is missing or is not a whole number, the record it belongs to (session, model and day; for Goose and Cline only the request itself) is left out of all totals. A database of OpenCode, Kilo CLI, Copilot CLI or Goose without the expected tables, or any database without expected columns, is left out as a whole; an OpenCode database without any table stays silent. The build goes on, and the terminal, the page and `totals.format_warnings` in the IR name the agent, its version if the log has one, the field and the number of records:
 
 ```text
 - WARNING changed log format or empty database, claude 9.9.1: field or table output_tokens is missing in 1 records; 1 sessions not measured and left out of all totals (a whole database counts as 1). A newer TokenBlame may read it

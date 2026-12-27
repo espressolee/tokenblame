@@ -35,7 +35,7 @@ TokenBlame finds where AI coding agents burnt tokens, above all in long sessions
 - It works offline and changes neither your logs nor your repositories.
 - It needs Python 3.11 or later and Git, no other package. macOS and Linux are supported; Windows is experimental and runs [in Docker](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#windows-docker).
 - Costs are estimates; a model without a known price has no cost. No Qwen model has a price yet: add your own with `--pricing-file`.
-- A build of 100 made-up sessions (60 MB of logs) takes 3.5 s the first time and 0.1 s when nothing has changed (median of 5; Apple M4 Pro, macOS 27.3, Python 3.12). Repeat it from a checkout: `python bench/build_time.py`.
+- A build of 100 made-up sessions (60 MB of logs) takes 3.8 s the first time and 0.1 s when nothing has changed (median of 5; Apple M4 Pro, macOS 27.3, Python 3.12). Repeat it from a checkout: `python bench/build_time.py`.
 
 ![TokenBlame Overview — Shareable Redacted Edition](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-overview.png)
 
