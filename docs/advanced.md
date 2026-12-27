@@ -120,7 +120,7 @@ Only fields on a fixed list go into the files of `build --shareable`, each with 
 - **With what:** the agents, public model names and kinds of tools.
 - **On what:** the number of repositories and commits, and how many lines of each commit survive. Somebody who already has the repository may recognise a commit by that.
 
-A model name is shown only if it is made of words from public model names, dates and numbers of up to four digits. Any other name, also a new public one, appears as `local-model-` with six characters, and a fine-tuned model as, for example, `fine-tuned-gpt-4o-` with six characters. The page for yourself shows the full name.
+A model name is shown only if it is made of words from public model names, single letters, dates like `20250514` and numbers of up to four digits. Any other name, also a new public one or one with a longer number, appears as `local-model-` with six characters, and a fine-tuned model as, for example, `fine-tuned-gpt-4o-` with six characters. The page for yourself shows the full name.
 
 A ledger of `export-ledger` tells the session times, the time zone, the exact tokens, the agents and public model names, and the text that you gave as `--host-tag`. With `--with-commits` it also holds full commit ids; in a public repository anybody can look them up. The number of repositories is not in it. A ledger that you imported keeps its agent names and host tags when you export it again with `--no-refresh`.
 

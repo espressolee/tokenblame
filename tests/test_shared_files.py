@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -24,7 +27,7 @@ for _p in (str(ROOT), str(ROOT / "tests")):
 import planted_home  # noqa: E402
 from planted_home import T0, World, forms, iso, jsonl, ms, search, table, tb  # noqa: E402
 import tokenblame  # noqa: E402
-from tokenblame import harvesters, joiner, ledger, log_format, quota, redact  # noqa: E402
+from tokenblame import cli, harvesters, joiner, ledger, log_format, quota, redact  # noqa: E402
 
 POSIX = "folder rights and the made-up home are those of macOS and Linux"
 # Fields of the private report that stay on this computer. A new field belongs here or into the lists of redact.py.
@@ -325,6 +328,82 @@ class FoldersAndCopies(unittest.TestCase):
         for more in ((), ("--no-refresh",), ("--since", "2020-01-01")):
             self.assertEqual(self.run_tb("export-ledger", *more)[1], "")
         self.assertEqual([self.run_tb(*argv)[1] for argv in (("summary",), ("bloat",), window)], [""] * 3)
+
+    def test_only_a_time_that_cannot_be_read_counts_as_unreadable(self):
+        for name, when in (("bad", "next tuesday"), ("first", "1970-01-01T12:00:00Z"), ("before", "1961-04-12T06:07:00Z")):
+            jsonl(self.home / f".claude/projects/p/{name}.jsonl", [self.request(name, when)])
+        for folder in ("tb-data", "with#mark", "with?mark"):
+            data = str(self.home / folder)
+            with self.subTest(folder):
+                said = r"WARNING records without a readable time: 1\b.* 12 tokens"
+                self.assertRegex(self.run_tb("build", "--out-dir", data)[0], said)
+                for argv in ("export-ledger", "--no-refresh"), ("export-ledger", "--since", "2020-01-01"), ("bloat", "--no-refresh"):
+                    err = self.run_tb(*argv, "--out-dir", data)[1]
+                    self.assertRegex(err, said)
+                    self.assertEqual(len(err.splitlines()), 1, err)
+                self.assertRegex(self.run_tb("export-ledger", "--out-dir", data)[1],
+                                 r"WARNING 1 of 4 sessions .*\(records: 1\).*1970-01-01 \(12 tokens\)")
+
+    def test_a_check_that_fails_stops_no_command(self):
+        jsonl(self.home / ".claude/projects/p/bad.jsonl", [self.request("bad", "next tuesday")])
+        self.run_tb("build")
+        store, report = (self.home / "tb-data" / n for n in ("observatory.sqlite", "observatory-ir.json"))
+        export, quota_line = ("export-ledger", "--no-refresh"), ("quota", "--reset-anchor", iso(T0 - dt.timedelta(days=1)), "--usd-per-pct", "1")
+        rows = self.run_tb(*export)[0]
+        failed = "WARNING could not check"
+        with contextlib.closing(sqlite3.connect(store)) as conn, conn:
+            conn.execute("UPDATE meta_kv SET value = '{damaged' WHERE key = 'totals_json'")
+        out, err = self.run_tb(*export)
+        self.assertEqual((out, err.count(failed), "without a readable time: 1 left out" in err), (rows, 1, True), err)
+        for damage in ("[]", '{"format_warnings": [7]}', "[" * 100_000):
+            with contextlib.closing(sqlite3.connect(store)) as conn, conn:
+                conn.execute("UPDATE meta_kv SET value = ? WHERE key = 'totals_json'", (damage,))
+            out, err = self.run_tb(*export)
+            self.assertEqual((out, err.count(failed + " for changed log formats\n"), err.count(failed)), (rows, 1, 1), damage[:30])
+        side = Path(f"{store}-shm")
+        os.utime(report, (store.stat().st_mtime + 60,) * 2)  # so the rows come from the report
+        side.unlink(missing_ok=True)
+        side.symlink_to(self.home / "elsewhere")
+        for name in ("a linked side file", "no store"):
+            for argv in (export, ("bloat", "--no-refresh"), (*quota_line, "--no-refresh")):
+                with self.subTest(name, argv=argv[0]):
+                    out, err = self.run_tb(*argv)
+                    self.assertEqual((err.count(failed), len(err.splitlines())), (1, 1), err)
+                    self.assertTrue(out == rows if argv is export else out)
+            side.unlink(missing_ok=True)
+            store.unlink(missing_ok=True)
+        self.assertFalse((self.home / "elsewhere").exists())
+
+    def test_the_look_at_old_files_reads_in_pieces_and_stops_nothing(self):
+        data = planted_home.mkdir(self.home / "tb-data")
+        page, ir = data / "shareable-observatory.html", data / "shareable-ir.json"
+        page.write_text("<head><title>TokenBlame v3.1.2 </title>" + "x" * 9_000_000, encoding="utf-8")
+        ir.write_text(" " * ((1 << 20) - 5) + '"epoch_sec": 1' + " " * 9_000_000, encoding="utf-8")  # across two pieces
+        real, most = Path.open, []
+
+        def opened(path, *args, **kwargs):
+            f = real(path, *args, **kwargs)
+            read = f.read
+            stand_in = mock.MagicMock(wraps=f)
+            stand_in.__enter__.return_value, stand_in.__exit__.side_effect = stand_in, lambda *_: f.close()
+            stand_in.read.side_effect = lambda n=-1: (most.append(n), read(n))[1]
+            return stand_in
+
+        with mock.patch.object(Path, "read_text", side_effect=MemoryError), mock.patch.object(Path, "open", opened):
+            self.assertEqual(cli._old_shared_files(data), [str(page), str(ir)])
+        self.assertTrue(most and all(0 < n <= 1 << 20 for n in most), most)
+        err = io.StringIO()
+        with mock.patch.object(cli, "_old_shared_files", side_effect=MemoryError), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.open_command(data, data, data, dry_run=True, shareable=True)
+        self.assertEqual(err.getvalue().count("WARNING could not check"), 1)
+
+    def test_an_old_file_without_a_dated_row_is_named_by_the_page_beside_it(self):
+        self.run_tb("build", "--shareable")
+        page, data = (self.home / "tb-data" / n for n in ("shareable-observatory.html", "shareable-ir.json"))
+        data.write_text('{"models": [{"model": "gpt-5.5-acme"}]}', encoding="utf-8")
+        page.write_text("<title>TokenBlame v3.1.2 ", encoding="utf-8")
+        self.assertEqual(json.loads(self.run_tb("build", "--json")[0])["old_shared_files"], [str(page), str(data)])
 
     def test_no_number_from_an_optional_file_reaches_a_file_for_others(self):
         n = [7310045500 + i for i in range(9)]

@@ -228,12 +228,14 @@ def export_ledger_records(
 
     The name of a model that is not public becomes an alias made with `salt` (see `export_salt`).
     `with_commits` adds the hashes of the commits that the joiner linked, with the kind of evidence.
-    `undated` gets the number and the tokens of the records without a readable time: `since` leaves them out."""
+    `undated` gets the number and the tokens of the records without a readable time, as a build counts them: those without
+    a day. For `since` their time is 1970-01-01."""
     clean_tag = sanitize_host_tag(host_tag)
     since_ep = parse_since_epoch(since, as_of=as_of)
 
     # One row per (provider, session_id) with the sums; `parts` keeps the records it was summed from.
     grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    without: set[tuple[str, str]] = set()  # sessions with a record without a time
     for raw in rows or ():
         d = _row_to_fields(raw)
         if d is None:
@@ -244,7 +246,8 @@ def export_ledger_records(
         session_id = _sanitize_session_id(d.get("session_id"))
         started_at, ended_at, ended_ep = _extract_timestamps(d)
         left_out = since_ep is not None and ended_ep < since_ep
-        if left_out and ended_at != _FIRST_TIME.isoformat():
+        no_time = not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", str(d.get("day")))
+        if left_out and not no_time:
             continue
 
         bk = d.get("buckets") if isinstance(d.get("buckets"), dict) else d
@@ -253,9 +256,12 @@ def export_ledger_records(
         c_rd = int(bk.get("cached_read") if bk.get("cached_read") is not None else (bk.get("cache_read") or 0))
         v_out = int(bk.get("visible_output") or 0)
         r_out = int(bk.get("reasoning_output") or 0)
-        if undated is not None and ended_at == _FIRST_TIME.isoformat():
+        if undated is not None and no_time:
             what = "left out" if left_out else "kept"
             undated.update({what: 1, f"tokens {what}": u_in + c_wr + c_rd + v_out + r_out})
+            if not left_out:
+                without.add((provider, session_id))
+                undated["sessions"] = len(without)
         if left_out:
             continue
         turns = int(d.get("turn_count") if d.get("turn_count") is not None else (d.get("request_count") or 0))
