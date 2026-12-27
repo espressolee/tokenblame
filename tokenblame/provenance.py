@@ -439,7 +439,7 @@ def record_hook_invocation(
             prefix = b"" if (not existing or existing.endswith(b"\n")) else b"\n"
             payload = prefix + "".join(
                 json.dumps(r, ensure_ascii=False) + "\n" for r in records
-            ).encode("utf-8")
+            ).encode("utf-8", "backslashreplace")  # a folder name that is not UTF-8: `\udcff` is what JSON writes too
             _write_all(fd, payload)
             written = records
     except OSError:

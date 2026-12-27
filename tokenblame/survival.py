@@ -88,6 +88,7 @@ def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> O
             [
                 "git",
                 "--no-optional-locks",
+                "--literal-pathspecs",
                 "-C",
                 repo_root,
                 "ls-tree",
@@ -98,7 +99,6 @@ def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> O
                 *rel_paths,
             ],
             capture_output=True,
-            text=True,
             timeout=3,
             check=False,
         )
@@ -108,7 +108,7 @@ def _ls_tree_blobs(repo_root: str, snapshot_oid: str, rel_paths: list[str]) -> O
         return None
 
     sizes: dict[str, int] = {}
-    for rec in proc.stdout.split("\x00"):
+    for rec in os.fsdecode(proc.stdout).split("\x00"):
         if not rec or "\t" not in rec:
             continue
         meta, path = rec.split("\t", 1)
@@ -192,6 +192,7 @@ def _extract_commit_added_lines(repo_root: str, oid: str, rel_p: str) -> list[st
             [
                 "git",
                 "--no-optional-locks",
+                "--literal-pathspecs",
                 "-C",
                 repo_root,
                 "show",
@@ -389,20 +390,16 @@ def measure_30d_line_survival(
             [
                 "git",
                 "--no-optional-locks",
-                # print non-ASCII paths verbatim: under git's default (quotepath=true) a unicode path
-                # comes back octal-escaped in quotes and its lines silently leave the denominator
-                "-c",
-                "core.quotepath=false",
                 "-C",
                 repo_root,
                 "show",
                 "--numstat",
+                "-z",  # a name as it is: without this, one with a tab, a quote or an umlaut comes back in another form
                 "--no-renames",
                 "--format=COMMIT:%H",
                 *sampled_oids,
             ],
             capture_output=True,
-            text=True,
             timeout=4,
             check=False,
         )
@@ -421,7 +418,8 @@ def measure_30d_line_survival(
     file_oid_added: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     ext_excluded: set[str] = set()
     cur_oid = ""
-    for line in ns.stdout.splitlines():
+    for line in os.fsdecode(ns.stdout).split("\0"):
+        line = line.lstrip("\n")
         if line.startswith("COMMIT:"):
             cur_oid = line.split(":", 1)[1].strip()
             continue
@@ -436,7 +434,7 @@ def measure_30d_line_survival(
             continue
         if added_n <= 0:
             continue
-        rel_path = parts[2].strip()
+        rel_path = parts[2]
         if not rel_path:
             continue
         if Path(rel_path).suffix.lower() in _SKIP_SURVIVAL_EXTS:

@@ -1,4 +1,4 @@
-"""A made-up home with logs of all five agents, in which every text field holds a word of its own, and a search for those
+"""A made-up home with logs of all ten agents, in which every text field holds a word of its own, and a search for those
 words in plain and encoded forms. The words are planted by `World`; test_shared_files.py looks for them in the files that
 are meant for others. Nothing outside the folder given to `World` is read or written."""
 from __future__ import annotations
@@ -10,6 +10,7 @@ import html
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -45,6 +46,11 @@ def env_for(home: Path, **more: str) -> dict[str, str]:
         "XDG_CACHE_HOME": str(home / ".cache"), "XDG_STATE_HOME": str(home / ".local/state"),
         "GIT_CONFIG_GLOBAL": str(home / "gitconfig-none"), "GIT_CONFIG_NOSYSTEM": "1",
         "CLAUDE_CONFIG_DIR": str(home / ".claude"), "CODEX_HOME": str(home / ".codex"),
+        "COPILOT_HOME": str(home / ".copilot"), "KILO_DB": str(home / ".local/share/kilo/kilo.db"),
+        "QWEN_HOME": str(home / ".qwen"), "QWEN_RUNTIME_DIR": str(home / ".qwen"),
+        "GOOSE_PATH_ROOT": str(home / "goose-root"), "CLINE_DIR": str(home / ".cline"),
+        "CLINE_DATA_DIR": str(home / ".cline/data"), "CLINE_SESSION_DATA_DIR": str(home / ".cline/data/sessions"),
+        "CLINE_DB_DATA_DIR": str(home / ".cline/data/db"), "APPDATA": str(home / "AppData"),
         "TOKENBLAME_DIR": str(home / "tb-data"), "TOKENBLAME_TZ": TZ, "TOKENBLAME_OPEN_COMMAND": "/usr/bin/true",
     }
     e.update(more)
@@ -213,8 +219,9 @@ class World:
              "tokens_used": 777, "created_at": int(T0.timestamp()), "cwd": self.where(g, "A"), "git_sha": P(g, "thread commit text"),
              "git_branch": P(g, "thread branch"), "git_origin_url": P(g, "thread origin"), "source": "cli", "title": P(g, "thread title")}])
 
-    def opencode(self) -> None:
-        P, g = self.P, "opencode"
+    def family(self, agent: str) -> None:
+        """OpenCode (newer tables) and Kilo CLI (older tables)."""
+        P, g, v2 = self.P, agent, agent == "opencode"
         sess, msgs, parts = [], [], []
         for kind in "AB":
             sid = P(g, f"session id {kind}")
@@ -242,8 +249,9 @@ class World:
                          "data": json.dumps({"role": "user", "text": P(g, "prompt")})})
             msgs.append({"id": f"odd_{kind}", "session_id": sid, "type": P(g, "unknown record type"), "seq": 98, "time_created": ms(T0),
                          "data": json.dumps({"role": P(g, "unknown record type"), "tokens": {"input": 4}})})
-        db = self.home / ".local/share/opencode/opencode.db"
-        for name, rows in zip(("session_v2", "session_message", "session_part"), (sess, msgs, parts)):
+        db = self.home / (".local/share/opencode/opencode.db" if v2 else ".local/share/kilo/kilo.db")
+        names = ("session_v2", "session_message", "session_part") if v2 else ("session", "message", "part")
+        for name, rows in zip(names, (sess, msgs, parts)):
             table(db, name, rows)
         table(db, "project", [{"id": "p1", "worktree": self.where(g, "A"), "name": P(g, "project name")}])
 
@@ -279,8 +287,103 @@ class World:
                           "agent_name": P(g, "agent name"), "title": P(g, "session title")})
         table(self.home / ".gemini/antigravity/conversation_summaries.db", "conversation_summaries", convs)
 
+    def copilot(self) -> None:
+        P, g = self.P, "copilot"
+        db_rows, db_sess = [], []
+        for kind in "AB":
+            sid = P(g, f"session id {kind}")
+            rows = [{"type": "session.start", "timestamp": iso(T0), "data": {
+                "sessionId": sid, "copilotVersion": "1.0." + P(g, "version"), "selectedModel": self.model(g, kind),
+                "producer": P(g, "producer"), "context": {"cwd": self.where(g, kind), "gitRoot": self.where(g, kind), "branch": P(g, "branch"),
+                                                          "headCommit": self.sha_a if kind == "A" else P(g, "commit hash text"),
+                                                          "repository": P(g, "repository name"), "hostname": P(g, "host name")}}},
+                {"type": "user.message", "timestamp": iso(T0), "data": {"content": P(g, "prompt")}},
+                {"type": P(g, "unknown record type"), "timestamp": iso(T0), "data": {"new_tokens": 3, "t": P(g, "unknown extra field")}}]
+            for i in range(7):
+                t = T0 + dt.timedelta(minutes=i)
+                rows += [{"type": "assistant.message", "timestamp": iso(t), "data": {"content": P(g, "answer")}},
+                         {"type": "tool.execution_start", "timestamp": iso(t), "data": {"toolName": P(g, "tool name"), "arguments": P(g, "tool argument")}},
+                         {"type": "session.error", "timestamp": iso(t), "data": {"message": P(g, "error text")}},
+                         {"type": "session.usage_record", "timestamp": iso(t), "data": {"usage": {
+                             "model": self.model(g, kind), "inputTokens": 50000 + i, "outputTokens": 5000 if kind == "B" else 25,
+                             "cacheReadTokens": 20000, "cacheWriteTokens": 0, "reasoningTokens": 0}}}]
+            jsonl(self.home / ".copilot/session-state" / P(g, f"session folder {kind}") / "events.jsonl", rows)
+        dsid = P(g, "session id (database only)")
+        db_sess.append({"id": dsid, "cwd": self.where(g, "A"), "branch": P(g, "database branch"), "summary": P(g, "session title"),
+                        "repository": P(g, "repository name")})
+        db_rows.append({"session_id": dsid, "model": P(g, "database model, path", "acme/{}"), "copilot_usage_model": P(g, "second database model"),
+                        "input_tokens": 500, "output_tokens": 50, "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+                        "created_at": iso(T0)})
+        table(self.home / ".copilot/session-store.db", "sessions", db_sess)
+        table(self.home / ".copilot/session-store.db", "assistant_usage_events", db_rows)
+
+    def qwen(self) -> None:
+        P, g = self.P, "qwen"
+        q = self.home / ".qwen"
+        jsonl(q / "usage" / f"token-usage-{T0:%Y-%m}.jsonl", [{
+            "id": f"r{i}", "sessionId": P(g, "session id A"), "timestamp": iso(T0 + dt.timedelta(minutes=i)), "model": self.model(g, "A"),
+            "authType": P(g, "auth type"), "inputTokens": 900, "outputTokens": 40, "cachedTokens": 100, "thoughtsTokens": 0, "totalTokens": 940,
+            "zq": P(g, "unknown extra field")} for i in range(4)])
+        proj = q / "projects" / P(g, "project folder")
+        jsonl(proj / "chats" / (P(g, "session file B") + ".jsonl"), [
+            {"uuid": f"q{i}", "sessionId": P(g, "session id B"), "timestamp": iso(T0 + dt.timedelta(minutes=i)), "type": "assistant",
+             "cwd": self.where(g, "B"), "gitBranch": P(g, "branch"), "version": P(g, "version"), "model": self.model(g, "B"),
+             "message": {"role": "model", "parts": [{"text": P(g, "answer")}, {"functionCall": {"name": P(g, "tool name"), "args": {"a": P(g, "tool argument")}}}]},
+             "usageMetadata": {"promptTokenCount": 9000, "candidatesTokenCount": 7000, "cachedContentTokenCount": 10, "totalTokenCount": 16000}}
+            for i in range(5)] + [{"uuid": "qx", "sessionId": P(g, "session id B"), "timestamp": iso(T0), "type": P(g, "unknown record type"), "big_tokens": 3}])
+        jsonl(proj / "chats" / "a.jsonl", [{"uuid": "qa", "sessionId": P(g, "session id A"), "timestamp": iso(T0), "type": "user",
+                                             "cwd": self.where(g, "A"), "gitBranch": P(g, "branch"), "message": {"parts": [{"text": P(g, "prompt")}]}}])
+        jsonl(proj / "subagents" / P(g, "sub-agent folder") / ("agent-" + P(g, "sub-agent file") + ".jsonl"), [
+            {"uuid": "qs", "sessionId": P(g, "session id B"), "agentId": P(g, "sub-agent id"), "timestamp": iso(T0), "type": "assistant",
+             "model": P(g, "sub-agent model", "https://{}.corp.example/v1"), "usageMetadata": {"promptTokenCount": 90, "candidatesTokenCount": 7}}])
+
+    def goose(self) -> None:
+        P, g, db = self.P, "goose", self.home / "goose-root/data/sessions/sessions.db"
+        sess, led = [], []
+        for kind in "AB":
+            sid = P(g, f"session id {kind}")
+            sess.append({"id": sid, "name": P(g, "session title"), "description": P(g, "session description"), "working_dir": self.where(g, kind),
+                         "session_type": P(g, "session type"), "parent_session_id": P(g, "parent session id") if kind == "A" else None,
+                         "created_at": T0.strftime("%Y-%m-%d %H:%M:%S"), "provider_name": P(g, "provider name"),
+                         "model_config_json": json.dumps({"model_name": P(g, "configured model"), "host": P(g, "provider host")}),
+                         "recipe_json": P(g, "recipe"), "accumulated_input_tokens": None})
+            led += [{"session_id": sid, "created_timestamp": int(T0.timestamp()) + 60 * i, "model": self.model(g, kind), "provider": P(g, "provider name"),
+                     "cost_source": P(g, "cost source"), "total_tokens": 10, "input_tokens": 9000, "output_tokens": 6000 if kind == "B" else 20,
+                     "cache_read_tokens": 8000, "cache_write_tokens": 0} for i in range(6)]
+        table(db, "sessions", sess)
+        table(db, "usage_ledger", led)
+        table(db, "schema_version", [{"version": 15, "applied_at": "2026-01-01 00:00:00"}])
+        table(db, "messages", [{"session_id": sess[0]["id"], "created_timestamp": int(T0.timestamp()), "role": "user", "content_json": P(g, "prompt")}])
+
+    def cline(self) -> None:
+        P, g, data = self.P, "cline", self.home / ".cline/data"
+        for kind in "AB":
+            sid = P(g, f"session id {kind}")
+            d = mkdir(data / "sessions" / sid)
+            (d / f"{sid}.json").write_text(json.dumps({
+                "session_id": sid, "started_at": iso(T0), "cwd": self.where(g, kind), "workspace_root": self.where(g, kind), "provider": P(g, "provider name"),
+                "model": self.model(g, kind), "parent_session_id": P(g, "parent session id") if kind == "A" else None, "metadata": {"title": P(g, "session title")},
+                "hostname": P(g, "host name")}), encoding="utf-8")
+            (d / f"{sid}.messages.json").write_text(json.dumps({"origin": {"mode": P(g, "origin mode")}, "zq": P(g, "unknown extra field"), "messages": [
+                {"id": f"{kind}{i}", "role": "assistant", "ts": ms(T0 + dt.timedelta(minutes=i)), "content": [{"type": "text", "text": P(g, "answer")}],
+                 "metrics": {"inputTokens": 9000, "cacheReadTokens": 5000, "cacheWriteTokens": 0, "outputTokens": 6000 if kind == "B" else 20},
+                 "modelInfo": {"id": self.model(g, kind), "provider": P(g, "provider name")}} for i in range(6)]}), encoding="utf-8")
+        task = data / "tasks" / P(g, "older store: task folder")
+        mkdir(task)
+
+        def say(kind: str, i: int, provider: str) -> dict:
+            return {"ts": ms(T0) + i, "type": "say", "say": kind, "modelInfo": {"providerId": provider, "modelId": P(g, "older store: model name", "ollama/{}:q8")},
+                    "text": json.dumps({"request": P(g, "older store: prompt"), "tokensIn": 500, "tokensOut": 20, "cacheReads": 0, "cacheWrites": 0})}
+        (task / "ui_messages.json").write_text(json.dumps([
+            say("api_req_started", 1, "anthropic"), say("api_req_started", 2, P(g, "older store: provider name")),
+            say(P(g, "unknown record type"), 3, "anthropic")]), encoding="utf-8")
+        mkdir(data / "state")
+        (data / "state/taskHistory.json").write_text(json.dumps([{"id": task.name, "task": P(g, "older store: task text"),
+                                                                  "cwdOnTaskInitialization": self.where(g, "A")}]), encoding="utf-8")
+
     def all_agents(self) -> "World":
-        self.claude(), self.codex(), self.opencode(), self.gemini(), self.antigravity()
+        self.claude(), self.codex(), self.family("opencode"), self.family("kilo"), self.gemini(), self.antigravity()
+        self.copilot(), self.qwen(), self.goose(), self.cline()
         return self
 
     def settings(self) -> tuple[list[str], dict[str, str]]:

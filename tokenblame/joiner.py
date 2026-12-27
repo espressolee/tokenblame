@@ -356,8 +356,9 @@ def _resolve_below_prefix(
                 break
             git_entry = anc / ".git"
             if yes(git_entry.is_dir):
-                root = known(anc_str) or anc_str
-                lane, rname = repo_map.get(root, ("Projects", anc.name))
+                # A link to a repository is that repository.
+                root = known(anc_str) or known(os.path.realpath(anc_str)) or os.path.realpath(anc_str)
+                lane, rname = repo_map.get(root, ("Projects", os.path.basename(root)))
                 return (root, lane, rname)
             if yes(git_entry.is_file):
                 main_root = _resolve_main_from_git_file(git_entry)
@@ -2722,7 +2723,7 @@ def build_observatory_ir(
                     json.dumps([[c["oid"], c.get("epoch_sec"), c.get("subject")]
                                 for c in commits_grouped_by_repo[rroot]]),
                     json.dumps(matured_counts(all_ai_repo, eff_as_of_ep)))
-                surv_cache_key = f"{ref_key}|in:{oids_digest}|diff:{DIFF_ALGORITHM}"
+                surv_cache_key = f"{ref_key}|in:{oids_digest}|diff:{DIFF_ALGORITHM}|names:z"
                 cached_surv = scache.get_repo_survival(rroot, surv_cache_key) if scache else None
                 # historical_v5 adds per_oid on cohorts (v4: PENDING_UNMERGED; v3: coverage counters)
                 if cached_surv is None or cached_surv.get("cohort_schema") != "historical_v5":
@@ -3315,6 +3316,7 @@ def build_observatory_ir(
     bloat_summary = analyze_bloat(feed_session_rows, top=10, min_turns=2)
     format_warnings = log_format.format_warnings(sessions)
     background = log_format.background_requests(sessions)
+    unrecorded = log_format.unrecorded_buckets(sessions)
     silent = len(given_up - enumeration_failed)
     if silent:
         author_filter["status"] = "PARTIAL"
@@ -3358,6 +3360,7 @@ def build_observatory_ir(
             "transcript_attribution_diagnostics": tad,
             **({"format_warnings": format_warnings} if format_warnings else {}),
             **({"claude_background": background} if background else {}),
+            **({"unrecorded_buckets": unrecorded} if unrecorded else {}),
         },
         "models": model_rows,
         "surviving_efficiency": surviving_efficiency,

@@ -17,6 +17,7 @@ import re
 from typing import Any, Iterable, Optional
 
 from tokenblame.fsutil import open_private_file, write_private_text
+from tokenblame import log_format
 from tokenblame.quota import parse_iso_dt
 from tokenblame.redact import is_public_model_id, looks_sensitive_identifier, public_model_name
 from tokenblame.schema import SessionRecord, TokenBuckets, resolve_local_tz
@@ -188,7 +189,7 @@ def _time(text: str) -> dt.datetime:
 def _is_time(text: str) -> bool:
     """A time from 1970 on: a log can hold any text in its place, and an import refuses an earlier one."""
     try:
-        return _time(text).timestamp() >= 0
+        return 0 <= _time(text).timestamp() < log_format._LAST_TIME
     except (ValueError, OverflowError, OSError):
         return False
 
@@ -210,7 +211,8 @@ def _extract_timestamps(d: dict[str, Any]) -> tuple[str, str, float]:
     ended_str = first_usable(ended_raw, ts_raw) or (_iso_from_epoch(ep) if ep > 0 else _FIRST_TIME.isoformat())
     if ep <= 0:
         ep = _time(ended_str).timestamp()
-    started_str = first_usable(started_raw) or ended_str
+    # A record of this computer has no `started_at`, but the time of its first request.
+    started_str = first_usable(started_raw, d.get("first_request_ts")) or ended_str
     return (started_str if _time(started_str) <= _time(ended_str) else ended_str), ended_str, ep
 
 
@@ -654,10 +656,18 @@ def imported_row_to_session_records(row: dict[str, Any]) -> list[SessionRecord]:
     return [imported_row_to_session_record({**p, "host_tag": row.get("host_tag")}) for p in row.get(PARTS_KEY) or (row,)]
 
 
+# Up to version 3.1.3 the start in an export was the last request of a record, now it is the first one.
+_NO_MEASUREMENT = ("host_tag", "_ended_epoch", "started_at")
+
+
+def _starts_and_host(row: dict[str, Any]) -> tuple[list[dt.datetime], str]:
+    return [_time(r["started_at"]) for r in (row, *(row.get(PARTS_KEY) or ()))], row.get("host_tag") or ""
+
+
 def _measurement(row: dict[str, Any]) -> dict[str, Any]:
-    """Everything a row asserts about the session except which host label carried it. The name of a model that is not
-    public counts as one word: up to version 3.1.2 it was written out, and its alias differs by computer."""
-    out = {k: v for k, v in row.items() if k not in ("host_tag", "_ended_epoch")}
+    """Everything a row asserts about the session except its start and which host label carried it. The name of a model
+    that is not public counts as one word: up to version 3.1.2 it was written out, and its alias differs by computer."""
+    out = {k: v for k, v in row.items() if k not in _NO_MEASUREMENT}
     if not is_public_model_id(out["model"]) or out["model"].startswith("local-model-"):
         out["model"] = "local-model"
     if PARTS_KEY in out:
@@ -673,8 +683,9 @@ def _detail(row: dict[str, Any]) -> tuple[str, int]:
 def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
     """Keep the larger/newer row per (provider, session_id); refuse equal-score rows that disagree.
 
-    Equal-score rows with identical measurements (the same session carried under different host
-    labels) resolve to the smallest host label, so the result never depends on file order.
+    Equal-score rows with identical measurements (the same session carried under different host labels, or exported
+    before and after version 3.1.3) resolve to the earliest start and then the smallest host label, so the result
+    never depends on file order.
     """
     best: dict[tuple[str, str], dict[str, Any]] = {}
     dups = 0
@@ -691,14 +702,13 @@ def _dedup_imported_rows(rows: list[dict[str, Any]]) -> tuple[dict[tuple[str, st
         elif s_new == s_prev:
             if _measurement(r) != _measurement(prev):
                 diff = sorted(k for k in set(r) | set(prev)
-                              if k not in ("host_tag", "_ended_epoch") and r.get(k) != prev.get(k))
+                              if k not in _NO_MEASUREMENT and r.get(k) != prev.get(k))
                 raise ValueError(
                     f"imported ledgers conflict for {key[0]} session {prev['session_id']!r}: two rows with the same "
                     f"token totals and end time disagree on {', '.join(diff)} "
                     f"(host_tag {prev.get('host_tag')!r} vs {r.get('host_tag')!r}); remove one of the rows"
                 )
-            if (r.get("host_tag") or "") < (prev.get("host_tag") or ""):
-                best[key] = r
+            best[key] = min(prev, r, key=_starts_and_host)
     return best, dups
 
 

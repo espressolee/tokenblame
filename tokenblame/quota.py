@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
 import math
 import os
@@ -14,7 +15,8 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Optional
 
-from tokenblame.fsutil import open_private_file
+from tokenblame import log_format
+from tokenblame.fsutil import open_log, open_private_file
 from tokenblame.schema import resolve_local_tz
 
 _WEEKDAYS = {
@@ -396,8 +398,10 @@ def _rate_window(w: Any) -> Optional[dict[str, Any]]:
     used, mins, resets = w.get("used_percent"), w.get("window_minutes"), w.get("resets_at")
     if not isinstance(used, (int, float)) or not isinstance(mins, (int, float)) or not isinstance(resets, (int, float)):
         return None
-    if isinstance(mins, bool) or isinstance(resets, bool) or not math.isfinite(mins) or mins != int(mins) or mins <= 0:
+    if isinstance(mins, bool) or isinstance(resets, bool) or not abs(mins) < _FAR or mins != int(mins) or mins <= 0:
         return None  # a fractional / non-positive length is not a provider window (checked before int())
+    if not abs(used) < _FAR or not mins * 60 <= resets < _FAR:
+        return None
     iso = lambda ep: dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     start = int(resets) - int(mins) * 60
     return {"used_percent": float(used), "window_minutes": int(mins), "resets_at": int(resets),
@@ -405,6 +409,7 @@ def _rate_window(w: Any) -> Optional[dict[str, Any]]:
 
 
 CODEX_WEEK_MIN = 10_080
+_FAR = 32_503_680_000  # the year 3000, in seconds since 1970
 
 
 def codex_window(snap: Optional[dict[str, Any]], minutes: int = CODEX_WEEK_MIN,
@@ -450,12 +455,12 @@ def latest_codex_rate_limits(codex_root: Optional[Path] = None, max_files: int =
             if scanned_before > max_files and (best is None or at_or_before is None):
                 break
         try:
-            with p.open("r", encoding="utf-8", errors="replace") as f:
+            with io.TextIOWrapper(open_log(p), encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     if '"rate_limits"' not in line:
                         continue
                     try:
-                        d = json.loads(line)
+                        d = log_format.loads(line)
                     except ValueError:
                         continue
                     pl = d.get("payload") if isinstance(d, dict) else None
@@ -464,7 +469,7 @@ def latest_codex_rate_limits(codex_root: Optional[Path] = None, max_files: int =
                         continue
                     try:
                         ts = parse_iso_dt(str(d.get("timestamp"))).timestamp()
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         continue
                     prim, sec = _rate_window(rl.get("primary")), _rate_window(rl.get("secondary"))
                     if prim is None and sec is None:
@@ -510,12 +515,12 @@ def latest_claude_weekly_limit(claude_root: Optional[Path] = None, max_age_days:
         return None
     for p in files:
         try:
-            with p.open("r", encoding="utf-8", errors="replace") as f:
+            with io.TextIOWrapper(open_log(p), encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     if '"rateLimitType"' not in line:
                         continue
                     try:
-                        d = json.loads(line)
+                        d = log_format.loads(line)
                     except ValueError:
                         continue
                     if not isinstance(d, dict):
@@ -525,11 +530,11 @@ def latest_claude_weekly_limit(claude_root: Optional[Path] = None, max_age_days:
                     if not isinstance(info, dict) or info.get("rateLimitType") != "seven_day":
                         continue
                     resets = info.get("resetsAt")
-                    if isinstance(resets, bool) or not isinstance(resets, (int, float)):
+                    if isinstance(resets, bool) or not isinstance(resets, (int, float)) or not 0 <= resets < _FAR:
                         continue
                     try:
                         ts = parse_iso_dt(str(d.get("timestamp")), default_tz=dt.timezone.utc).timestamp()
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         continue
                     e = by_reset.setdefault(int(resets), {"first_rej": None, "last": None})
                     if info.get("status") == "rejected" and (e["first_rej"] is None or ts < e["first_rej"][0]):

@@ -543,7 +543,7 @@ class CommitEvidence:
 class SessionRecord:
     """Normalized single-model segment of an agent session."""
     session_id: str
-    provider: str           # claude | codex | opencode | gemini_cli | antigravity
+    provider: str           # claude | codex | opencode | gemini_cli | antigravity | copilot | kilo | qwen | goose | cline
     model: str
     status: str             # MEASURED | UNEXPOSED_LOCALLY
     bucket_fidelity: str    # 4_bucket | total_only | unexposed
@@ -615,6 +615,8 @@ class SessionRecord:
     format_issues: dict[str, int] = field(default_factory=dict)
     # Claude Code's own sum minus this log's requests (see log_format.background_requests). Never in to_dict().
     own_sum: dict[str, Any] = field(default_factory=dict)
+    # Claude: a short hash of each counted request, to find one that stands in two session files. Harvest cache only.
+    request_ids: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.model == ASTRA63:
@@ -708,4 +710,8 @@ class SessionRecord:
         if self.imported_started_at:
             # Imported rows keep the source host's start through the IR and the SQLite session_json.
             d["started_at"] = self.imported_started_at
+        unrecorded = {"qwen": "cache_write", "goose": "reasoning_output", "cline": "reasoning_output"}.get(self.provider)
+        if unrecorded:
+            d["buckets"][f"{unrecorded}_unrecorded"] = True
+            d["unrecorded_buckets"] = [unrecorded]
         return d

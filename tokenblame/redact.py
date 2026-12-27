@@ -21,7 +21,8 @@ SAFE_TOOL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
 _MCP_PUBLIC_NAME = "mcp"
 _CUSTOM_PUBLIC_NAME = "custom"
-_PUBLIC_PROVIDERS = frozenset({"claude", "codex", "opencode", "gemini_cli", "antigravity"})
+_PUBLIC_PROVIDERS = frozenset({"claude", "codex", "opencode", "gemini_cli", "antigravity", "copilot", "kilo", "qwen",
+                               "goose", "cline"})
 _PUBLIC_PLANS = frozenset({
     "claude max", "claude pro", "claude team",
     "chatgpt pro", "chatgpt plus", "chatgpt team",
@@ -239,7 +240,7 @@ _BOXES = frozenset("""
     PROTECTIVE_VERDICT quota rate_origin REPO_EXPLORATION repo_leaderboard repo_type_counts repos_by_source
     RESULT_FILE_OUTCOME retry_loop sampled_30d_coverage session_list SHA_META_OUTCOME short_sessions software static_docs
     surviving_efficiency t30d t60d t90d thresholds top top_sessions totals transcript_attribution_diagnostics turns_1_2
-    verdicts VERIFIED_OUTCOME window_buckets WINDOW_OUTCOME worker""".split())
+    unrecorded_buckets verdicts VERIFIED_OUTCOME window_buckets WINDOW_OUTCOME worker""".split())
 _MAPS = {"by_model": "model", "codex_sqlite_only_by_model": "model", "by_month": "day"}  # the type of their keys
 _FIELDS = {name: kind for kind, names in {
     "number": """
@@ -248,14 +249,14 @@ _FIELDS = {name: kind for kind, names in {
         antigravity_copies_tokenless_superseded antigravity_copy_conflicts api_equiv_cost_usd attributed_repo_sessions
         baseline_dropped_by_author BASELINE_FAIL BLOCK bot_patterns bot_state break_even_cache_read_tokens
         break_even_turn burn_24h_api_equiv_usd burn_24h_sessions burn_rate_24h_usd_per_hour burst_min_turns cache_hits
-        cache_misses cache_read cache_write cache_write_1h cache_write_5m cache_write_unsplit
+        cache_misses cache_read cache_write cache_write_1h cache_write_5m cache_write_unrecorded cache_write_unsplit
         cached_read cached_read_per_distinct_outcome cached_read_per_verified_session cached_read_total
-        calibration_window_sessions calibration_window_usd cap changed_paths codex_fork_replay_lines
+        calibration_window_sessions calibration_window_usd cap changed_paths cline_sessions codex_fork_replay_lines
         codex_plain_oid_no_exit codex_running_no_exit codex_sqlite_cumulative_tokens_unbucketed codex_sqlite_only
         codex_sqlite_only_threads codex_zst_errors codex_zst_files codex_zst_parsed codex_zst_shadowed_by_jsonl
         codex_zst_skipped codex_zst_skipped_no_backend commit_stdout commit_survival_pct commits configured
         confirmed_commits confirmed_cost_usd confirmed_sessions consecutive_failures_min contest contest_only
-        context_bloat_tax_usd control_plane_sessions cost_usd count credited cutover_epoch
+        context_bloat_tax_usd control_plane_sessions copilot_sessions cost_usd count credited cutover_epoch
         d3_blocked_hours d3_corrections d3_manual_cmds d3_manual_command_requests d3_owner_corrections_after_delivery
         d3_reexplain d3_reexplain_requests days deduplicated_rows discovered_repos_count
         distinct_target_repos distinct_verified_outcomes eligible_commits eligible_paths enabled
@@ -265,9 +266,9 @@ _FIELDS = {name: kind for kind, names in {
         evidence_total EXACT exact_commits EXACT_HOOK_OID exact_matches_records exact_sessions exact_single_owner
         exact_tokens EXACT_TRANSCRIPT_OID excess_cache_read_tokens explore_sessions extension fallback_commits
         fallback_used files_imported first_test_turn flagged_sessions fresh_in fresh_input full_oid generated_output
-        git_config_auto git_operation GIT_SHA_META handoffs high_burn_cost_usd high_burn_sessions
+        git_config_auto git_operation GIT_SHA_META goose_sessions handoffs high_burn_cost_usd high_burn_sessions
         hint_agrees_exact hint_no_oid hint_oid_not_discovered hint_only hints_partition hit_rate hook_rows_total
-        horizon_days hours_to_reset immature_commits immature_sessions input is_sidechain
+        horizon_days hours_to_reset immature_commits immature_sessions input is_sidechain kilo_sessions
         LEGACY_HOOK_EXACT legacy_hook_exact legacy_rows_not_evaluated legacy_vs_transcript_conflict
         line_survival_30d_pct lines_added lines_surviving_30d linked_commits_count live live_24h_flagged loaded
         malformed matured_commits measured_4bucket_sessions measured_commits measured_paths measured_sessions
@@ -278,8 +279,8 @@ _FIELDS = {name: kind for kind, names in {
         outside_min_share outside_min_votes outside_records_reassigned outside_sessions_reassigned
         outside_skipped_not_hub overlap_days overlap_rollout_tokens overlap_sqlite_tokens overlap_threads PASS
         PATCH_ID_HOOK patch_id_sessions pct pending_unmerged_commits pending_unmerged_lines priced_sessions
-        protective_sessions provenance_receipts_count r_cr r_cw ratio raw_imported_rows reasoning_output
-        recommended_rotations records records_reassigned rejected_bad_provider
+        protective_sessions provenance_receipts_count qwen_sessions r_cr r_cw ratio raw_imported_rows reasoning_output
+        reasoning_output_unrecorded recommended_rotations records records_reassigned rejected_bad_provider
         rejected_source_provider_mismatch rejected_stdout_prefix_collision remaining_api_equiv_usd
         remaining_output_tokens remaining_pct repo_mismatch repos_measured request_count requests restart_cost_usd
         RESULT_FILE result_file_sessions retained_purged_files retained_purged_records retention_pct reverted_commits
@@ -305,7 +306,7 @@ _FIELDS = {name: kind for kind, names in {
         allowed_causality_tiers attribution author_kind bucket bucket_fidelity cache_write_rates causality_tier
         cost_disclaimer diff_algorithm env kind line_retention_metric_scope oracle oracle_scope outcome_durability
         pricing_source problem protective_basis rounds_reason runway_status saved_rate_source schema seed_source
-        since_guard source speed_tier status tier usd_per_pct""",
+        since_guard source speed_tier status tier unrecorded_buckets usd_per_pct""",
     "sentence": """
         definition lower_bound_note missing_denominator note rate_warning reason uncalibrated_reason warning""",
     "day": "day first_day last_day",
@@ -346,9 +347,25 @@ _RETRY_REASON = re.compile(rf"(\d+ consecutive |burst )({_LOOP_LBL})"
                            r"( failures within \d+ turns| \(same command\) in \d+/\d+ turns, no progress)")
 # The parts of the names that a warning about a log may give to a field: those that the readers look for.
 _LOG_FIELDS = frozenset("""
-    cache cache_creation_input_tokens cache_read_input_tokens cache_read_tokens cache_write_input_tokens cached
-    cached_input_tokens database input input_tokens log output output_tokens read reasoning reasoning_output_tokens
-    thoughts tokens tool total_token_usage usage write""".split())
+    accounting accumulated_cache_read_tokens accumulated_cache_write_tokens accumulated_input_tokens
+    accumulated_output_tokens accumulated_total_tokens agentId assistant_usage_events authType branch cache
+    cache_creation_input_tokens cache_read_input_tokens cache_read_tokens cache_write_input_tokens cache_write_tokens
+    cached cached_input_tokens cachedContentTokenCount cachedTokens cacheReads cacheReadTokens cacheWrites
+    cacheWriteTokens call_id callId candidatesTokenCount cli_version commit_hash completed content context
+    context_changed copilot copilot_usage_model copilotVersion cost_source count created created_at created_timestamp
+    cwd cwdOnTaskInitialization data database db directory end events forked_from_id forkedFrom generationID git
+    git_branch git_origin_url git_sha gitBranch gitRoot headCommit id import info input input_tokens inputTokens
+    isSidechain iterations journal_link json jsonl last_token_usage line log message messages messageUuid metadata
+    metrics model model_change modelID modelId modelInfo modelMetrics name newModel occurredAt origin_url output
+    output_tokens output_tokens_details outputTokens parent_id parent_session_id parent_thread_id part path payload
+    project_id promptTokenCount provider provider_name providerId read reasoning reasoning_output_tokens
+    reasoning_tokens reasoningTokens repository_url requestId requests response_item role root say selectedModel
+    sequence session session-state session-store session_id session_meta session_type sessionId sessions
+    sessionStartTime sha shutdown source sourceSessionId start started_at startTime state status step_index store
+    subtype tasks text thinking thinking_tokens thoughts thoughtsTokenCount thoughtsTokens threads time time_created
+    timestamp token_count tokens tokens_used tokensIn tokensOut tool tool_calls tool_name tool_use_id toolCalls
+    total_token_usage total_tokens totalTokenCount totalTokens ts turn_context type ui_messages usage usage_ledger
+    usage_record usageAccountingWatermarks usageMetadata uuid version working_dir workspace_root write""".split())
 _OWN_SENTENCES = (
     "Local 4-bucket telemetry only; unindexed remote hosts and web-chat sessions are excluded.",
     "window sessions are all unpriced", "no priced 4-bucket spend in window",
@@ -371,6 +388,7 @@ def _sentences() -> tuple[str, ...]:
     """The sentences the program itself writes into a report, with 0 for each number."""
     own = (*(author_filter_warning(*a, unconfigured_repos=1, total_repos=1)
              for a in (("opt_out_none",), ("unconfigured",), ("env",))),
+           *(note for rows in log_format.UNRECORDED_BUCKETS_BY_PROVIDER.values() for _, note in rows),
            quota.ESTIMATE_NOTE, quota.STALE_RATE, *_OWN_SENTENCES)
     return tuple(sorted((re.sub(r"\d+", "0", s) for s in own), key=len, reverse=True))
 

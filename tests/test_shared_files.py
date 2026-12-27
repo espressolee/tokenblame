@@ -25,6 +25,7 @@ for _p in (str(ROOT), str(ROOT / "tests")):
         sys.path.insert(0, _p)
 
 import planted_home  # noqa: E402
+from made_up_home import setUpModule  # noqa: E402,F401
 from planted_home import T0, World, forms, iso, jsonl, ms, search, table, tb  # noqa: E402
 import tokenblame  # noqa: E402
 from tokenblame import cli, harvesters, joiner, ledger, log_format, quota, redact  # noqa: E402
@@ -64,7 +65,7 @@ def _with_new_fields(value, name=""):
 
 @unittest.skipIf(os.name == "nt", POSIX)
 class PlantedWords(unittest.TestCase):
-    """Five agents, episodes, hand-offs, a quota file, an imported ledger: a word in every text field, one build."""
+    """Ten agents, episodes, hand-offs, a quota file, an imported ledger: a word in every text field, one build."""
 
     @classmethod
     def setUpClass(cls):
@@ -101,11 +102,12 @@ class PlantedWords(unittest.TestCase):
                 self.assertEqual(found, [])
 
     def test_the_search_finds_what_is_there(self):
-        self.assertGreater(len(self.rows), 140)
+        self.assertGreater(len(self.rows), 250)
         seen = [r for r in self.rows if r[0].encode() in self.private_bytes]
-        self.assertGreater(len(seen), 40)  # the words did reach the private report
+        self.assertGreater(len(seen), 80)  # the words did reach the private report
         agents = {s["provider"] for f in self.private["feed"] for s in f["session_list"]}
-        self.assertGreaterEqual(agents, {"claude", "codex", "opencode", "gemini_cli", "antigravity"})
+        self.assertGreaterEqual(agents, {"claude", "codex", "opencode", "kilo", "gemini_cli", "antigravity", "copilot",
+                                         "qwen", "goose", "cline"})
         value, rows = "/home/zoe/x/ZQMARK900", [["ZQMARK900", "by hand", "by hand", "/home/zoe/x/ZQMARK900"]]
         for name, data in self.shared.items():
             self.assertFalse(search(data, rows), name)
@@ -202,23 +204,29 @@ class ListedFields(unittest.TestCase):
             self.assertEqual(row["loop_inflation"]["retry_loop"]["top"], [{"label": public, "reason": reason.format(public)}])
 
     def test_every_field_name_that_a_reader_can_warn_about_is_listed(self):
-        # The names stand in the calls of `token_problems` and in pairs such as ("usage", log_format.MISSING).
-        used = {*harvesters._CLAUDE_FIELDS, log_format.LOG_FILE}
-        for node in ast.walk(ast.parse(Path(harvesters.__file__).read_text(encoding="utf-8"))):
-            pair = (isinstance(node, ast.Tuple) and len(node.elts) == 2 and isinstance(node.elts[1], ast.Attribute)
-                    and getattr(node.elts[1].value, "id", "") == "log_format")
-            if pair or isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "token_problems":
-                texts = [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
-                used.update(part for text in texts for part in text.split(".") if part)
-        self.assertGreater(len(used), 12)
-        self.assertLessEqual(used, redact._LOG_FIELDS)
-        warn = {"agent": "opencode", "version": "1.2", "records": 1, "sessions_not_measured": 1}
+        def names(shape):
+            for key, kind in shape.items():
+                if key != "*":
+                    yield key
+                for inner in (kind if isinstance(kind, list) else [kind]):
+                    if isinstance(inner, dict):
+                        yield from names(inner)
+        shapes = [v for k, v in vars(harvesters).items() if re.fullmatch(
+            r"_(CLAUDE|CODEX|GEMINI|ANTIGRAVITY|OPENCODE|COPILOT|QWEN|GOOSE|CLINE)_[A-Z_]+", k) and isinstance(v, dict)]
+        self.assertGreater(len(shapes), 15)
+        used = {part for shape in shapes for name in names(shape) for part in name.split(".")}
+        for f in ("_CLAUDE_FIELDS", "_CODEX_TOTALS", "_COPILOT_REQ_FIELDS", "_COPILOT_OPT_FIELDS", "_GOOSE_COUNTS", "_GOOSE_TOTALS",
+                  "_CLINE_SDK_FIELDS", "_CLINE_CLASSIC_FIELDS"):
+            used.update(getattr(harvesters, f))
+        self.assertLessEqual(used - {"session.start", "claude"}, redact._LOG_FIELDS)
+        warn = {"agent": "cline", "version": "1.2", "records": 1, "sessions_not_measured": 1}
         out = self.shown(totals={"format_warnings": [
+            {**warn, "field": "modelInfo.providerId", "problem": log_format.SPLIT_UNKNOWN},
             {**warn, "field": "cache.read", "problem": log_format.MISSING},
-            {**warn, "field": "acme", "problem": log_format.NOT_A_NUMBER},
+            {**warn, "field": "acme", "problem": log_format.UNREADABLE},
             {**warn, "field": "message", "problem": log_format.UNKNOWN_TYPE, "version": "1.acme"}]})["totals"]["format_warnings"]
         self.assertEqual([(w["field"], w["version"]) for w in out],
-                         [("cache.read", "1.2"), (log_format.HIDDEN, "1.2"), (log_format.HIDDEN, None)])
+                         [("modelInfo.providerId", "1.2"), ("cache.read", "1.2"), (log_format.HIDDEN, "1.2"), (log_format.HIDDEN, None)])
 
 
 def _mode(path):
@@ -496,31 +504,38 @@ class TerminalAndUnknownLogs(unittest.TestCase):
                                        f"quota --quota-file {h / 'quota.json'}", "precheck-burn --format json", "precheck-burn --format ko"})
 
     def logs(self, h, rows, message):
-        """One log of each agent with these `rows`; in OpenCode's store one message with the content `message`."""
+        """One log of each agent with these `rows`; in a store of sessions one message with the content `message`."""
         jsonl(h / ".claude/projects/p/s.jsonl", rows["claude"])
         jsonl(h / ".codex/sessions/2026/12/24/rollout-2026-12-24T06-07-13-aa.jsonl", rows["codex"])
         jsonl(h / ".gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl", rows["antigravity"])
-        chat = h / ".gemini/tmp/p/chats/session-1.json"
-        planted_home.mkdir(chat.parent)
-        chat.write_text(json.dumps(rows["gemini_cli"]), encoding="utf-8")
-        db, at = h / ".local/share/opencode/opencode.db", ms(T0)
-        table(db, "session_v2", [{"id": "s", "directory": str(h / "work"), "parent_id": None, "version": "1", "time_created": at,
-                                  "project_id": "p"}])
-        table(db, "session_message", [{"id": "m", "session_id": "s", "type": message.get("role", "turn"), "seq": 1,
-                                       "time_created": at, "data": json.dumps(message)}])
-        table(db, "session_part", [{"id": "p", "message_id": "m", "session_id": "s", "type": "text", "ordinal": 1,
-                                    "time_created": at, "data": json.dumps({"type": "text"})}])
+        jsonl(h / ".copilot/session-state/c1/events.jsonl", rows["copilot"])
+        jsonl(h / ".qwen/projects/p/chats/q.jsonl", rows["qwen"])
+        for path, doc in ((".gemini/tmp/p/chats/session-1.json", rows["gemini_cli"]),
+                          (".cline/data/tasks/k1/ui_messages.json", rows["cline"]),
+                          (".cline/data/sessions/k2/k2.json", {"session_id": "k2"}),
+                          (".cline/data/sessions/k2/k2.messages.json", {"messages": [message]})):
+            planted_home.mkdir((h / path).parent)
+            (h / path).write_text(json.dumps(doc), encoding="utf-8")
+        for name, (sess, msg, part) in {"opencode": ("session_v2", "session_message", "session_part"),
+                                        "kilo": ("session", "message", "part")}.items():
+            db, at = h / f".local/share/{name}/{name}.db", ms(T0)
+            table(db, sess, [{"id": "s", "directory": str(h / "work"), "parent_id": None, "version": "1", "time_created": at,
+                              "project_id": "p"}])
+            table(db, msg, [{"id": "m", "session_id": "s", "type": message.get("role", "turn"), "seq": 1, "time_created": at,
+                             "data": json.dumps(message)}])
+            table(db, part, [{"id": "p", "message_id": "m", "session_id": "s", "type": "text", "ordinal": 1, "time_created": at,
+                              "data": json.dumps({"type": "text"})}])
 
     def test_a_log_in_which_nothing_is_recognised_is_named(self):
-        h, lines = self.folder / "new", ("claude", "codex", "antigravity")
-        self.logs(h, {**dict.fromkeys(lines, [self.NEW] * 3), "gemini_cli": {"v9": [self.NEW]}}, self.NEW)
+        h, lines = self.folder / "new", ("claude", "codex", "antigravity", "copilot", "qwen")
+        self.logs(h, {**dict.fromkeys(lines, [self.NEW] * 3), "gemini_cli": {"v9": [self.NEW]}, "cline": [self.NEW]}, self.NEW)
         jsonl(h / ".codex/sessions/2026/12/24/rollout-2026-12-24T06-07-14-bb.jsonl", [self.NEW])
         for _ in range(2):  # also when the empty result comes from the cache
             r = tb(h, "build", "--json")
             self.assertEqual(r.returncode, 0, r.stderr.decode())
             found = {w["agent"]: w["records"] for w in json.loads(r.stdout)["totals"].get("format_warnings", [])
-                     if w["problem"] == "nothing recognised"}
-            self.assertEqual(found, {**dict.fromkeys((*lines, "gemini_cli", "opencode"), 1), "codex": 2})
+                     if w["problem"] == log_format.NOTHING_KNOWN}
+            self.assertEqual(found, {**dict.fromkeys((*lines, "gemini_cli", "opencode", "kilo"), 1), "codex": 2, "cline": 2})
         self.assertIn("codex (version unknown): 2 log files with no record of a kind that this version knows",
                       tb(h, "build").stdout.decode("utf-8"))
 
@@ -530,7 +545,10 @@ class TerminalAndUnknownLogs(unittest.TestCase):
             "claude": [{"type": "user", "sessionId": "s", "timestamp": at, "message": {"role": "user", "content": "hi"}}],
             "codex": [{"timestamp": at, "type": "session_meta", "payload": {"id": "a", "cwd": str(h / "work")}}],
             "antigravity": [{"step_index": 0, "type": "USER_INPUT", "created_at": at, "content": "x"}],
+            "copilot": [{"type": "session.start", "timestamp": at, "data": {"sessionId": "c1"}}],
+            "qwen": [{"uuid": "a", "sessionId": "q", "timestamp": at, "type": "user", "message": {"parts": []}}],
             "gemini_cli": {"sessionId": "a", "startTime": at, "messages": []},
+            "cline": [{"ts": ms(T0), "type": "say", "say": "text", "text": "x"}],
         }, {"role": "user"})
         for _ in range(2):
             r = tb(h, "build", "--json")
@@ -612,6 +630,167 @@ class ModelNames(unittest.TestCase):
             paths[0].write_text(json.dumps({**old, "model": "gpt-5.5"}) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "disagree on model"):
                 ledger.merge_sessions_with_ledgers([], paths)
+
+
+@unittest.skipIf(os.name == "nt", POSIX)
+class NewAgentsOn313(unittest.TestCase):
+    """Where 3.1.3 and the five new agent readers meet: unreadable times, equal left-out counts, and no leaks."""
+
+    AGENTS = ("copilot", "kilo", "qwen", "goose", "cline")
+    PRIVATE_MODELS = {
+        "copilot": "gpt-5-975318",
+        "kilo": "gpt@4711",
+        "qwen": "qwen:8473-chat",
+        "goose": "claude-u864297",
+        "cline": "claude-20251399",
+    }
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="tb-new313-")).resolve()
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    @staticmethod
+    def _seed_agent(home: Path, agent: str, *, cwd: str = "/w", model: str = "gpt-5.5", with_bad_times: bool = False) -> None:
+        ok_iso, ok_ms, ok_sec = iso(T0), ms(T0), int(T0.timestamp())
+        if agent == "copilot":
+            cases = [("ok", ok_iso, ok_iso, 100, 20)]
+            if with_bad_times:
+                cases += [("garbled", ok_iso, "ZQ next tuesday", 100, 15), ("undated", "", "", 50, 10)]
+            for sid, start_ts, use_ts, inp, outp in cases:
+                jsonl(home / ".copilot/session-state" / sid / "events.jsonl", [
+                    {"type": "session.start", "timestamp": start_ts, "data": {"sessionId": sid, "context": {"cwd": cwd}}},
+                    {"type": "session.usage_record", "timestamp": use_ts, "data": {"usage": {
+                        "model": model, "inputTokens": inp, "outputTokens": outp,
+                        "cacheReadTokens": 0, "cacheWriteTokens": 0, "reasoningTokens": 0}}}])
+        elif agent == "kilo":
+            db = home / ".local/share/kilo/kilo.db"
+            sess, msgs, parts = [], [], []
+            sess.append({"id": "ok", "directory": cwd, "parent_id": None, "version": "7.1", "time_created": ok_ms, "project_id": "p"})
+            msgs.append({"id": "m1", "session_id": "ok", "time_created": ok_ms, "data": json.dumps({
+                "role": "assistant", "modelID": model, "time": {"created": ok_ms, "completed": ok_ms}})})
+            parts.append({"id": "p1", "message_id": "m1", "session_id": "ok", "time_created": ok_ms, "data": json.dumps({
+                "type": "step-finish", "model": {"modelID": model}, "time": {"end": ok_ms},
+                "tokens": {"input": 100, "output": 20, "reasoning": 0, "cache": {"read": 0, "write": 0}}})})
+            if with_bad_times:
+                sess.append({"id": "garbled", "directory": cwd, "parent_id": None, "version": "7.1", "time_created": ok_ms, "project_id": "p"})
+                msgs.append({"id": "m2", "session_id": "garbled", "time_created": ok_ms, "data": json.dumps({
+                    "role": "assistant", "modelID": model, "time": {"created": "ZQ next tuesday", "completed": ok_ms}})})
+                sess.append({"id": "undated", "directory": cwd, "parent_id": None, "version": "7.1", "time_created": None, "project_id": "p"})
+                msgs.append({"id": "m3", "session_id": "undated", "time_created": None, "data": json.dumps({
+                    "role": "assistant", "modelID": model, "time": {}})})
+                parts.append({"id": "p3", "message_id": "m3", "session_id": "undated", "time_created": None, "data": json.dumps({
+                    "type": "step-finish", "model": {"modelID": model}, "time": {},
+                    "tokens": {"input": 50, "output": 10, "reasoning": 0, "cache": {"read": 0, "write": 0}}})})
+            for tbl_name, rows in (("session", sess), ("message", msgs), ("part", parts)):
+                table(db, tbl_name, rows)
+        elif agent == "qwen":
+            cases = [("ok", ok_iso, 100, 20)]
+            if with_bad_times:
+                cases += [("garbled", "ZQ next tuesday", 100, 15), ("undated", "", 50, 10)]
+            for sid, ts_val, inp, outp in cases:
+                jsonl(home / ".qwen/projects/p/chats" / f"{sid}.jsonl", [{
+                    "type": "assistant", "sessionId": sid, "uuid": f"u-{sid}", "model": model, "cwd": cwd, "timestamp": ts_val,
+                    "usageMetadata": {"promptTokenCount": inp, "candidatesTokenCount": outp,
+                                      "cachedContentTokenCount": 0, "thoughtsTokenCount": 0, "totalTokenCount": inp + outp}}])
+        elif agent == "goose":
+            db = home / "goose-root/data/sessions/sessions.db"
+            sess = [{"id": "ok", "working_dir": cwd, "session_type": "user", "parent_session_id": None,
+                     "created_at": T0.strftime("%Y-%m-%d %H:%M:%S"), "provider_name": "anthropic",
+                     "model_config_json": None, "accumulated_input_tokens": None}]
+            led = [{"session_id": "ok", "created_timestamp": ok_sec, "model": model, "cost_source": "provider_reported",
+                    "total_tokens": 120, "input_tokens": 100, "output_tokens": 20, "cache_read_tokens": 0, "cache_write_tokens": 0}]
+            if with_bad_times:
+                sess += [{"id": "garbled", "working_dir": cwd, "session_type": "user", "parent_session_id": None,
+                          "created_at": T0.strftime("%Y-%m-%d %H:%M:%S"), "provider_name": "anthropic",
+                          "model_config_json": None, "accumulated_input_tokens": None},
+                         {"id": "undated", "working_dir": cwd, "session_type": "user", "parent_session_id": None,
+                          "created_at": "", "provider_name": "anthropic", "model_config_json": None, "accumulated_input_tokens": None}]
+                led += [{"session_id": "garbled", "created_timestamp": "ZQ next tuesday", "model": model, "cost_source": "provider_reported",
+                         "total_tokens": 115, "input_tokens": 100, "output_tokens": 15, "cache_read_tokens": 0, "cache_write_tokens": 0},
+                        {"session_id": "undated", "created_timestamp": None, "model": model, "cost_source": "provider_reported",
+                         "total_tokens": 60, "input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 0, "cache_write_tokens": 0}]
+            table(db, "sessions", sess)
+            table(db, "usage_ledger", led)
+        elif agent == "cline":
+            cases = [("ok", ok_ms, 100, 20)]
+            if with_bad_times:
+                cases += [("garbled", "ZQ next tuesday", 100, 15), ("undated", None, 50, 10)]
+            for sid, ts_val, inp, outp in cases:
+                d = planted_home.mkdir(home / ".cline/data/sessions" / sid)
+                if sid == "ok":
+                    (d / f"{sid}.json").write_text(json.dumps({"session_id": sid, "started_at": ok_iso, "cwd": cwd}), encoding="utf-8")
+                (d / f"{sid}.messages.json").write_text(json.dumps({"version": 1, "origin": {"mode": "cli"}, "messages": [{
+                    "id": f"m-{sid}", "role": "assistant", "ts": ts_val, "modelInfo": {"id": model, "provider": "anthropic"},
+                    "metrics": {"inputTokens": inp, "outputTokens": outp, "cacheReadTokens": 0, "cacheWriteTokens": 0}}]}), encoding="utf-8")
+
+    def test_unreadable_time_stops_no_command_and_left_out_counts_match_for_new_agents(self):
+        undated_pat = r"WARNING records without a readable time: 1\b.* 60 tokens"
+        odd_pat = r"WARNING .*\b1 unreadable record left out\b"
+        for agent in self.AGENTS:
+            with self.subTest(agent=agent):
+                home = self.folder / f"time-{agent}"
+                self._seed_agent(home, agent, with_bad_times=True)
+                b_out, b_err = self._run(home, "build", "--shareable")
+                self.assertRegex(b_out, undated_pat)
+                self.assertRegex(b_out, odd_pat)
+                for name in ("shareable-ir.json", "shareable-observatory.html"):
+                    self.assertNotIn("ZQ", (home / "tb-data" / name).read_text(encoding="utf-8"))
+                for argv in (("summary",), ("summary", "--days", "9", "--json"), ("bloat", "--no-refresh")):
+                    s_out, s_err = self._run(home, *argv)
+                    self.assertRegex(s_err, undated_pat)
+                    self.assertNotIn("ZQ", s_out + s_err)
+                for more, kept in (((), 180), (("--with-commits",), 180), (("--no-refresh",), 120), (("--since", "2020-01-01"), 120)):
+                    l_out, l_err = self._run(home, "export-ledger", *more)
+                    self.assertEqual(sum(r["uncached_input"] + r["visible_output"] for r in map(json.loads, l_out.splitlines())), kept)
+                    self.assertNotIn("ZQ", l_out + l_err)
+                    if more != ("--since", "2020-01-01"):
+                        self.assertRegex(l_err, odd_pat)
+                    self.assertRegex(l_err, undated_pat if kept == 120 else r"WARNING 1 of 2 sessions .*\(records: 1\).*1970-01-01 \(60 tokens\)")
+
+    def test_no_private_model_folder_or_commit_time_of_new_agents_in_shared_outputs(self):
+        home = planted_home.mkdir(self.folder / "leaks")
+        commit_times = []
+        for idx, agent in enumerate(self.AGENTS):
+            repo_dir = planted_home.mkdir(home / "projects" / f"zqxrepo-{agent}")
+            planted_home.git(repo_dir, "init", "-q", home=home)
+            planted_home.git(repo_dir, "config", "user.name", "zoe", home=home)
+            planted_home.git(repo_dir, "config", "user.email", "zoe@mail.example", home=home)
+            (repo_dir / "main.py").write_text(f"x = {idx}\n", encoding="utf-8")
+            planted_home.git(repo_dir, "add", "-A", home=home)
+            when = T0.replace(minute=12, second=21 + idx)
+            planted_home.git(repo_dir, "commit", "-q", "-m", f"work {idx}", when=when, home=home)
+            commit_times.append(when)
+            work_dir = planted_home.mkdir(repo_dir / f"zqxwork-{agent}")
+            self._seed_agent(home, agent, cwd=str(work_dir), model=self.PRIVATE_MODELS[agent])
+        outputs: dict[str, str] = {}
+        for view in ("public", "workbench"):
+            self._run(home, "build", "--shareable", "--view", view, "--full-feed")
+            for name in ("shareable-ir.json", "shareable-observatory.html"):
+                outputs[f"{view}:{name}"] = (home / "tb-data" / name).read_text(encoding="utf-8")
+        outputs["ledger"] = self._run(home, "export-ledger", "--with-commits")[0]
+        outputs["ledger-store"] = self._run(home, "export-ledger", "--no-refresh")[0]
+        private_text = (home / "tb-data/observatory-ir.json").read_text(encoding="utf-8")
+        private_ir = json.loads(private_text)
+        self.assertEqual({m["provider"] for m in private_ir["models"]}, set(self.AGENTS))
+        for agent, pmod in self.PRIVATE_MODELS.items():
+            self.assertIn(pmod, private_text)
+            self.assertIn(f"zqxrepo-{agent}", private_text)
+        wb_ir = json.loads(outputs["workbench:shareable-ir.json"])
+        self.assertEqual({m["provider"] for m in wb_ir["models"]}, set(self.AGENTS))
+        linked = {o for f in wb_ir["feed"] for s in f["session_list"] for o in s["linked_oids"]}
+        self.assertEqual(len(linked), len(self.AGENTS))
+        zone = dt.timezone(dt.timedelta(hours=5, minutes=45))
+        forbidden = [*self.PRIVATE_MODELS.values(), "975318", "gpt@4711", "8473-chat", "u864297", "20251399", "zqxrepo", "zqxwork"]
+        for when in commit_times:
+            forbidden += [str(int(when.timestamp())), when.strftime("T%H:%M:%S"), when.astimezone(zone).strftime("T%H:%M:%S")]
+        for label, text in outputs.items():
+            for needle in forbidden:
+                self.assertNotIn(needle, text, f"{label}: {needle}")
+
+    def _run(self, home: Path, *argv: str) -> tuple[str, str]:
+        r = tb(home, *argv)
+        self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+        return r.stdout.decode("utf-8"), r.stderr.decode("utf-8")
 
 
 if __name__ == "__main__":

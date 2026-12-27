@@ -8,7 +8,7 @@ import html
 from typing import Any, Optional
 
 from tokenblame import __version__
-from tokenblame.log_format import background_text, unsplit_text, warning_text
+from tokenblame.log_format import background_text, unrecorded_text, unsplit_text, warning_text
 from tokenblame.telemetry import retry_rule_text, telemetry_tiers
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -1117,11 +1117,13 @@ def render_observatory_html(
     )
     for w in totals.get("format_warnings") or []:
         author_banner_html += (f'\n    <div class="sub" role="alert" style="color:var(--warn);font-weight:700">'
-                               f'&#9888; Changed log format, {_esc(warning_text(w))}</div>')
+                               f'&#9888; {_esc(warning_text(w))}</div>')
     if unsplit_text(totals["measured_buckets"]):
         author_banner_html += f'\n    <div class="sub">{_esc(unsplit_text(totals["measured_buckets"]))}</div>'
     if totals.get("claude_background"):
         author_banner_html += f'\n    <div class="sub">{_esc(background_text(totals["claude_background"]))}</div>'
+    for u in totals.get("unrecorded_buckets") or []:
+        author_banner_html += f'\n    <div class="sub">{_esc(unrecorded_text(u))}</div>'
     src = totals.get("outcome_sources") or {}
     src_parts = []
     for key in ("episodes", "handoffs"):
@@ -1147,6 +1149,26 @@ def render_observatory_html(
         "Filter by model, commit subject, OID, or repo (/ to focus)"
         if is_public
         else "Filter by model, commit subject, OID, repo, lane, or episode (/ to focus)"
+    )
+
+    present_providers = {m.get("provider") for m in ir.get("models") or []} | {
+        s.get("provider") for fd in ir.get("feed") or [] for s in fd.get("session_list", [])
+    }
+    _extra_provs = [
+        (p, lbl, fg, rgb) for p, lbl, fg, rgb in (
+            ("copilot", "Copilot CLI", "#79c0ff", "121,192,255"),
+            ("kilo", "Kilo CLI", "#ffa657", "255,166,87"),
+            ("qwen", "Qwen Code", "#a5d6ff", "165,214,255"),
+            ("goose", "Goose", "#e2c08d", "226,192,141"),
+            ("cline", "Cline", "#d2a8ff", "210,168,255"),
+        ) if p in present_providers
+    ]
+    extra_prov_css = "".join(
+        f"\n.badge.prov-{p}{{color:{fg};border-color:rgba({rgb},.35)}}" for p, _lbl, fg, rgb in _extra_provs
+    )
+    extra_prov_btns = "".join(
+        f'\n        <button type="button" class="prov-btn" data-provider="{p}" aria-pressed="false">{lbl}</button>'
+        for p, lbl, _fg, _rgb in _extra_provs
     )
 
     return f'''<!doctype html>
@@ -1208,7 +1230,7 @@ tfoot tr.subtotal:first-child td{{border-top:1px solid var(--line)}}
 .badge.prov-codex{{color:#75e0c2;border-color:rgba(117,224,194,.35)}}
 .badge.prov-gemini_cli{{color:#77a7ff;border-color:rgba(119,167,255,.35)}}
 .badge.prov-antigravity{{color:#ffd166;border-color:rgba(255,209,102,.35)}}
-.badge.prov-opencode{{color:#ff9ec4;border-color:rgba(255,158,196,.35)}}
+.badge.prov-opencode{{color:#ff9ec4;border-color:rgba(255,158,196,.35)}}{extra_prov_css}
 .badge.est{{color:#e7b8ff;border:1px dashed rgba(231,184,255,.75);background:repeating-linear-gradient(135deg,rgba(231,184,255,.10) 0 5px,transparent 5px 10px)}}
 .bar-wrap{{display:flex;align-items:center;gap:8px;min-width:110px}}
 .bar-fill{{height:7px;border-radius:4px;background:linear-gradient(90deg,var(--accent2),var(--accent))}}
@@ -1276,7 +1298,7 @@ summary.day-head::-webkit-details-marker{{display:none}}
         <button type="button" class="prov-btn" data-provider="codex" aria-pressed="false">Codex</button>
         <button type="button" class="prov-btn" data-provider="opencode" aria-pressed="false">OpenCode</button>
         <button type="button" class="prov-btn" data-provider="gemini_cli" aria-pressed="false">Gemini CLI</button>
-        <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>
+        <button type="button" class="prov-btn" data-provider="antigravity" aria-pressed="false">Antigravity</button>{extra_prov_btns}
       </div>
     </div>
     <div style="overflow-x:auto">
