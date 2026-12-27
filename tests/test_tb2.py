@@ -91,7 +91,7 @@ class PrivateCommandText(unittest.TestCase):
         blobs = readers[-1].execute("SELECT * FROM file_cursor").fetchall()
         self.assertEqual(len(blobs), 2)
         self.assertTrue(all(any(isinstance(v, bytes) and MARK.encode() in v for v in b) for b in blobs))
-        self.assertEqual(stat.S_IMODE(w.out.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(w.out.stat().st_mode), 0o755)  # the folder was there before
         modes = {p.name: oct(stat.S_IMODE(p.stat().st_mode)) for p in w.out.iterdir() if p.is_file()}
         self.assertTrue(any(n.endswith(("-wal", "-shm")) for n in modes), modes)
         self.assertEqual(set(modes.values()), {"0o600"}, modes)

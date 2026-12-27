@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Optional
 
-from tokenblame.fsutil import open_private_file, refuse_side_links
+from tokenblame.fsutil import open_private_file, refuse_side_links, sqlite_uri
 from tokenblame.observations import encode_order, model_pair, order_digest, tool_category
 from tokenblame.redact import _public_tool_name
 from tokenblame.schema import SessionRecord
@@ -538,6 +538,32 @@ def query_summary_from_store(
     finally:
         if conn is not None:
             conn.close()
+
+
+def _one_row(out_dir: Path, sql: str) -> Optional[tuple]:
+    """For a check beside the work of a command: one row of the store, None if there is no report at all. It raises when
+    the store cannot answer for the report: missing, older, damaged, or with a linked side file."""
+    db, report = Path(out_dir) / "observatory.sqlite", Path(out_dir) / "observatory-ir.json"
+    if report.is_file():
+        if db.stat().st_mtime < report.stat().st_mtime:
+            raise ValueError("the store is older than the report")
+    elif not db.is_file():
+        return None
+    refuse_side_links(db)
+    with closing(sqlite3.connect(sqlite_uri(db, "mode=ro"), uri=True)) as conn:
+        return conn.execute(sql).fetchone()
+
+
+def undated_records(out_dir: Path) -> dict[str, int]:
+    """The measured records under no day, because their log has no readable time: they are in no window of days."""
+    records, tokens = _one_row(out_dir, "SELECT COUNT(*), SUM(fresh_input + cached_read + generated_output) FROM sessions_fact "
+                               "WHERE day NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'") or (0, 0)
+    return {"records": records, "tokens": tokens or 0} if records else {}
+
+
+def stored_format_warnings(out_dir: Path) -> list[dict[str, Any]]:
+    row = _one_row(out_dir, "SELECT value FROM meta_kv WHERE key = 'totals_json'")
+    return (json.loads(row[0]).get("format_warnings") or []) if row else []
 
 
 def query_window_rows(

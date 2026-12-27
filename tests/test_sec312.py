@@ -80,9 +80,12 @@ class World:
         (self.root / "signers").write_text(f"{ME} ssh-ed25519 AAAA\n", encoding="utf-8")
 
     def env(self) -> dict[str, str]:
-        return {"PATH": self.path, "HOME": str(self.home), "TMPDIR": str(self.root / "tmp"), "PYTHONPATH": str(ROOT),
+        return {"PATH": self.path, "HOME": str(self.home), "USERPROFILE": str(self.home),  # the home folder on Windows
+                "TMPDIR": str(self.root / "tmp"), "PYTHONPATH": str(ROOT),
                 "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "GIT_CONFIG_GLOBAL": os.devnull,
-                "GIT_CONFIG_SYSTEM": os.devnull}
+                "GIT_CONFIG_SYSTEM": os.devnull,
+                # Windows programs need these to start; absent elsewhere
+                **{k: os.environ[k] for k in ("SYSTEMROOT", "COMSPEC", "PATHEXT", "TEMP", "TMP") if k in os.environ}}
 
     def here(self):
         """The same environment for a function called in this process."""
@@ -975,8 +978,11 @@ class NamesInTheShareableFile(unittest.TestCase):
         self.assertEqual(sorted(r["tokens"] for r in shared["totals"]["codex_sqlite_only_by_model"].values()), [5, 6])
         self.assertIn("gpt-5.4", shared["totals"]["codex_sqlite_only_by_model"])
 
-    def test_the_help_says_that_a_plain_name_stays(self):
-        self.assertIn("without a slash", " ".join(World(self).run("build", "--help").stdout.split()))
+    def test_the_help_does_not_say_any_more_that_a_plain_name_stays(self):
+        p = World(self).run("build", "--help")
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        self.assertIn("--shareable", p.stdout)
+        self.assertNotIn("without a slash", " ".join(p.stdout.split()))
 
 
 def _figures(tokens: tuple, now: float, t30: tuple, t60: tuple, *, cost=0.12, commits=6, linked=(6, 1)) -> dict:

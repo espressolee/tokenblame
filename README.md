@@ -1,4 +1,4 @@
-# TokenBlame (`v3.1.2`)
+# TokenBlame (`v3.1.3`)
 
 Your AI coding agents burnt more tokens than you expected, and you want to know which sessions did it and led to no commit.
 
@@ -53,7 +53,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 | **`Git AI` (OSS / Teams)** | Line-level AI authorship + Teams PR cost, rework & churn analytics | Yes (spec covers buckets & 90d DB; team analytics in Teams tier) | Line-level authorship + PR cost/churn | Git notes / metadata | Rust / Cloud |
 | **`Entire`** | Session checkpoints & token hotspot diagnostics | Yes (`fresh` / `cache` / `output` / `subagent`) | Session checkpoints linked to commits | Checkpoint metadata | Go |
 | **`survived`** | Fixed-horizon `t+30/60/90d` code survival (with `notYet` cohort separation) | No | Fixed-horizon commit survival | None | TypeScript |
-| **`TokenBlame` (`v3.1.2`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
+| **`TokenBlame` (`v3.1.3`)** | **Local offline multi-agent cost + commit provenance + `t+30/60/90d` cohorts & HEAD retention + exit-code burn loops + context-bloat break-even + multi-host 4-bucket merge** | **Yes** (4-bucket + strict unbucketed separation) | **Out-of-repo `record-hook` spool + revert, sampled HEAD retention & sampled matured cohorts (`notYet` separated, measured/eligible commits shown)** | **None** | **Python 3.11+ stdlib only** |
 
 > **Honest measurement scope:**
 > - **HEAD Line Retention vs. Fixed-Horizon Cohorts (`t+30/60/90d`):** `line_survival_30d_pct` tracks HEAD retention of lines from the recent 30-day window (with Squash-Merge / Rebase fallback and `unobserved_lines` kept separate on `git blame` errors). Alongside it, `durability.cohorts` (`t30d`, `t60d`, `t90d`) measures **matured** fixed-horizon cohorts explicitly separated from immature `notYet` commits.
@@ -67,7 +67,7 @@ Token accounting, commit attribution, and code survival each have strong existin
 ![TokenBlame Heatmap and High-Burn Forensics Radar](https://raw.githubusercontent.com/espressolee/tokenblame/main/docs/assets/tokenblame-radar.png)
 
 - **Allowlisted Tool Forensics (Zero Leakage):** Extracts peak turn spikes (`Peak #T: Out / Fresh`) and exit-code-aware loop classifications (`FAILURE_LOOP(Bash:pytest x6, err=4)` vs normal `ITERATION_LOOP(Bash:pytest x4)`) using an allowlist of tool/command basenames — **never** storing command arguments, stdout/stderr, file paths, or prompts.
-- **Privacy-Sealed `--shareable` Mode:** `tokenblame build --shareable` produces a standalone offline HTML dashboard (`shareable-observatory.html`) with salted SHA-256 aliases (`repo-01`, `c-9a4f1b2c`) and **zero** local paths, usernames, or commit subjects. A demo built only from synthetic repositories and made-up model names is at [`docs/demo/shareable-observatory.html`](https://github.com/espressolee/tokenblame/blob/main/docs/demo/shareable-observatory.html); `python docs/demo/make_demo.py` rebuilds it byte-for-byte.
+- **Privacy-Sealed `--shareable` Mode:** `tokenblame build --shareable` produces a standalone offline HTML dashboard (`shareable-observatory.html`) with salted SHA-256 aliases (`repo-01`, `c-9a4f1b2c`) and **zero** local paths, usernames, or commit subjects. It still shows when you worked and how much: session times, your time zone, exact tokens, the number of repositories and public model names ([what a stranger learns](https://github.com/espressolee/tokenblame/blob/main/docs/advanced.md#what-a-shared-file-still-tells)). A demo built only from synthetic repositories and made-up model names is at [`docs/demo/shareable-observatory.html`](https://github.com/espressolee/tokenblame/blob/main/docs/demo/shareable-observatory.html); `python docs/demo/make_demo.py` rebuilds it byte-for-byte.
 
 ---
 

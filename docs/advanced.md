@@ -109,6 +109,31 @@ If a token field that TokenBlame reads is missing or is not a whole number, the 
 
 A record type that TokenBlame does not know but that carries token counts is named in the same way. The other requests of that session stay measured, so totals may then be too low. The shareable files leave out the name of such a type, because it is text from the log.
 
+If a log file holds something, but not one record of a kind that TokenBlame knows, the warning names the agent and the number of such files. Not every new format is noticed: a Gemini chat or an OpenCode database with a new inner structure is not. A session that was only opened gives no warning. `export-ledger` prints the same warnings on the error output and goes on with the other rows.
+
+## What a shared file still tells
+
+Only fields on a fixed list go into the files of `build --shareable`, each with its type; everything else stays at home. Repositories are numbered (`repo-01`); sessions, commits and hosts have aliases that are new in every build. Still, a stranger can learn from such a file:
+
+- **When you worked:** start and end of each session, and your time zone. A commit has its day and its place in the list, but no time.
+- **How much:** exact tokens and cost of each session and of its largest turns, and, if you gave a quota file, your use of the quota and when it resets.
+- **With what:** the agents, public model names and kinds of tools.
+- **On what:** the number of repositories and commits, and how many lines of each commit survive. Somebody who already has the repository may recognise a commit by that.
+
+A model name is shown only if it is made of words from public model names, single letters, dates like `20250514` and numbers of up to four digits. Any other name, also a new public one or one with a longer number, appears as `local-model-` with six characters, and a fine-tuned model as, for example, `fine-tuned-gpt-4o-` with six characters. The page for yourself shows the full name.
+
+A ledger of `export-ledger` tells the session times, the time zone, the exact tokens, the agents and public model names, and the text that you gave as `--host-tag`. With `--with-commits` it also holds full commit ids; in a public repository anybody can look them up. The number of repositories is not in it. A ledger that you imported keeps its agent names and host tags when you export it again with `--no-refresh`.
+
+**Aliases in a ledger**
+
+- A session id is written as a hash without a secret. It has to be the same in every export, or a session that stands in two files would count twice. Whoever already knows a session id can therefore find its row. The agents use long random ids; if a log has none, the name of its file or folder takes its place, and that can be guessed.
+- The alias of a private model is made with a random text in your data folder (the file `export_salt`, only for you). It stays the same as long as that file does. Another computer, another `--out-dir` or a CI job that starts empty gives the same model another alias, so after a merge it can stand in several lines. The totals do not change.
+- Ledgers of older versions can still be imported. A session that is in an old and in a new export counts once, also if its private model has another name in each.
+
+Files that you shared before stay as they are. Versions up to 3.1.2 could write private model names into them, and the exact time of each commit into `shareable-ir.json`: make them again.
+
+**Rights of folders:** folders that TokenBlame makes are open only to you (0700), its files too (0600). A folder that was there before keeps its rights, so look at them yourself if you choose the folder with `--out-dir` or `--output`.
+
 ## Discovery labels and imported records
 
 | Variable | Effect | Default when unset |

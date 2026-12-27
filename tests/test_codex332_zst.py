@@ -2,6 +2,7 @@
 tests/fixtures/codex332, compressed at test time (no message text; no binary fixture committed)."""
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -170,6 +171,25 @@ class NoZstReader(unittest.TestCase):
         with mock.patch.object(harvesters, "_zstd_backend", return_value=None):
             with self.assertRaises(ZstUnavailable):
                 parse_codex_rollout(z)
+
+
+class MadeUpReader(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "a made-up program is a shell script")
+    def test_reader_that_ends_a_little_after_its_output(self):
+        # It has written everything and closed its output, but is still on its way out: that is no damaged file.
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "x.jsonl.zst"
+            log.write_bytes(b"x")
+            for code, corrupt in ((0, None), (1, 1)):
+                exe = Path(td) / f"bin{code}" / "zstd"
+                exe.parent.mkdir()
+                exe.write_text(f"#!/bin/sh\necho whole line\nexec >&-\nsleep 0.3\nexit {code}\n", encoding="utf-8")
+                exe.chmod(0o755)
+                diag: dict = {}
+                with mock.patch.object(harvesters, "_zstd_backend", return_value="cli"), \
+                        mock.patch.object(harvesters.shutil, "which", return_value=str(exe)):
+                    self.assertEqual(list(harvesters.iter_jsonl_lines(log, diag)), ["whole line"])
+                self.assertEqual(diag.get("zst_corrupt"), corrupt)
 
 
 if __name__ == "__main__":

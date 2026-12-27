@@ -1,15 +1,49 @@
-"""Owner-only file helpers: refuse symlinked parents/files, hardlinks and special files."""
+"""Owner-only file helpers (refuse symlinked parents/files, hardlinks and special files), and what may be printed."""
 from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import stat
+from typing import Any, Iterable
 
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 # Windows: os.open defaults to text mode (CRLF translation, Ctrl-Z as EOF); the ledger is bytes.
 _BINARY = getattr(os, "O_BINARY", 0)
+
+
+# Control characters, and the marks that change the direction of the text after them.
+_CONTROL = re.compile("[\0-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufffe]")
+
+
+def utf8(text: str) -> str:
+    """`text`, with `\\udcff` written out where a file name was not UTF-8: SQLite, a page or a terminal would refuse it."""
+    return text if text.isascii() else text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def printable(text: str) -> str:
+    """`text` for a terminal or a page: without control characters, except line end and tab."""
+    return _CONTROL.sub("", utf8(text))
+
+
+class PrintableStream:
+    """stdout or stderr, for as long as a command runs: whatever is printed goes through `printable`."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(printable(text))
+        return len(text)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 def sqlite_uri(path: Path, query: str = "") -> str:
@@ -44,23 +78,17 @@ def refuse_link(path: Path) -> None:
 
 
 def ensure_private_dir(path: Path) -> None:
-    """Create `path` (0700) if needed; raise LinkRefused if it is a symlink or not a directory."""
+    """Create `path` and the missing folders above it (0700); raise LinkRefused if it is a symlink or not a directory.
+    A folder that exists keeps its rights: it may be shared with others on purpose, and our files in it are 0600."""
     path = Path(path)
     if not path.is_symlink():
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        missing = [p for p in (path, *path.parents) if not p.exists()]
+        for p in reversed(missing or [path]):
+            p.mkdir(mode=0o700, exist_ok=True)
     st = os.lstat(path)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
         raise LinkRefused(f"refusing symlinked or non-directory parent: {path}; use the folder "
                           f"itself: {os.path.realpath(path)}")
-    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "fchmod"):
-        # Windows: a directory cannot be opened with os.open (os.fchmod exists there since Python 3.13).
-        os.chmod(str(path), 0o700)
-        return
-    dfd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
-    try:
-        os.fchmod(dfd, 0o700)
-    finally:
-        os.close(dfd)
 
 
 def open_private_file(path: Path, flags: int = os.O_RDWR) -> int:

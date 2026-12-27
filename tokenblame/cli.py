@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import contextlib
 import datetime as dt
 import gc
@@ -9,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePath
+import re
 import shlex
 import shutil
 import sqlite3
@@ -21,7 +23,9 @@ from urllib.parse import quote
 from tokenblame import __version__, guard_route, pr_roi, prescribe
 from tokenblame.calibration import stats_cache_calibration
 from tokenblame.config import board_root, env_path, wb_root as env_wb_root
-from tokenblame.fsutil import LinkRefused, claim_files, ensure_private_dir, refuse_side_links, write_private_text
+from tokenblame.fsutil import (
+    LinkRefused, PrintableStream, claim_files, ensure_private_dir, printable, refuse_side_links, write_private_text,
+)
 from tokenblame.gitenv import given_up
 from tokenblame.harvesters import IncrementalCache, harvest_all, harvest_cache_path
 from tokenblame.hooks import init_hooks, run_doctor
@@ -53,6 +57,8 @@ from tokenblame.store import (
     query_commit_columns,
     query_summary_from_store,
     query_window_rows,
+    stored_format_warnings,
+    undated_records,
     write_observatory_store,
 )
 from tokenblame.changes import SNAPSHOT_NAME, changes_line, load_changes, record_build
@@ -60,12 +66,13 @@ from tokenblame.bloat import analyze_bloat, format_bloat_table
 from tokenblame.columns import column_report, columns_headline
 from tokenblame.ledger import (
     export_ledger_records,
+    export_salt,
     merge_session_dicts_with_ledgers,
     merge_sessions_with_ledgers,
     sanitize_host_tag,
     write_ledger_jsonl,
 )
-from tokenblame.log_format import background_text, unsplit_text, warning_text
+from tokenblame.log_format import background_text, format_warnings, unsplit_text, warning_text
 from tokenblame.optin import optional_settings_lines
 from tokenblame.quota import (
     CLAUDE_WEEK_SEC,
@@ -392,6 +399,37 @@ def attribution_v3_command(
     return {"exact_path": str(exact_path), "diagnostics_path": str(diag_path), "exact_rows": len(rows), **diag}
 
 
+def _old_shared_files(out_dir: Path) -> list[str]:
+    """The files for others here that a version before 3.1.3 made: they can say more than this version lets out."""
+    page, data = out_dir / "shareable-observatory.html", out_dir / "shareable-ir.json"
+    old, size, mark = [], 1 << 20, b'"epoch_sec"'  # read in pieces: the files can be large. The mark: the time of a session or commit
+    if page.is_file():
+        with page.open("rb") as f:
+            title = re.search(rb"<title>TokenBlame v(\d+)\.(\d+)\.(\d+)", f.read(size))
+        if title and tuple(map(int, title.groups())) < (3, 1, 3):
+            old.append(str(page))
+    if data.is_file():
+        found, end = bool(old), b""  # one build makes both files
+        with data.open("rb") as f:
+            while not found and (piece := f.read(size)):
+                found, end = mark in end + piece, piece[-len(mark):]
+        if found:
+            old.append(str(data))
+    return old
+
+
+def _checked(what: str, check: Callable[[], Any]) -> Any:
+    """The result of a check beside the work of a command. It never stops the command: if it fails, one line says so."""
+    try:
+        return check()
+    except Exception:
+        print(f"WARNING could not check {what}", file=sys.stderr)
+        return None
+
+
+_UNDATED, _OLD_SHARED = "for records without a readable time", "for files for others that an older version made"
+
+
 def _build_once(
     gwl_dir: Optional[Path],
     wl_root: Optional[Path],
@@ -463,7 +501,7 @@ def _build_once(
     # Compact: `indent` forces json's pure-Python encoder (0.87 s vs 0.12 s on a 64 MB IR) and 1.7x the bytes.
     # A number that is not finite is an error here, not `Infinity` in a file that other programs then refuse.
     write_private_text(ir_path, json.dumps(ir, separators=(",", ":"), allow_nan=False))
-    write_private_text(html_path, html_out)
+    write_private_text(html_path, printable(html_out))
 
     since_last_build = record_build(out_dir, ir)
     commits_for_store = [c for fd in ir.get("feed", []) for c in fd.get("commit_list", [])]
@@ -490,9 +528,13 @@ def _build_once(
         s_ir_path = out_dir / "shareable-ir.json"
         s_html_path = out_dir / "shareable-observatory.html"
         write_private_text(s_ir_path, json.dumps(s_ir, separators=(",", ":"), allow_nan=False))
-        write_private_text(s_html_path, s_html)
+        write_private_text(s_html_path, printable(s_html))
         result["shareable_ir_path"] = str(s_ir_path)
         result["shareable_html_path"] = str(s_html_path)
+    for key, found in (("undated", _checked(_UNDATED, lambda: undated_records(out_dir))),
+                       ("old_shared_files", _checked(_OLD_SHARED, lambda: _old_shared_files(out_dir)))):
+        if found:
+            result[key] = found
     return result, sessions
 
 
@@ -516,9 +558,21 @@ def read_problems(built: dict) -> list[str]:
     if stats.get("old_caches_unread"):
         out.append("WARNING could not read the cache of an older version (" + ", ".join(stats["old_caches_unread"])
                    + "); sessions of deleted logs that only it keeps are missing")
+    if built.get("undated"):
+        out.append(f"WARNING records without a readable time: {built['undated']['records']:,}. Their {built['undated']['tokens']:,} "
+                   "tokens are in the totals, but under no day: the list of days, every --days window, quota, bloat and "
+                   "precheck-burn lack them")
+    out += [f"WARNING {path} was made by an older version and can show private names. Do not share it: delete it, or make "
+            "it again with: tokenblame build --shareable" for path in built.get("old_shared_files") or []]
     out += [f"WARNING Git does not answer in {repo}: nothing new was measured there in this build. If you do not know why, "
             "look at the folder's .git" for repo in sorted(given_up)]
     return out
+
+
+def _warn_undated(out_dir: Path) -> None:
+    """For a command that reads the days in the store and not a new build."""
+    for line in read_problems({"totals": {}, "undated": _checked(_UNDATED, lambda: undated_records(out_dir))}):
+        print(line, file=sys.stderr)
 
 
 def first_screen_text(payload: dict, rows: list[dict]) -> str:
@@ -779,6 +833,9 @@ def open_command(
     ch_line = changes_line(info["since_last_build"])
     if ch_line and not as_json:
         print(ch_line)
+    old = _checked(_OLD_SHARED, lambda: _old_shared_files(out_dir)) if shareable else []
+    for line in read_problems({"totals": {}, "old_shared_files": old}):
+        print(line, file=sys.stderr)
     if dry_run:
         if as_json:
             print(json.dumps(info, indent=2))
@@ -814,7 +871,7 @@ def open_command(
 def _write_precheck_health(out_dir: Path, status: str, exit_code: int, **extra) -> None:
     """Record explicit fail-closed precheck status so crashes never masquerade as clean skips (H46)."""
     try:
-        out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        ensure_private_dir(out_dir)
         health_path = out_dir / "precheck_health.json"
         payload = {
             "checked_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1210,6 +1267,7 @@ def quota_command(
             if not import_ledgers:
                 raise
             rows = []
+        _warn_undated(out_dir)
         rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
 
         # The spend's end: the latest row the window spend itself counts (same provider / model / fidelity /
@@ -1352,19 +1410,38 @@ def export_ledger_command(
             why = "it is a symbolic link; name the file itself" if output.is_symlink() else exc
             raise ValueError(f"cannot write {output}: {why}") from exc
 
+    undated: Counter[str] = Counter()
     try:
         clean_tag = sanitize_host_tag(host_tag)
         if output is not None:
             writing(claim_files, output.parent, output.name)
         if no_refresh:
             rows: list = _load_quota_rows(out_dir, gwl_dir, wl_root, no_refresh=True)
+            missing = _checked(_UNDATED + " and changed log formats", lambda: undated_records(out_dir))  # they are not among the rows
+            built: dict[str, Any] = {"totals": {}}
+            if missing is not None:
+                undated.update({"left out": missing.get("records", 0), "tokens left out": missing.get("tokens", 0)})
+                stored = {"totals": {"format_warnings": _checked("for changed log formats", lambda: stored_format_warnings(out_dir))}}
+                if _checked("for changed log formats", lambda: read_problems(stored)) is not None:  # damaged ones fail here
+                    built = stored
         elif with_commits:  # only a build links sessions to commits
             with _no_cycle_collection():
-                _, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
+                built, rows = _build_once(gwl_dir, wl_root, out_dir, None, DEFAULT_WORKSPACE_DIR, False, None, "auto", False)
         else:
             ensure_private_dir(out_dir)
-            rows, _ = harvest_all(cache_db=harvest_cache_path(out_dir))
-        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits)
+            rows, stats = harvest_all(cache_db=harvest_cache_path(out_dir))
+            built = {"harvest_stats": stats, "totals": {"format_warnings": format_warnings(rows)}}
+        records = export_ledger_records(rows, host_tag=clean_tag, since=since, with_commits=with_commits,
+                                        salt=export_salt(out_dir), undated=undated)
+        built.pop("undated", None)  # said below, for the ledger
+        for line in read_problems(built):  # not into the output, which may be the ledger itself
+            print(line, file=sys.stderr)
+        if undated["kept"]:
+            print(f"WARNING {undated['sessions']} of {len(records)} sessions hold a record without a readable time "
+                  f"(records: {undated['kept']:,}); in the ledger it has the date 1970-01-01 ({undated['tokens kept']:,} tokens)", file=sys.stderr)
+        if undated["left out"]:
+            print(f"WARNING records without a readable time: {undated['left out']:,} left out, because --since and --no-refresh "
+                  f"go by the day. The sum of this ledger lacks their {undated['tokens left out']:,} tokens", file=sys.stderr)
         if output is not None:
             writing(write_ledger_jsonl, output, records)
             summary = {
@@ -1415,6 +1492,7 @@ def bloat_command(
             if not import_ledgers:
                 raise
             rows = []
+        _warn_undated(out_dir)
         rows, _ = merge_session_dicts_with_ledgers(rows, import_ledgers or ())
         if days is not None:
             today = dt.datetime.now(resolve_local_tz()).date()
@@ -1497,11 +1575,14 @@ def _report_command(args) -> int:
 
 
 def main(argv=None) -> int:
-    try:
-        return _main(argv)
-    except LinkRefused as exc:
-        print(f"tokenblame: {exc}", file=sys.stderr)
-        return 2
+    """Run one command. Names and texts from logs are printed in many places, so what is printed is filtered here."""
+    with contextlib.redirect_stdout(PrintableStream(sys.stdout)), \
+            contextlib.redirect_stderr(PrintableStream(sys.stderr)):
+        try:
+            return _main(argv)
+        except LinkRefused as exc:
+            print(f"tokenblame: {exc}", file=sys.stderr)
+            return 2
 
 
 def _main(argv=None) -> int:
@@ -1533,8 +1614,7 @@ def _main(argv=None) -> int:
     b.add_argument("--wb-root", type=Path, default=None, help=argparse.SUPPRESS)
     b.add_argument("--workspace-dir", type=Path, default=DEFAULT_WORKSPACE_DIR, help=argparse.SUPPRESS)
     b.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for SQLite store and HTML dashboard")
-    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json. "
-                   "A plain model name of your own (without a slash) stays in them as it is written")
+    b.add_argument("--shareable", action="store_true", help="Also emit privacy-redacted shareable-observatory.html & shareable-ir.json")
     b.add_argument("--review-metadata", type=Path, metavar="JSON",
                    help='Local array of {"oid": full SHA, "pr" or "item": id, "rounds_to_merge": final count}')
     b.add_argument("--view", choices=("auto", "public", "workbench"), default="auto", help="Dashboard layout profile (default: auto)")
@@ -1824,6 +1904,7 @@ def _main(argv=None) -> int:
         return 0
     if args.cmd == "summary":
         summary_command(args.out_dir, args.gwl_dir, args.wl_root, args.days, args.lane, args.model, args.as_json)
+        _warn_undated(args.out_dir)
         return 0
     if args.cmd == "open":
         open_command(

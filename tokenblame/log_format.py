@@ -6,6 +6,7 @@ is named too; the requests that could be read stay measured, because vendors add
 from __future__ import annotations
 
 from collections import Counter
+import json
 import re
 from typing import Any, Iterable, Optional
 
@@ -13,7 +14,11 @@ from tokenblame.schema import SessionRecord, TokenBuckets
 
 NOT_READ = "FORMAT_NOT_READ"
 MISSING, NOT_A_NUMBER, UNKNOWN_TYPE = "missing", "not a number", "unknown record type"
+NOTHING_KNOWN = "nothing recognised"  # a whole log with something in it, but no row of a kind that we know
+_KEEP_MEASURED = frozenset((UNKNOWN_TYPE, NOTHING_KNOWN))
+PROBLEMS = _KEEP_MEASURED | {MISSING, NOT_A_NUMBER}
 HIDDEN = "(name not shown)"
+LOG_FILE = "log"  # the field name that stands for a whole log file
 
 # Record types seen in today's logs beside the ones we read. Those with token counts repeat requests we already count,
 # except `cost-state`, Claude Code's own sum: in the newest 400 sessions the requests came to 4.5 % less than it says.
@@ -26,6 +31,8 @@ CLAUDE_TYPES = frozenset((
 CODEX_TYPES = frozenset("session_meta turn_context response_item compacted world_state token_usage_record "
                         "inter_agent_communication_metadata".split())
 CODEX_EVENTS = frozenset("token_count raw_response_completed item_completed".split())
+_KNOWN_ROWS = {"claude": CLAUDE_TYPES, "codex": CODEX_TYPES | {
+    "event_msg", "message", "reasoning", "function_call", "function_call_output"}}  # the last four: logs of early 2025
 _TOKEN_KEY = re.compile(r"tokens?$", re.IGNORECASE)
 _NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,39}")
 _VERSION = re.compile(r"\d[A-Za-z0-9.+-]{0,30}")
@@ -48,6 +55,26 @@ def has_token_counts(obj: Any, depth: int = 4, inside: bool = False) -> bool:
     return isinstance(obj, list) and depth > 0 and any(has_token_counts(v, depth - 1, inside) for v in obj[:50])
 
 
+def nothing_known(agent: str, lines: Iterable[str]) -> bool:
+    """Are there objects in these lines of a log, but not one of a kind that a log of `agent` has? An unknown type with
+    token counts is named by the reader itself."""
+    seen = False
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue  # an empty or a damaged line
+        if isinstance(d, dict):
+            seen, kind = True, d.get("type")
+            if agent == "antigravity":
+                known = "step_index" in d
+            else:
+                known = "record_type" in d or not isinstance(kind, (str, type(None))) or kind in _KNOWN_ROWS[agent]
+            if known or (kind is not None and has_token_counts(d)):
+                return False
+    return seen
+
+
 def note(issues: dict[str, int], version: Any, field: Any, problem: str) -> None:
     ver = version if isinstance(version, str) and _VERSION.fullmatch(version) else ""
     name = field if isinstance(field, str) and _NAME.fullmatch(field) else HIDDEN
@@ -65,7 +92,7 @@ def finish(records: list[SessionRecord], unread: Optional[dict[str, int]] = None
         for k, n in unread.items():
             records[-1].format_issues[k] = records[-1].format_issues.get(k, 0) + n
     for r in records:
-        if any(not k.endswith(UNKNOWN_TYPE) for k in r.format_issues):
+        if any(k.rsplit("|", 1)[-1] not in _KEEP_MEASURED for k in r.format_issues):
             r.status, r.bucket_fidelity = NOT_READ, "unexposed"
     return records
 
@@ -143,4 +170,8 @@ def warning_text(w: dict[str, Any]) -> str:
     if w["problem"] == UNKNOWN_TYPE:
         what = f"record type {w['field']} has token counts and is not read ({w['records']:,} records)"
         return f"{who}: {what}; " + (lost if w["sessions_not_measured"] else "totals may be too low")
+    if w["problem"] == NOTHING_KNOWN:
+        n = f"{w['records']:,}"
+        return (f"{who}: {n} log file{'' if n == '1' else 's'} with no record of a kind that this version knows, probably a new "
+                "format; what was used there is missing from all totals. A newer TokenBlame may read it")
     return f"{who}: token field {w['field']} is {w['problem']} in {w['records']:,} records; {lost}"

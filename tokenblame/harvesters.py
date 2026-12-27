@@ -600,6 +600,9 @@ def _zstd_backend() -> Optional[str]:
     return "cli" if shutil.which("zstd") else None
 
 
+_ZSTD_EXIT_SEC = 10.0
+
+
 def _iter_chunks(path: Path, diag: Optional[dict[str, int]]) -> Iterator[bytes]:
     """Raw byte chunks of `path`, decompressing `.zst` as a stream. A corrupt or truncated frame stops the
     stream (the bytes decoded so far are kept) and counts `zst_corrupt`; it never raises. OSError on open
@@ -626,17 +629,21 @@ def _iter_chunks(path: Path, diag: Optional[dict[str, int]]) -> Iterator[bytes]:
         path.stat()  # missing file: OSError like the other paths
         proc = subprocess.Popen([exe, "-dcq", "--", str(path)], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        at_end = False
         try:
             assert proc.stdout is not None
             while True:
                 chunk = proc.stdout.read(_READ_CHUNK)
                 if not chunk:
+                    at_end = True
                     break
                 yield chunk
         finally:
             if proc.stdout is not None:
                 proc.stdout.close()
-            if proc.poll() is None:
+            try:  # at the end of its output it is still on its way out: stop it only if nobody reads on, or if it hangs
+                proc.wait(_ZSTD_EXIT_SEC if at_end else 0)
+            except subprocess.TimeoutExpired:
                 proc.kill()
             ok = proc.wait() == 0
     else:
@@ -2597,6 +2604,8 @@ def parse_gemini_cli_chat(path: Path) -> list[SessionRecord]:
         return []
     if not isinstance(d, dict):
         return []
+    if d and "messages" not in d:
+        return _store_not_read("gemini_cli", log_format.LOG_FILE, log_format.NOTHING_KNOWN, path.stem)
     session_id = d.get("sessionId") or path.stem
     grouped: dict[tuple[str, str], SessionRecord] = {}
     turns_by_key: dict[tuple[str, str], list[tuple[int, int, int, int, list[str]]]] = {}
@@ -2985,6 +2994,10 @@ def parse_antigravity_transcript(
 
     if turns == 0:
         return []
+    if not grouped:
+        with contextlib.suppress(OSError), _open_text() as f:
+            if log_format.nothing_known("antigravity", f):
+                log_format.note(unread, None, log_format.LOG_FILE, log_format.NOTHING_KNOWN)
 
     full_path = path.with_name("transcript_full.jsonl")
     if not single_file and full_path.exists() and full_path != path:
@@ -3268,6 +3281,27 @@ def _sqlite_source_state(p: Path) -> tuple[Any, ...]:
     return (st.st_mtime_ns, st.st_size, tuple(sides))
 
 
+_COPY_PREFIX = "tokenblame-sqlite-"  # of the temporary folders with a copy of an agent's database
+
+
+def _remove_left_copies(older_than_sec: float = 3600.0) -> None:
+    """Delete the copies that a build left behind because it was ended from outside: only folders of this user with our
+    own prefix, and none that a build of the last hour may still use."""
+    for folder in Path(tempfile.gettempdir()).glob(_COPY_PREFIX + "*"):
+        with contextlib.suppress(OSError):
+            st = os.lstat(folder)
+            mine = not hasattr(os, "getuid") or st.st_uid == os.getuid()
+            if stat.S_ISDIR(st.st_mode) and mine and st.st_mtime < time.time() - older_than_sec:
+                shutil.rmtree(folder, ignore_errors=True)
+
+
+def _copy_private(src: Path, dst: Path) -> None:
+    if not stat.S_ISREG(os.stat(src).st_mode):  # a pipe may never end
+        raise OSError(f"not a regular file: {src}")
+    with open(src, "rb") as f, open_private_copy(dst) as out:
+        shutil.copyfileobj(f, out)
+
+
 @contextlib.contextmanager
 def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     """Read a SQLite store from a private copy, never in place.
@@ -3279,19 +3313,19 @@ def _sqlite_snapshot(db_path: Path) -> Iterator[sqlite3.Connection]:
     retried; frames appended to the WAL during the copy are safe (SQLite ignores an incomplete trailing
     transaction). Nothing is created or modified next to the store. The copy is deleted on exit."""
     src = Path(db_path).resolve()
-    tmp = Path(tempfile.mkdtemp(prefix="tokenblame-sqlite-"))
+    tmp = Path(tempfile.mkdtemp(prefix=_COPY_PREFIX))
     try:
         dst = tmp / src.name
         for _ in range(_SNAPSHOT_ATTEMPTS):
             for old in tmp.iterdir():
                 old.unlink()
             before = _sqlite_source_state(src)
-            shutil.copyfile(src, dst)
+            _copy_private(src, dst)
             for suf in _SQLITE_SIDE_FILES:
                 sp = src.with_name(src.name + suf)
                 if sp.exists():
                     try:
-                        shutil.copyfile(sp, dst.with_name(dst.name + suf))
+                        _copy_private(sp, dst.with_name(dst.name + suf))
                     except FileNotFoundError:
                         pass
             if _sqlite_source_state(src) == before:
@@ -3556,7 +3590,7 @@ class ConfinedRoot:
     def database(self, parts: tuple[str, ...]) -> Iterator[sqlite3.Connection]:
         """The SQLite database root/parts as a private copy made from no-follow fds (see `summaries`)."""
         dir_fd = self._walk(parts[:-1])
-        tmp = Path(tempfile.mkdtemp(prefix="tokenblame-sqlite-"))
+        tmp = Path(tempfile.mkdtemp(prefix=_COPY_PREFIX))
         try:
             names = [parts[-1]] + [parts[-1] + suf for suf in _SQLITE_SIDE_FILES]
             kinds = [self._kind(dir_fd, n) for n in names]
@@ -3628,6 +3662,20 @@ def open_private_copy(dst: Path):
         yield f
 
 
+def _unknown_log(agent: str, path: Path) -> bool:
+    try:
+        return log_format.nothing_known(agent, iter_jsonl_lines(path))
+    except (OSError, ZstUnavailable, ValueError):
+        return False  # said elsewhere
+
+
+def _store_not_read(provider: str, field: str, problem: str, session_id: Optional[str] = None) -> list[SessionRecord]:
+    issues: dict[str, int] = {}
+    log_format.note(issues, None, field, problem)
+    return log_format.finish([], issues, session_id=session_id or f"{provider}-db", provider=provider,
+                             model=f"{provider}-unknown", day="unknown", timestamp="")
+
+
 def _opencode_tool_input(raw: Any) -> dict[str, Any]:
     inp = dict(raw) if isinstance(raw, dict) else {}
     if "file_path" not in inp:
@@ -3680,6 +3728,10 @@ def parse_opencode_db(db_path: Path) -> list[SessionRecord]:
                 "SELECT id, session_id, time_created, data FROM session_message WHERE type = 'assistant' "
                 "ORDER BY session_id, seq, time_created"
             ).fetchall()
+            known = conn.execute("SELECT count(*) = 0 OR sum(type IN ('assistant', 'user', 'system', 'synthetic')) > 0 "
+                                 "FROM session_message").fetchone()[0]
+            if not known:
+                return _store_not_read("opencode", "database", log_format.NOTHING_KNOWN)
     except (sqlite3.Error, OSError):
         return []
 
@@ -3863,6 +3915,7 @@ def harvest_all(
     reconciled to one history (`_reconcile_antigravity_copies`).
     OpenCode (`~/.local/share/opencode/opencode.db`) is read with a `file:...?mode=ro` URI on every build; it is
     never written or migrated."""
+    _remove_left_copies()
     if use_default_roots:
         agy_sessions_root = agy_sessions_root or agy_sessions_root_setting()
         opencode_db = opencode_db or Path.home() / ".local" / "share" / "opencode" / "opencode.db"
@@ -3981,6 +4034,8 @@ def _harvest(cache: IncrementalCache, claude_root: Optional[Path], codex_root: O
                 if cur is not None:
                     cache.put_cursor(cur)
                 groups.append((p_str, parsed))
+            if not groups[-1][1] and root_kind != "gemini_cli" and _unknown_log(root_kind, p):  # said in every build
+                records.extend(_store_not_read(root_kind, log_format.LOG_FILE, log_format.NOTHING_KNOWN, _rollout_stem(p)))
         groups, purged = _merge_archives(groups, cache.collect_purged_groups(root_kind, seen_paths))
         stats["retained_purged_files"] += len(purged)
         stats["retained_purged_records"] += sum(len(recs) for _p, recs in purged)
